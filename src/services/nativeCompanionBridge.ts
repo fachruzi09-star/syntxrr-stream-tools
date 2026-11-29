@@ -962,7 +962,7 @@ export async function getTikTokLiveEventsSinceNative(options?: {
     }
     const rawEvents = Array.isArray(raw.events) ? raw.events : [];
     const validEvents = rawEvents.filter(isValidNativeTikTokRawEvent);
-    return {
+    const snapshot: NativeTikTokReplaySnapshot = {
       sessionId: typeof raw.sessionId === 'number' && Number.isFinite(raw.sessionId) ? raw.sessionId : 0,
       events: validEvents,
       oldestSequence:
