@@ -956,6 +956,12 @@ export async function getTikTokLiveEventsSinceNative(options?: {
       hasMore: !!raw.hasMore,
       sessionChanged: !!raw.sessionChanged,
     };
+    if (!snapshot.hasMore) {
+      // Replay habis: tampilan/histori backlog sudah dipulihkan, jadi event LIVE baru
+      // kembali dimiliki JS. Backlog yang sudah lewat tidak pernah diulang sebagai side effect.
+      void finishBackgroundCatchUp();
+    }
+    return snapshot;
   } catch (error: any) {
     console.warn('Gagal mengambil replay buffer tiktokLiveEventsSince:', error);
     return null;

@@ -145,6 +145,10 @@ final class NativeLiveSideEffectBridge {
         return mRuntime.getSessionGeneration();
     }
 
+    boolean isCatchUpPending() {
+        return mRuntime.isCatchUpPending();
+    }
+
     /**
      * Mengklasifikasikan event LIVE yang baru diterima dan memasang stempel ownership.
      * Bila WebView tidak interaktif, side effect dijalankan native TEPAT SEKALI di sini.
