@@ -1163,6 +1163,20 @@ export const StorageService = {
     return results;
   },
 
+  /** Reads only lightweight Studio media metadata without loading binary Blob payloads into RAM. */
+  async getStudioMediaAssetsIndex(
+    type?: 'image' | 'video' | 'audio',
+  ): Promise<StoredStudioMediaAsset[]> {
+    const index = await idbGet<StoredStudioMediaAsset[]>('studio_media_assets_index');
+    if (!Array.isArray(index) || index.length === 0) return [];
+    return index.filter(
+      (metadata): metadata is StoredStudioMediaAsset =>
+        Boolean(metadata) &&
+        VALID_STUDIO_MEDIA_ASSET_ID.test(metadata.id) &&
+        (type ? metadata.type === type : metadata.type === 'image' || metadata.type === 'video' || metadata.type === 'audio'),
+    );
+  },
+
   /** Loads requested visual Studio media assets by ID in requested order without reading unrelated blobs. */
   async getStudioMediaAssetsByIds(
     ids: string[],

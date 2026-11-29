@@ -711,18 +711,18 @@ public class FloatingHudManager {
                 status = new JSONObject();
                 model.put("status", status);
             }
+            // Do not optimistically claim "Memutar" before actual JS/MediaPlayer confirmation arrives.
             boolean currentlyPlaying = "Memutar".equalsIgnoreCase(statusText);
-            boolean nextPlaying = !currentlyPlaying;
-            status.put("text", nextPlaying ? "Memutar" : "Dijeda");
-            status.put("tone", nextPlaying ? "ok" : "warn");
+            status.put("text", currentlyPlaying ? "Menjeda..." : "Memuat...");
+            status.put("tone", "warn");
 
             JSONArray buttons = model.optJSONArray("buttons");
             if (buttons != null) {
                 for (int i = 0; i < buttons.length(); i++) {
                     JSONObject b = buttons.optJSONObject(i);
-                    if (b != null && "play".equals(b.optString("id"))) {
-                        b.put("label", nextPlaying ? "Pause" : "Play");
-                        b.put("active", nextPlaying);
+                    if (b != null && ("play".equals(b.optString("id")) || "music.toggle".equals(b.optString("action")))) {
+                        b.put("label", currentlyPlaying ? "Pause" : "Play");
+                        b.put("active", false);
                     }
                 }
             }
@@ -744,8 +744,9 @@ public class FloatingHudManager {
             JSONObject status = model.optJSONObject("status");
             if (status != null) {
                 if (hasQueuedNext) {
-                    status.put("text", "Memutar");
-                    status.put("tone", "ok");
+                    // Wait for JS / NativeMusicPlayer state snapshot before confirming "Memutar".
+                    status.put("text", "Memuat...");
+                    status.put("tone", "warn");
                 } else {
                     status.put("text", "Tidak ada lagu");
                     status.put("tone", "off");
@@ -755,9 +756,9 @@ public class FloatingHudManager {
             if (buttons != null) {
                 for (int i = 0; i < buttons.length(); i++) {
                     JSONObject b = buttons.optJSONObject(i);
-                    if (b != null && "play".equals(b.optString("id"))) {
-                        b.put("label", hasQueuedNext ? "Pause" : "Play");
-                        b.put("active", hasQueuedNext);
+                    if (b != null && ("play".equals(b.optString("id")) || "music.toggle".equals(b.optString("action")))) {
+                        b.put("label", "Play");
+                        b.put("active", false);
                     }
                 }
             }
@@ -778,9 +779,11 @@ public class FloatingHudManager {
             if (buttons != null) {
                 for (int i = 0; i < buttons.length(); i++) {
                     JSONObject b = buttons.optJSONObject(i);
-                    if (b != null && "mute".equals(b.optString("id"))) {
+                    if (b != null && ("mute".equals(b.optString("id")) || "music.mute".equals(b.optString("action")))) {
                         boolean active = b.optBoolean("active", false);
-                        b.put("active", !active);
+                        boolean nextMuted = !active;
+                        b.put("active", nextMuted);
+                        b.put("label", nextMuted ? "Unmute" : "Mute");
                     }
                 }
             }
@@ -801,7 +804,10 @@ public class FloatingHudManager {
             if (sliders != null) {
                 for (int i = 0; i < sliders.length(); i++) {
                     JSONObject s = sliders.optJSONObject(i);
-                    if (s != null && "music_vol".equals(s.optString("id"))) {
+                    if (s == null) continue;
+                    String id = s.optString("id", "");
+                    String action = s.optString("action", "");
+                    if ("music_vol".equals(id) || "audioVolume".equals(id) || "music.volume".equals(action)) {
                         s.put("value", Math.max(0, Math.min(100, volumePercent)));
                     }
                 }

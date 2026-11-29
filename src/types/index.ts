@@ -609,7 +609,18 @@ export interface UnifiedQueueItem {
   thumbnailUrl?: string;
   duration?: number;
   requesterName: string;
-  platform?: 'TikTok' | 'Twitch' | 'YouTube' | 'YouTube Music' | 'Spotify' | 'Local' | 'Manual';
+  platform?:
+    | 'TikTok'
+    | 'Twitch'
+    | 'YouTube'
+    | 'YouTube Music'
+    | 'Spotify'
+    | 'Local'
+    | 'Manual'
+    | 'Backend'
+    | 'Jamendo'
+    | 'Archive'
+    | 'Stream';
   addedAt: number;
   status: QueueItemStatus;
   notes?: string;
@@ -622,7 +633,18 @@ export interface SongRequest {
   artist: string;
   duration: number;
   requesterName: string;
-  platform: 'TikTok' | 'Twitch' | 'YouTube' | 'YouTube Music' | 'Manual' | 'Spotify' | 'Local';
+  platform:
+    | 'TikTok'
+    | 'Twitch'
+    | 'YouTube'
+    | 'YouTube Music'
+    | 'Manual'
+    | 'Spotify'
+    | 'Local'
+    | 'Backend'
+    | 'Jamendo'
+    | 'Archive'
+    | 'Stream';
   status: 'playing' | 'queued' | 'played';
   requestedAt: number;
   coverArt?: string;

@@ -36,6 +36,10 @@ import {
   X,
   History,
   Plus,
+  Volume2,
+  VolumeX,
+  Search,
+  Loader2,
 } from 'lucide-react';
 
 interface MusicCenterViewProps {
@@ -62,6 +66,10 @@ interface MusicCenterViewProps {
   onRequeueHistoryItem?: (
     historyEntryId: string
   ) => Promise<SongRequestRequeueResult> | SongRequestRequeueResult;
+  musicMuted?: boolean;
+  onToggleMusicMute?: () => void;
+  musicVolumePercent?: number;
+  onMusicVolumeChange?: (percent: number) => void;
 }
 
 type ActiveTab = 'local_audio' | 'youtube' | 'spotify' | 'queue' | 'history' | 'viewer_portal';
@@ -74,6 +82,14 @@ function formatHistoryProviderLabel(provider: SongRequestProvider): string {
       return 'YouTube';
     case 'spotify':
       return 'Spotify';
+    case 'backend_catalog':
+      return 'Licensed Catalog';
+    case 'jamendo':
+      return 'Jamendo';
+    case 'internet_archive':
+      return 'Open CC Archive';
+    case 'local_authorized':
+      return 'Local Authorized';
     case 'authorized_stream':
       return 'Authorized Stream';
     default:
@@ -128,10 +144,18 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
   onUpdateSpotifyToken,
   songRequestState,
   onRequeueHistoryItem,
+  musicMuted = false,
+  onToggleMusicMute,
+  musicVolumePercent = 85,
+  onMusicVolumeChange,
 }) => {
   const [activeTab, setActiveTab] = useState<ActiveTab>('queue');
   const [audioState, setAudioState] = useState<AudioEngineState>(audioEngine.getState());
   const [notice, setNotice] = useState<{ text: string; tone: 'ok' | 'warn' | 'error' } | null>(null);
+  const [catalogQuery, setCatalogQuery] = useState('');
+  const [catalogSearching, setCatalogSearching] = useState(false);
+  const [catalogResults, setCatalogResults] = useState<ReturnType<typeof Array.prototype.slice>>([]);
+  const [catalogSearchError, setCatalogSearchError] = useState<string | null>(null);
 
   useEffect(() => {
     const unsub = audioEngine.subscribe(setAudioState);
@@ -311,6 +335,26 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
 
   const pendingCount = unifiedQueue.filter((q) => q.status === 'pending').length;
   const srHistory = songRequestState?.history || [];
+  const providerStatuses = songRequestEngine.getProviderStatuses();
+  const srStatus = songRequestState?.playbackStatus;
+  const nextQueuedItem = songRequestState?.queue[0] || unifiedQueue.find((q) => q.status === 'approved' || q.status === 'pending');
+
+  const handleCatalogSearch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = catalogQuery.trim();
+    if (trimmed.length < 2) return;
+    setCatalogSearching(true);
+    setCatalogSearchError(null);
+    try {
+      const res = await songRequestEngine.searchCatalogTracks(trimmed, 'Streamer');
+      setCatalogResults(res.items);
+      if (res.error) setCatalogSearchError(res.error);
+    } catch (err) {
+      setCatalogSearchError(err instanceof Error ? err.message : 'Gagal mencari katalog musik.');
+    } finally {
+      setCatalogSearching(false);
+    }
+  };
 
   return (
     <div className="space-y-3.5 pb-2">
@@ -324,34 +368,34 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono-num">
-          <span
-            className="px-2 py-0.5 rounded-md border font-semibold inline-flex items-center gap-1"
-            style={{
-              backgroundColor: 'var(--app-ok-soft)',
-              borderColor: 'color-mix(in srgb, var(--app-ok) 40%, transparent)',
-              color: 'var(--app-ok)',
-            }}
-          >
-            <ShieldCheck className="w-3 h-3" /> Local
-          </span>
-          <span
-            className={`px-2 py-0.5 rounded-md border font-semibold ${
-              settings.youtubeApiKey?.trim()
-                ? 'bg-rose-950/60 border-rose-700/60 text-rose-200'
-                : 'bg-[var(--app-surface-muted)] border-[var(--app-border)] text-[var(--app-text-muted)]'
-            }`}
-          >
-            YT Music {settings.youtubeApiKey?.trim() ? 'OK' : 'Key?'}
-          </span>
-          <span
-            className={`px-2 py-0.5 rounded-md border font-semibold ${
-              settings.spotifyAccessToken?.trim()
-                ? 'bg-emerald-950/60 border-emerald-700/60 text-emerald-200'
-                : 'bg-[var(--app-surface-muted)] border-[var(--app-border)] text-[var(--app-text-muted)]'
-            }`}
-          >
-            Spotify {settings.spotifyAccessToken?.trim() ? 'OK' : 'Auth?'}
-          </span>
+          {providerStatuses
+            .filter((p) => p.enabled || p.id === 'backend_catalog' || p.id === 'jamendo')
+            .map((p) => (
+              <span
+                key={p.id}
+                title={p.statusText}
+                className={`px-2 py-0.5 rounded-md border font-semibold inline-flex items-center gap-1 ${
+                  p.configured && p.supportsPlayableAudio
+                    ? 'bg-emerald-950/50 border-emerald-700/60 text-emerald-200'
+                    : p.configured
+                    ? 'bg-amber-950/50 border-amber-700/60 text-amber-200'
+                    : 'bg-[var(--app-surface-muted)] border-[var(--app-border)] text-[var(--app-text-muted)]'
+                }`}
+              >
+                {p.supportsPlayableAudio && p.configured && <ShieldCheck className="w-3 h-3" />}
+                <span>
+                  {p.id === 'backend_catalog'
+                    ? 'Backend'
+                    : p.id === 'internet_archive'
+                    ? 'Open CC'
+                    : p.id === 'local_authorized'
+                    ? 'Local'
+                    : p.id === 'youtube_music'
+                    ? 'YT Discovery'
+                    : p.name}
+                </span>
+              </span>
+            ))}
         </div>
       </div>
 
@@ -443,6 +487,16 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
               </h2>
               <div className="flex items-center gap-2 text-xs text-[var(--app-text-secondary)] truncate">
                 <span className="truncate">{displayArtist}</span>
+                {(isSongRequestActive ? songRequestState?.currentTrack?.requester : activeQueuePlaying?.requesterName) && (
+                  <span className="text-[11px] text-[var(--app-text-muted)] shrink-0">
+                    · @{isSongRequestActive ? songRequestState?.currentTrack?.requester : activeQueuePlaying?.requesterName}
+                  </span>
+                )}
+                {isSongRequestActive && songRequestState?.currentTrack?.licenseType && (
+                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-[var(--app-text-muted)] shrink-0">
+                    {songRequestState.currentTrack.licenseType}
+                  </span>
+                )}
                 {((isSongRequestActive && songRequestState?.currentTrack?.externalUrl) ||
                   activeQueuePlaying?.externalUrl) && (
                   <button
@@ -465,6 +519,12 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
                   </button>
                 )}
               </div>
+              {nextQueuedItem && (
+                <p className="text-[11px] text-[var(--app-text-muted)] truncate mt-0.5">
+                  Berikutnya: {nextQueuedItem.title}
+                  {nextQueuedItem.artist ? ` — ${nextQueuedItem.artist}` : ''}
+                </p>
+              )}
               {isSongRequestActive && songRequestState?.lastError && (
                 <p className="text-[11px] text-amber-300/90 truncate mt-1">
                   {songRequestState.lastError}
@@ -508,10 +568,51 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
             >
               <SkipForward className="w-4 h-4" />
             </button>
+
+            {onToggleMusicMute && (
+              <button
+                type="button"
+                onClick={onToggleMusicMute}
+                className={`btn-press min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl border ${
+                  musicMuted
+                    ? 'bg-rose-950/60 border-rose-700 text-rose-200'
+                    : 'bg-[var(--app-surface-muted)] border-[var(--app-border)] text-[var(--app-text-secondary)] hover:text-[var(--app-text)]'
+                }`}
+                aria-label={musicMuted ? 'Unmute musik' : 'Mute musik'}
+                title={musicMuted ? 'Unmute musik' : 'Mute musik'}
+              >
+                {musicMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+              </button>
+            )}
           </div>
         </div>
 
-        {(songRequestState?.lastError || songRequestState?.playbackStatus === 'preparing') && (
+        {/* Synchronized Music Master Volume Slider */}
+        {onMusicVolumeChange && (
+          <div className="flex items-center gap-3 pt-1">
+            <span className="text-[11px] font-semibold text-[var(--app-text-secondary)] shrink-0">
+              Volume Musik
+            </span>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              value={Math.max(0, Math.min(100, Math.round(musicVolumePercent)))}
+              onChange={(e) => onMusicVolumeChange(Number(e.target.value))}
+              className="flex-1 h-1.5 rounded-lg cursor-pointer accent-[var(--app-accent)]"
+              aria-label="Volume Musik Utama"
+            />
+            <span className="text-[11px] font-mono-num font-bold text-[var(--app-accent-text)] w-10 text-right shrink-0">
+              {musicMuted ? 'Mute' : `${Math.round(musicVolumePercent)}%`}
+            </span>
+          </div>
+        )}
+
+        {(songRequestState?.lastError ||
+          srStatus === 'searching' ||
+          srStatus === 'preparing' ||
+          srStatus === 'buffering' ||
+          srStatus === 'waiting_for_source') && (
           <div
             className={`px-3 py-2 rounded-xl border text-xs ${
               songRequestState?.lastError
@@ -519,7 +620,14 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
                 : 'bg-[var(--app-accent-soft)] border-[var(--app-accent-border)] text-[var(--app-accent-text)]'
             }`}
           >
-            {songRequestState?.lastError || 'Memuat dan menyiapkan pemutaran lagu...'}
+            {songRequestState?.lastError ||
+              (srStatus === 'searching'
+                ? 'Mencari lagu di katalog musik terotorisasi...'
+                : srStatus === 'buffering'
+                ? 'Buffering audio stream...'
+                : srStatus === 'waiting_for_source'
+                ? 'Menunggu sumber audio yang dapat diputar...'
+                : 'Memuat dan menyiapkan pemutaran lagu...')}
           </div>
         )}
 
@@ -821,7 +929,81 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
         )}
 
         {activeTab === 'viewer_portal' && (
-          <ViewerRequestPortal queue={unifiedQueue} onSubmitRequest={handleViewerSubmit} />
+          <div className="space-y-3.5">
+            <section className="p-3.5 sm:p-4 rounded-2xl bg-[var(--app-surface)] border border-[var(--app-border)] space-y-3">
+              <div>
+                <h3 className="font-display text-sm font-bold text-[var(--app-text)]">
+                  Pencarian Katalog Musik Multi-Provider
+                </h3>
+                <p className="text-[11px] text-[var(--app-text-secondary)]">
+                  Mencari lintas katalog terotorisasi (Backend, Jamendo, Open CC, Local Authorized) serta metadata referensi YouTube/Spotify. Hanya trek dengan sumber audio sah yang dapat diputar.
+                </p>
+              </div>
+              <form onSubmit={(e) => void handleCatalogSearch(e)} className="flex gap-2">
+                <input
+                  type="text"
+                  value={catalogQuery}
+                  onChange={(e) => setCatalogQuery(e.target.value)}
+                  placeholder="Cari judul lagu atau artis (min 2 huruf)..."
+                  className="flex-1 min-h-[42px] px-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs text-[var(--app-text)] focus:outline-none focus:border-[var(--app-accent)]"
+                />
+                <button
+                  type="submit"
+                  disabled={catalogSearching || catalogQuery.trim().length < 2}
+                  className="btn-press min-h-[42px] px-4 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] disabled:opacity-50 text-[var(--app-accent-ink)] text-xs font-bold inline-flex items-center gap-1.5"
+                >
+                  {catalogSearching ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
+                  <span>Cari</span>
+                </button>
+              </form>
+              {catalogSearchError && (
+                <p className="text-xs text-amber-300 bg-amber-950/35 border border-amber-700/40 rounded-xl px-3 py-2">
+                  {catalogSearchError}
+                </p>
+              )}
+              {catalogResults.length > 0 && (
+                <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                  {catalogResults.map((track: any) => (
+                    <div
+                      key={track.id}
+                      className="p-2.5 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] flex items-center justify-between gap-2.5"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-bold text-[var(--app-text)] truncate">
+                            {track.title}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-[var(--app-surface)] border border-[var(--app-border)] text-[10px] font-semibold text-[var(--app-text-secondary)] shrink-0">
+                            {formatHistoryProviderLabel(track.provider)}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[var(--app-text-muted)] truncate">
+                          {track.artist}
+                          {track.licenseType ? ` · ${track.licenseType}` : ''}
+                          {track.playable ? ' · Playable' : ' · Metadata Only'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={!track.playable}
+                        onClick={() => {
+                          void songRequestEngine.enqueueAndPlayItem(track).then((ok) => {
+                            if (ok) {
+                              setNotice({ text: `"${track.title}" ditambahkan ke pemutar.`, tone: 'ok' });
+                            }
+                          });
+                        }}
+                        className="btn-press min-h-[38px] px-3 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] disabled:bg-[var(--app-surface)] disabled:text-[var(--app-text-muted)] text-[var(--app-accent-ink)] text-[11px] font-bold shrink-0"
+                      >
+                        {track.playable ? 'Putar / Antre' : 'Metadata'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+            <ViewerRequestPortal queue={unifiedQueue} onSubmitRequest={handleViewerSubmit} />
+          </div>
         )}
       </div>
     </div>

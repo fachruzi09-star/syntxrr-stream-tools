@@ -316,6 +316,8 @@ export default function App() {
   const [unifiedQueue, setUnifiedQueue] = useState<UnifiedQueueItem[]>([]);
   const [localTracksMeta, setLocalTracksMeta] = useState<LocalAudioTrackMeta[]>([]);
   const [localFilesMap, setLocalFilesMap] = useState<Map<string, File>>(new Map());
+  const localFilesMapRef = useRef<Map<string, File>>(new Map());
+  localFilesMapRef.current = localFilesMap;
 
   // Alerts & Scenes Backwards-Compatibility State
   const [scenes, setScenes] = useState<Scene[]>(DEFAULT_SCENES);
@@ -442,6 +444,33 @@ export default function App() {
           youtubeApiKey: savedSettings.youtubeApiKey || '',
           spotifyAccessToken: savedSettings.spotifyAccessToken || '',
           volumeUnit: initialVolumeUnit,
+          catalogContext: {
+            backendUrl: import.meta.env.VITE_MUSIC_BACKEND_URL || '',
+            jamendoClientId: import.meta.env.VITE_JAMENDO_CLIENT_ID || '',
+            jamendoCommercialLicensed: import.meta.env.VITE_JAMENDO_COMMERCIAL_LICENSED === 'true',
+            enableOpenCcCatalog: true,
+            enableLocalAuthorizedCatalog: true,
+            verifyRemoteStreamAvailability: false,
+            getLocalTracksMeta: () => StorageService.getLocalTracksMeta(),
+            getStudioAudioAssetsMeta: async () => {
+              const list = await StorageService.getStudioMediaAssetsIndex('audio');
+              return list.map((asset) => ({
+                id: asset.id,
+                name: asset.name,
+                mimeType: asset.mimeType,
+                sizeBytes: asset.sizeBytes,
+                createdAt: asset.addedAt,
+              }));
+            },
+            loadStudioAssetBlob: async (assetId: string) => {
+              const assets = await StorageService.getStudioMediaAssetsForPresetTransfer([assetId]);
+              const match = assets.find((asset) => asset.id === assetId) || assets[0];
+              return match?.blob
+                ? { blob: match.blob, mimeType: match.mimeType, name: match.name }
+                : null;
+            },
+            getSessionLocalFile: (trackId: string) => localFilesMapRef.current.get(trackId),
+          },
         });
         const srHydration = await hydrateSongRequestHistoryWithGuard({
           readHistory: () => StorageService.getSongRequestHistory(),
@@ -519,13 +548,40 @@ export default function App() {
     });
   }, [srState.history]);
 
-  // Keep Song Request Engine context synchronized (independent of Local Audio library)
+  // Keep Song Request Engine context synchronized with app configuration and lazy authorized catalogs
   useEffect(() => {
     songRequestEngine.configureContext({
       operatingMode: settings.operatingMode,
       youtubeApiKey: settings.youtubeApiKey || '',
       spotifyAccessToken: settings.spotifyAccessToken || '',
       volumeUnit: normalizeUnitVolume(settings.audioVolume, 0.85),
+      catalogContext: {
+        backendUrl: import.meta.env.VITE_MUSIC_BACKEND_URL || '',
+        jamendoClientId: import.meta.env.VITE_JAMENDO_CLIENT_ID || '',
+        jamendoCommercialLicensed: import.meta.env.VITE_JAMENDO_COMMERCIAL_LICENSED === 'true',
+        enableOpenCcCatalog: true,
+        enableLocalAuthorizedCatalog: true,
+        verifyRemoteStreamAvailability: false,
+        getLocalTracksMeta: () => StorageService.getLocalTracksMeta(),
+        getStudioAudioAssetsMeta: async () => {
+          const list = await StorageService.getStudioMediaAssetsIndex('audio');
+          return list.map((asset) => ({
+            id: asset.id,
+            name: asset.name,
+            mimeType: asset.mimeType,
+            sizeBytes: asset.sizeBytes,
+            createdAt: asset.addedAt,
+          }));
+        },
+        loadStudioAssetBlob: async (assetId: string) => {
+          const assets = await StorageService.getStudioMediaAssetsForPresetTransfer([assetId]);
+          const match = assets.find((asset) => asset.id === assetId) || assets[0];
+          return match?.blob
+            ? { blob: match.blob, mimeType: match.mimeType, name: match.name }
+            : null;
+        },
+        getSessionLocalFile: (trackId: string) => localFilesMapRef.current.get(trackId),
+      },
     });
   }, [
     settings.operatingMode,
@@ -2650,10 +2706,17 @@ export default function App() {
           tiktokStatus.state === 'connected_direct' || tiktokStatus.state === 'connected_euler';
         return buildMusicModel({
           nowPlaying: effectiveNowPlayingSong
-            ? { title: effectiveNowPlayingSong.title, artist: effectiveNowPlayingSong.artist }
+            ? {
+                title: effectiveNowPlayingSong.title,
+                artist: effectiveNowPlayingSong.artist,
+                requester:
+                  srState.currentTrack?.requester || effectiveNowPlayingSong.requesterName,
+                provider: srState.currentTrack?.platform || effectiveNowPlayingSong.platform,
+                licenseType: srState.currentTrack?.licenseType,
+              }
             : null,
           isPlaying: effectiveIsPlayingMusic,
-          muted: musicMuted,
+          muted: musicMuted || srState.muted,
           volume: Math.round(musicVolumeUnit * 100),
           queue: combinedUnifiedQueue
             .filter(
@@ -2666,7 +2729,10 @@ export default function App() {
           requestSourceConnected:
             isLiveTransportConnected ||
             hudEventSourceStatus(hudEvents, tiktokStatus.state, modeASessionMode).tone === 'ok',
-          playbackStatus: srState.currentTrack ? srState.playbackStatus : undefined,
+          playbackStatus:
+            srState.currentTrack || srState.playbackStatus === 'searching'
+              ? srState.playbackStatus
+              : undefined,
           errorMessage: srState.lastError,
         });
       }
@@ -2692,6 +2758,7 @@ export default function App() {
       effectiveNowPlayingSong,
       effectiveIsPlayingMusic,
       musicMuted,
+      srState.muted,
       musicVolumeUnit,
       combinedUnifiedQueue,
       srState.playbackStatus,
@@ -3073,6 +3140,10 @@ export default function App() {
               onRequeueHistoryItem={(historyId) =>
                 songRequestEngine.requeueFromHistory(historyId, 'Streamer')
               }
+              musicMuted={musicMuted || srState.muted}
+              onToggleMusicMute={handleHudToggleMusicMute}
+              musicVolumePercent={unitVolumeToPercent(settings.audioVolume, 0.85)}
+              onMusicVolumeChange={handleHudMusicVolume}
             />
           )}
 
@@ -3158,6 +3229,14 @@ export default function App() {
         nowPlaying={effectiveNowPlayingSong}
         isPlayingMusic={effectiveIsPlayingMusic}
         onTogglePlayMusic={handleTogglePlayMusic}
+        onNextTrack={() => {
+          void handleNextTrack();
+        }}
+        musicMuted={musicMuted || srState.muted}
+        onToggleMusicMute={handleHudToggleMusicMute}
+        musicVolumePercent={unitVolumeToPercent(settings.audioVolume, 0.85)}
+        onMusicVolumeChange={handleHudMusicVolume}
+        songRequestState={srState}
         queueCount={combinedUnifiedQueue.filter((s) => s.status === 'approved' || s.status === 'pending').length}
         masterVolume={unitVolumeToPercent(settings.audioVolume, 0.85)}
         soundboardVolume={unitVolumeToPercent(settings.soundboardVolume, 0.85)}

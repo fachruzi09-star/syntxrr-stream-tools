@@ -23,7 +23,10 @@ import {
   Heart,
   UserPlus,
   ListMusic,
+  SkipForward,
+  Disc3,
 } from 'lucide-react';
+import type { SongRequestState } from '../services/songRequestEngine';
 import {
   isModeAOperatingMode,
   type AlertEvent,
@@ -50,6 +53,13 @@ export interface FloatingHudPanelProps {
   nowPlaying: SongRequest | null;
   isPlayingMusic: boolean;
   onTogglePlayMusic: () => void;
+  onNextTrack?: () => void;
+  musicMuted?: boolean;
+  onToggleMusicMute?: () => void;
+  musicVolumePercent?: number;
+  onMusicVolumeChange?: (percent: number) => void;
+  songRequestState?: SongRequestState;
+  nextQueuedTrack?: { title: string; artist?: string; requester?: string } | null;
   queueCount: number;
   masterVolume: number;
   soundboardVolume: number;
@@ -97,6 +107,13 @@ export const FloatingHudPanel: React.FC<FloatingHudPanelProps> = ({
   nowPlaying,
   isPlayingMusic,
   onTogglePlayMusic,
+  onNextTrack,
+  musicMuted = false,
+  onToggleMusicMute,
+  musicVolumePercent,
+  onMusicVolumeChange,
+  songRequestState,
+  nextQueuedTrack,
   queueCount,
   masterVolume,
   soundboardVolume,
@@ -209,34 +226,171 @@ export const FloatingHudPanel: React.FC<FloatingHudPanelProps> = ({
           </div>
         );
 
-      case 'music':
+      case 'music': {
+        const srStatus = songRequestState?.playbackStatus;
+        const effectiveThumb =
+          songRequestState?.currentTrack?.thumbnailUrl || nowPlaying?.thumbnailUrl;
+        const effectiveRequester =
+          songRequestState?.currentTrack?.requester || nowPlaying?.requesterName;
+        const effectiveProvider =
+          songRequestState?.currentTrack?.platform || nowPlaying?.platform;
+        const effectiveError = songRequestState?.lastError;
+        const volumePct = clampPercent(musicVolumePercent ?? masterVolume, 0, 100);
+        const statusLabel =
+          srStatus === 'searching'
+            ? 'Mencari...'
+            : srStatus === 'preparing'
+            ? 'Memuat...'
+            : srStatus === 'buffering'
+            ? 'Buffering...'
+            : srStatus === 'waiting_for_source'
+            ? 'Menunggu sumber'
+            : srStatus === 'error'
+            ? 'Gagal putar'
+            : isPlayingMusic
+            ? 'Memutar'
+            : nowPlaying
+            ? 'Dijeda'
+            : 'Idle';
+        const nextPreview =
+          nextQueuedTrack ||
+          (songRequestState?.queue[0]
+            ? {
+                title: songRequestState.queue[0].title,
+                artist: songRequestState.queue[0].artist,
+                requester: songRequestState.queue[0].requester,
+              }
+            : null);
+
         return (
-          <div className="space-y-3">
-            <div className="flex items-center gap-3">
-              <button
-                type="button"
-                onClick={onTogglePlayMusic}
-                disabled={!nowPlaying}
-                className="w-11 h-11 shrink-0 rounded-full bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] disabled:bg-[var(--app-surface-elevated)] disabled:text-[var(--app-text-muted)] text-[var(--app-accent-ink)] flex items-center justify-center transition-colors"
-                aria-label={isPlayingMusic ? 'Jeda musik' : 'Putar musik'}
-              >
-                {isPlayingMusic ? <Pause className="w-5 h-5" /> : <Play className="w-5 h-5" />}
-              </button>
-              <div className="min-w-0">
-                <p className="text-sm font-semibold text-[var(--app-text)] truncate">
+          <div className="space-y-2.5">
+            <div className="flex items-center gap-2.5">
+              <div className="w-11 h-11 shrink-0 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] flex items-center justify-center overflow-hidden">
+                {effectiveThumb ? (
+                  <img
+                    src={effectiveThumb}
+                    alt={nowPlaying?.title || 'Cover'}
+                    className="w-full h-full object-cover"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <Disc3 className="w-5 h-5 text-[var(--app-accent-text)]" />
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 text-[10px] font-mono-num">
+                  <span
+                    className={`px-1.5 py-0.5 rounded font-bold ${
+                      isPlayingMusic
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : srStatus === 'error'
+                        ? 'bg-rose-500/20 text-rose-300'
+                        : 'bg-[var(--app-surface-muted)] text-[var(--app-accent-text)]'
+                    }`}
+                  >
+                    {statusLabel}
+                  </span>
+                  {effectiveProvider && (
+                    <span className="text-[var(--app-text-muted)] truncate">{effectiveProvider}</span>
+                  )}
+                </div>
+                <p className="text-xs font-semibold text-[var(--app-text)] truncate mt-0.5">
                   {nowPlaying ? nowPlaying.title : 'Tidak ada lagu aktif'}
                 </p>
-                <p className="text-xs text-[var(--app-text-muted)] truncate">
-                  {nowPlaying ? nowPlaying.artist : 'Pilih lagu di Studio Music'}
+                <p className="text-[11px] text-[var(--app-text-muted)] truncate">
+                  {nowPlaying
+                    ? [
+                        nowPlaying.artist,
+                        effectiveRequester ? `@${effectiveRequester}` : undefined,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')
+                    : 'Ketik !play <judul> atau pilih di Music'}
                 </p>
               </div>
             </div>
-            <div className="flex items-center gap-1.5 text-[11px] font-mono-num text-[var(--app-text-muted)]">
-              <ListMusic className="w-3.5 h-3.5 text-[var(--app-accent-text)]" />
-              <span>{queueCount} item di antrean</span>
+
+            {effectiveError && (
+              <p className="text-[10px] text-rose-300 bg-rose-950/45 border border-rose-700/50 rounded-lg px-2 py-1.5 leading-snug">
+                {effectiveError}
+              </p>
+            )}
+
+            <div className="grid grid-cols-3 gap-1.5">
+              <button
+                type="button"
+                onClick={onTogglePlayMusic}
+                disabled={!nowPlaying && queueCount === 0}
+                className="min-h-[38px] px-2 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] disabled:bg-[var(--app-surface-elevated)] disabled:text-[var(--app-text-muted)] text-[var(--app-accent-ink)] text-[11px] font-bold flex items-center justify-center gap-1 transition-colors"
+                aria-label={isPlayingMusic ? 'Jeda musik' : 'Putar musik'}
+              >
+                {isPlayingMusic ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                <span>{isPlayingMusic ? 'Pause' : 'Play'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onNextTrack?.()}
+                disabled={!onNextTrack || (!nowPlaying && queueCount === 0)}
+                className="min-h-[38px] px-2 rounded-xl bg-[var(--app-surface-muted)] hover:bg-[var(--app-surface-hover)] disabled:opacity-50 border border-[var(--app-border)] text-[var(--app-text)] text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors"
+                aria-label="Lagu berikutnya"
+              >
+                <SkipForward className="w-3.5 h-3.5" />
+                <span>Next</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => (onToggleMusicMute ? onToggleMusicMute() : handleMuteToggle())}
+                className={`min-h-[38px] px-2 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors ${
+                  musicMuted
+                    ? 'bg-rose-950/60 border-rose-700 text-rose-200'
+                    : 'bg-[var(--app-surface-muted)] border-[var(--app-border)] text-[var(--app-text)] hover:bg-[var(--app-surface-hover)]'
+                }`}
+                aria-label={musicMuted ? 'Unmute musik' : 'Mute musik'}
+              >
+                {musicMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                <span>{musicMuted ? 'Unmute' : 'Mute'}</span>
+              </button>
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[10px]">
+                <span className="text-[var(--app-text-secondary)]">Volume Musik</span>
+                <span className="font-mono-num font-bold text-[var(--app-accent-text)]">
+                  {musicMuted ? 'Mute' : `${volumePct}%`}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={volumePct}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  if (onMusicVolumeChange) onMusicVolumeChange(val);
+                  else onMixerChange('audioVolume', val);
+                }}
+                className="w-full h-1.5 rounded-lg cursor-pointer accent-[var(--app-accent)]"
+                aria-label="Volume Musik HUD"
+              />
+            </div>
+
+            <div className="space-y-1 pt-1 border-t border-[var(--app-border)] text-[11px]">
+              <div className="flex items-center gap-1.5 font-mono-num text-[var(--app-text-muted)]">
+                <ListMusic className="w-3.5 h-3.5 text-[var(--app-accent-text)] shrink-0" />
+                <span>{queueCount} item di antrean</span>
+              </div>
+              {nextPreview && (
+                <p className="text-[10px] text-[var(--app-text-secondary)] truncate">
+                  Berikutnya: {nextPreview.title}
+                  {nextPreview.artist ? ` — ${nextPreview.artist}` : ''}
+                </p>
+              )}
             </div>
           </div>
         );
+      }
 
       case 'mixer':
         return (

@@ -231,13 +231,30 @@ export function buildSoundboardModel(
 }
 
 export function buildMusicModel(options: {
-  nowPlaying: { title: string; artist?: string } | null;
+  nowPlaying: {
+    title: string;
+    artist?: string;
+    requester?: string;
+    provider?: string;
+    licenseType?: string;
+  } | null;
   isPlaying: boolean;
   muted: boolean;
   volume: number;
   queue: HudQueueEntry[];
   requestSourceConnected: boolean;
-  playbackStatus?: 'idle' | 'preparing' | 'playing' | 'paused' | 'completed' | 'stopped' | 'error';
+  playbackStatus?:
+    | 'idle'
+    | 'searching'
+    | 'preparing'
+    | 'buffering'
+    | 'playing'
+    | 'paused'
+    | 'skipped'
+    | 'completed'
+    | 'stopped'
+    | 'error'
+    | 'waiting_for_source';
   errorMessage?: string | null;
 }): HudStateModel {
   const {
@@ -251,29 +268,49 @@ export function buildMusicModel(options: {
     errorMessage,
   } = options;
 
-  // Hanya Play/Pause, Next, dan Mute.
+  // Hanya Play/Pause, Next, dan Mute dengan ID konsisten untuk native overlay.
   const buttons: HudButtonModel[] = [
-    { label: isPlaying ? 'Pause' : 'Play', action: 'music.toggle', active: isPlaying },
-    { label: 'Next', action: 'music.next' },
-    { label: muted ? 'Unmute' : 'Mute', action: 'music.mute', active: muted },
+    { id: 'play', label: isPlaying ? 'Pause' : 'Play', action: 'music.toggle', active: isPlaying },
+    { id: 'next', label: 'Next', action: 'music.next' },
+    { id: 'mute', label: muted ? 'Unmute' : 'Mute', action: 'music.mute', active: muted },
   ];
 
   const rows: HudRowModel[] = [];
 
-  const trailingLabel = nowPlaying
-    ? isPlaying
-      ? 'Memutar'
+  const trailingLabel =
+    playbackStatus === 'searching'
+      ? 'Mencari'
       : playbackStatus === 'preparing'
       ? 'Memuat'
+      : playbackStatus === 'buffering'
+      ? 'Buffering'
+      : playbackStatus === 'waiting_for_source'
+      ? 'Menunggu sumber'
       : playbackStatus === 'error'
       ? 'Gagal'
-      : 'Dijeda'
-    : '';
+      : nowPlaying
+      ? isPlaying
+        ? 'Memutar'
+        : 'Dijeda'
+      : '';
+
+  const activeSubParts = nowPlaying
+    ? [
+        nowPlaying.artist,
+        nowPlaying.requester ? `Req: @${nowPlaying.requester}` : undefined,
+        nowPlaying.provider,
+        muted ? 'Mute' : undefined,
+      ].filter(Boolean)
+    : [];
 
   rows.push({
-    label: nowPlaying ? nowPlaying.title : 'Tidak ada lagu aktif',
+    label: nowPlaying
+      ? nowPlaying.title
+      : playbackStatus === 'searching'
+      ? 'Mencari lagu...'
+      : 'Tidak ada lagu aktif',
     sub: nowPlaying
-      ? [nowPlaying.artist, muted ? 'Mute' : undefined].filter(Boolean).join(' · ')
+      ? activeSubParts.join(' · ')
       : errorMessage
       ? errorMessage
       : 'Ketik !play <judul> di chat atau pilih dari Music',
@@ -287,9 +324,9 @@ export function buildMusicModel(options: {
     });
   }
 
-  queue.slice(0, 3).forEach((item, index) => {
+  queue.slice(0, 4).forEach((item, index) => {
     rows.push({
-      label: `${index + 1}. ${item.title}`,
+      label: index === 0 ? `Berikutnya: ${item.title}` : `${index + 1}. ${item.title}`,
       sub: item.artist || 'Queue',
     });
   });
@@ -307,8 +344,14 @@ export function buildMusicModel(options: {
   const statusInfo =
     playbackStatus === 'error'
       ? status('Gagal putar', 'warn')
+      : playbackStatus === 'searching'
+      ? status('Mencari lagu', 'warn')
       : playbackStatus === 'preparing'
       ? status('Memuat lagu', 'warn')
+      : playbackStatus === 'buffering'
+      ? status('Buffering', 'warn')
+      : playbackStatus === 'waiting_for_source'
+      ? status('Menunggu sumber', 'warn')
       : nowPlaying
       ? isPlaying
         ? status('Memutar', 'ok')
@@ -322,10 +365,10 @@ export function buildMusicModel(options: {
     buttons,
     sliders,
     rows,
-    listHeightDp: 128,
+    listHeightDp: 136,
     emptyText: requestSourceConnected
       ? 'Antrean kosong.'
-      : 'Antrean kosong. Perintah !play & !next menunggu sumber event TikTok aktif.',
+      : 'Antrean kosong. Perintah !play menunggu sumber event TikTok aktif.',
   };
 }
 

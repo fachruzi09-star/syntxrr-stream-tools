@@ -1,4 +1,5 @@
 // HTML5 Real Audio Engine for SYNTXRR STREAM TOOLS (Local Audio Playback)
+import { playbackCoordinator } from './playbackCoordinator';
 
 export interface AudioEngineState {
   currentTrackId: string | null;
@@ -33,6 +34,14 @@ class LocalAudioEngine {
   };
 
   constructor() {
+    playbackCoordinator.registerChannel('local_audio', {
+      pauseForFocusLoss: () => {
+        if (this.state.isPlaying) {
+          this.pause();
+        }
+      },
+    });
+
     if (typeof window !== 'undefined') {
       this.audio = new Audio();
       this.audio.preload = 'metadata';
@@ -40,10 +49,21 @@ class LocalAudioEngine {
 
       this.audio.addEventListener('play', () => {
         this.updateState({ isPlaying: true, isLoading: false, error: null });
+        playbackCoordinator.reportChannelState('local_audio', {
+          status: 'playing',
+          trackId: this.state.currentTrackId,
+          title: this.state.title,
+          artist: this.state.artist,
+          provider: 'local_authorized',
+          errorMessage: null,
+        });
       });
 
       this.audio.addEventListener('pause', () => {
         this.updateState({ isPlaying: false });
+        playbackCoordinator.reportChannelState('local_audio', {
+          status: 'paused',
+        });
       });
 
       this.audio.addEventListener('timeupdate', () => {
@@ -60,6 +80,7 @@ class LocalAudioEngine {
 
       this.audio.addEventListener('ended', () => {
         this.updateState({ isPlaying: false, currentTime: 0 });
+        playbackCoordinator.reportChannelState('local_audio', { status: 'completed' });
         this.emitEnded();
       });
 
@@ -68,6 +89,10 @@ class LocalAudioEngine {
           ? `Audio Playback Error (code ${this.audio.error.code}): File may be corrupt or format unsupported.`
           : 'Unable to decode audio stream.';
         this.updateState({ isPlaying: false, isLoading: false, error: errorMsg });
+        playbackCoordinator.reportChannelState('local_audio', {
+          status: 'failed',
+          errorMessage: errorMsg,
+        });
       });
     }
   }
@@ -105,6 +130,7 @@ class LocalAudioEngine {
     if (!this.audio) return false;
 
     try {
+      await playbackCoordinator.acquireMusicFocus('local_audio');
       this.updateState({
         isLoading: true,
         error: null,
@@ -139,6 +165,7 @@ class LocalAudioEngine {
     if (!this.audio) return false;
 
     try {
+      await playbackCoordinator.acquireMusicFocus('local_audio');
       this.updateState({
         isLoading: true,
         error: null,
@@ -170,6 +197,7 @@ class LocalAudioEngine {
   async play(): Promise<void> {
     if (!this.audio || !this.audio.src) return;
     try {
+      await playbackCoordinator.acquireMusicFocus('local_audio');
       await this.audio.play();
       this.updateState({ isPlaying: true, error: null });
     } catch (err: any) {
@@ -187,7 +215,7 @@ class LocalAudioEngine {
     if (this.state.isPlaying) {
       this.pause();
     } else {
-      this.play();
+      void this.play();
     }
   }
 
@@ -220,6 +248,7 @@ class LocalAudioEngine {
     this.audio.pause();
     this.audio.currentTime = 0;
     this.updateState({ isPlaying: false, currentTime: 0 });
+    playbackCoordinator.reportChannelState('local_audio', { status: 'idle', errorMessage: null });
   }
 
   toggleMute(): void {
@@ -247,6 +276,13 @@ class LocalAudioEngine {
       isPlaying: false,
       isLoading: false,
       error: null,
+    });
+    playbackCoordinator.reportChannelState('local_audio', {
+      status: 'idle',
+      trackId: null,
+      title: '',
+      artist: '',
+      errorMessage: null,
     });
   }
 }

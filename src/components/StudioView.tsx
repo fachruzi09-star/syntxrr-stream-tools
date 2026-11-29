@@ -142,6 +142,7 @@ import {
   Copy,
   Lock,
   Volume2,
+  VolumeX,
   Unlock,
   Eye,
   EyeOff,
@@ -3091,23 +3092,43 @@ export const StudioView: React.FC<StudioViewProps> = ({
           >
             {props.showArt !== false && props.showAlbumArt !== false && (
               <div
-                className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 shadow ${
+                className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 shadow overflow-hidden ${
                   srState.isPlaying ? 'bg-[#F2C230] text-zinc-950' : 'bg-zinc-800 text-zinc-300'
                 }`}
               >
-                <Music className="w-4 h-4" />
+                {srState.currentTrack?.thumbnailUrl ? (
+                  <img
+                    src={srState.currentTrack.thumbnailUrl}
+                    alt={srState.currentTrack.title}
+                    className="w-full h-full object-cover"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <Music className="w-4 h-4" />
+                )}
               </div>
             )}
             <div className="min-w-0 flex-1">
               <div className="text-[10px] text-[#F2C230] font-bold truncate">
                 {srState.currentTrack?.title || 'Tidak ada lagu aktif'}
               </div>
-              <div className="text-[8px] text-zinc-400 truncate flex items-center gap-1.5">
+              <div className="text-[8px] text-zinc-300 truncate">
+                {srState.currentTrack
+                  ? [srState.currentTrack.artist, srState.currentTrack.platform].filter(Boolean).join(' · ')
+                  : 'Ketik !play <judul> di chat LIVE'}
+              </div>
+              <div className="text-[8px] text-zinc-400 truncate flex items-center gap-1.5 mt-0.5">
                 <span>
                   {srState.isPlaying
                     ? 'Memutar'
+                    : srState.playbackStatus === 'searching'
+                    ? 'Mencari...'
                     : srState.playbackStatus === 'preparing'
                     ? 'Memuat...'
+                    : srState.playbackStatus === 'buffering'
+                    ? 'Buffering...'
+                    : srState.playbackStatus === 'waiting_for_source'
+                    ? 'Menunggu sumber'
                     : srState.playbackStatus === 'error'
                     ? 'Error'
                     : srState.currentTrack
@@ -3123,6 +3144,11 @@ export const StudioView: React.FC<StudioViewProps> = ({
                   </span>
                 )}
               </div>
+              {srState.queue[0] && (
+                <div className="text-[7px] text-zinc-500 truncate mt-0.5">
+                  Berikutnya: {srState.queue[0].title}
+                </div>
+              )}
               {srState.lastError && (
                 <div className="text-[8px] text-rose-400 truncate mt-0.5">
                   {srState.lastError}
@@ -5971,14 +5997,33 @@ export const StudioView: React.FC<StudioViewProps> = ({
                         </p>
 
                         <div className="p-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] flex items-center justify-between text-xs gap-2">
-                          <div className="min-w-0">
-                            <div className="font-bold text-[var(--app-text)] truncate">
-                              {srState.currentTrack?.title || 'Tidak ada lagu aktif'}
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="w-10 h-10 rounded-lg bg-[var(--app-surface)] border border-[var(--app-border)] flex items-center justify-center shrink-0 overflow-hidden">
+                              {srState.currentTrack?.thumbnailUrl ? (
+                                <img
+                                  src={srState.currentTrack.thumbnailUrl}
+                                  alt={srState.currentTrack.title}
+                                  className="w-full h-full object-cover"
+                                  referrerPolicy="no-referrer"
+                                />
+                              ) : (
+                                <Music className="w-4 h-4 text-[var(--app-accent-text)]" />
+                              )}
                             </div>
-                            <div className="text-[10px] text-[var(--app-accent-text)] truncate tabular-metrics">
-                              {srState.currentTrack
-                                ? `Req: @${srState.currentTrack.requester} · ${srState.playbackStatus}`
-                                : `Antrean: ${srState.queue.length} lagu`}
+                            <div className="min-w-0">
+                              <div className="font-bold text-[var(--app-text)] truncate">
+                                {srState.currentTrack?.title || 'Tidak ada lagu aktif'}
+                              </div>
+                              <div className="text-[10px] text-[var(--app-accent-text)] truncate tabular-metrics">
+                                {srState.currentTrack
+                                  ? `${srState.currentTrack.artist} · Req: @${srState.currentTrack.requester} · ${srState.playbackStatus}${srState.currentTrack.platform ? ` · ${srState.currentTrack.platform}` : ''}`
+                                  : `Antrean: ${srState.queue.length} lagu`}
+                              </div>
+                              {srState.queue[0] && (
+                                <div className="text-[10px] text-[var(--app-text-muted)] truncate">
+                                  Berikutnya: {srState.queue[0].title}
+                                </div>
+                              )}
                             </div>
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
@@ -5998,9 +6043,23 @@ export const StudioView: React.FC<StudioViewProps> = ({
                                 void songRequestEngine.skipTrack('Streamer');
                               }}
                               className="btn-press min-h-[44px] min-w-[44px] rounded-xl bg-[var(--app-surface)] border border-[var(--app-border)] text-[var(--app-text-secondary)] hover:text-[var(--app-text)] flex items-center justify-center"
-                              title="Skip Lagu (!next)"
+                              title="Skip Lagu (Hanya Streamer)"
                             >
                               <FastForward className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                songRequestEngine.setMuted(!srState.muted);
+                              }}
+                              className={`btn-press min-h-[44px] min-w-[44px] rounded-xl border flex items-center justify-center ${
+                                srState.muted
+                                  ? 'bg-rose-950/60 border-rose-700 text-rose-200'
+                                  : 'bg-[var(--app-surface)] border-[var(--app-border)] text-[var(--app-text-secondary)] hover:text-[var(--app-text)]'
+                              }`}
+                              title={srState.muted ? 'Unmute Musik' : 'Mute Musik'}
+                            >
+                              {srState.muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
                             </button>
                           </div>
                         </div>

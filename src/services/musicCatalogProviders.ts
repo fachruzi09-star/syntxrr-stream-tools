@@ -1,0 +1,1618 @@
+import type { LocalAudioTrackMeta } from '../types';
+import {
+  extractYouTubeMusicArtist,
+  YouTubeMusicService,
+} from './youtubeMusicService';
+import { YouTubeService } from './youtubeService';
+import { SpotifyService } from './spotifyService';
+import type {
+  BackendMusicSearchResponse,
+  BackendMusicSourceResponse,
+  BackendMusicTrackDto,
+  CanonicalTrackStatus,
+  MusicCatalogAdapter,
+  MusicCatalogContext,
+  MusicProviderId,
+  MusicProviderKind,
+  MusicProviderStatus,
+  NormalizedTrack,
+  PlayableSourceResolution,
+  RightsValidationResult,
+  TrackAvailabilityResult,
+} from './musicProviderTypes';
+
+const SEARCH_TIMEOUT_MS = 9000;
+const AVAILABILITY_TIMEOUT_MS = 5000;
+
+const BLOCKED_PORTAL_HOSTS = [
+  'youtube.com',
+  'www.youtube.com',
+  'm.youtube.com',
+  'music.youtube.com',
+  'youtu.be',
+  'open.spotify.com',
+  'spotify.com',
+  'soundcloud.com',
+  'm.soundcloud.com',
+  'music.apple.com',
+  'deezer.com',
+  'tidal.com',
+  'tiktok.com',
+  'www.tiktok.com',
+];
+
+const AUDIO_FILE_EXTENSIONS = ['.mp3', '.ogg', '.aac', '.wav', '.flac', '.opus', '.m4a', '.m3u8', '.mpd', '.webm'];
+const BLOCKED_PAGE_EXTENSIONS = ['.html', '.htm', '.php', '.asp', '.aspx', '.jsp', '.xhtml'];
+
+function readClientEnv(key: string): string {
+  try {
+    const metaEnv = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+    if (metaEnv && typeof metaEnv[key] === 'string') {
+      return metaEnv[key]!.trim();
+    }
+  } catch {
+    // ignore outside Vite runtime
+  }
+  try {
+    const procEnv = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+    if (procEnv && typeof procEnv[key] === 'string') {
+      return procEnv[key]!.trim();
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+export function normalizeCatalogText(value: string): string {
+  return (value || '')
+    .toLowerCase()
+    .replace(/\(official.*?\)|\[official.*?\]|\(lyrics.*?\)|\(audio.*?\)|- topic/gi, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function tokenizeCatalogText(value: string): string[] {
+  const norm = normalizeCatalogText(value);
+  return norm ? norm.split(' ').filter((token) => token.length >= 2) : [];
+}
+
+export function isPlayableAudioStreamUrl(rawUrl: string | undefined | null, mimeType?: string): boolean {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('blob:')) return true;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+  if (parsed.username || parsed.password) return false;
+
+  const hostname = parsed.hostname.toLowerCase();
+  if (BLOCKED_PORTAL_HOSTS.some((blocked) => hostname === blocked || hostname.endsWith(`.${blocked}`))) {
+    return false;
+  }
+
+  const pathname = parsed.pathname.toLowerCase();
+  if (BLOCKED_PAGE_EXTENSIONS.some((ext) => pathname.endsWith(ext))) {
+    return false;
+  }
+
+  const hasAudioExt = AUDIO_FILE_EXTENSIONS.some((ext) => pathname.endsWith(ext));
+  if (hasAudioExt) return true;
+
+  const formatParam = (parsed.searchParams.get('format') || parsed.searchParams.get('audioformat') || '').toLowerCase();
+  const hasExplicitAudioFormatParam = /^(audio|mp3|mp31|mp32|ogg|aac|wav|flac|opus|m4a|m3u8|mpd|webm)$/.test(
+    formatParam
+  );
+
+  // Reject bare root URLs ("/") unless explicit stream identifier + audio format query exists
+  if (pathname === '/' || pathname === '') {
+    const hasStreamIdParam = Boolean(
+      parsed.searchParams.get('trackid') || parsed.searchParams.get('id') || parsed.searchParams.get('stream')
+    );
+    return hasExplicitAudioFormatParam && hasStreamIdParam;
+  }
+
+  if (hasExplicitAudioFormatParam) return true;
+
+  if (typeof mimeType === 'string' && /^audio\//i.test(mimeType.trim())) {
+    const lastSegment = pathname.split('/').filter(Boolean).pop() || '';
+    const looksLikeWebArticle =
+      pathname.includes('/about') || pathname.includes('/article') || pathname.includes('/watch');
+    return !looksLikeWebArticle && lastSegment.length > 0;
+  }
+
+  return false;
+}
+
+export async function verifyRemoteStreamAvailability(
+  audioUrl: string,
+  timeoutMs: number = AVAILABILITY_TIMEOUT_MS
+): Promise<TrackAvailabilityResult> {
+  if (!isPlayableAudioStreamUrl(audioUrl)) {
+    return {
+      available: false,
+      status: 'unavailable',
+      reason: 'URL audio tidak valid atau bukan tautan stream audio langsung.',
+    };
+  }
+  if (audioUrl.startsWith('blob:')) {
+    return { available: true, status: 'playable' };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    let response = await fetch(audioUrl, {
+      method: 'HEAD',
+      signal: controller.signal,
+    });
+    if (response.status === 405) {
+      response = await fetch(audioUrl, {
+        method: 'GET',
+        headers: { Range: 'bytes=0-0' },
+        signal: controller.signal,
+      });
+    }
+
+    if (!response.ok && response.status !== 206) {
+      return {
+        available: false,
+        status: 'unavailable',
+        reason: `Stream audio tidak tersedia (HTTP ${response.status}).`,
+      };
+    }
+
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    if (contentType.startsWith('text/html') || contentType.includes('application/xhtml')) {
+      return {
+        available: false,
+        status: 'rejected_by_policy',
+        reason: 'Endpoint mengembalikan halaman web (HTML), bukan stream audio.',
+      };
+    }
+
+    const lenHeader = response.headers.get('content-length');
+    const contentLength = lenHeader ? Number(lenHeader) : undefined;
+    return {
+      available: true,
+      status: 'playable',
+      mimeType: contentType || undefined,
+      contentLength: Number.isFinite(contentLength) ? contentLength : undefined,
+    };
+  } catch (err) {
+    return {
+      available: false,
+      status: 'unavailable',
+      reason:
+        err instanceof Error && err.name === 'AbortError'
+          ? 'Verifikasi stream audio timeout.'
+          : 'Gagal memverifikasi ketersediaan stream audio.',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function scoreTrackRelevance(track: NormalizedTrack, rawQuery: string): number {
+  const normQuery = normalizeCatalogText(rawQuery);
+  const normTitle = normalizeCatalogText(track.title);
+  const normArtist = normalizeCatalogText(track.artist);
+  if (!normQuery || !normTitle) return 0;
+
+  let textScore = 0;
+  if (normTitle === normQuery) textScore += 70;
+  else if (normTitle.startsWith(normQuery)) textScore += 45;
+  else if (normTitle.includes(normQuery)) textScore += 30;
+  else if (normArtist && normArtist.includes(normQuery)) textScore += 20;
+
+  const combined = `${normTitle} ${normArtist}`.trim();
+  if (combined === normQuery) textScore += 25;
+
+  const queryTokens = tokenizeCatalogText(normQuery);
+  if (queryTokens.length > 0) {
+    const titleTokens = new Set(tokenizeCatalogText(normTitle));
+    const artistTokens = new Set(tokenizeCatalogText(normArtist));
+    let matchedCount = 0;
+    for (const token of queryTokens) {
+      if (titleTokens.has(token)) {
+        matchedCount += 1;
+        textScore += 14;
+      } else if (artistTokens.has(token)) {
+        matchedCount += 1;
+        textScore += 10;
+      }
+    }
+    if (matchedCount === queryTokens.length) {
+      textScore += 24;
+    }
+  }
+
+  // Never boost completely unrelated tracks solely because they are playable or cleared.
+  if (textScore <= 0) return 0;
+
+  let score = textScore;
+  if (track.playable && track.status === 'playable') score += 40;
+  if (track.licenseInfo.commercialCleared) score += 15;
+  return score;
+}
+
+export function computeTrackDeduplicationKey(track: NormalizedTrack): string {
+  const normTitle = normalizeCatalogText(track.title);
+  const normArtist = normalizeCatalogText(track.artist);
+  const primaryArtist = normArtist.split(' ')[0] || 'unknown';
+  if (!normTitle) {
+    return `${track.provider}:${track.providerTrackId}`;
+  }
+  return `${normTitle}::${primaryArtist}`;
+}
+
+export function deduplicateAndRankTracks(
+  tracks: NormalizedTrack[],
+  query: string
+): NormalizedTrack[] {
+  const bestByKey = new Map<string, NormalizedTrack>();
+
+  for (const rawTrack of tracks) {
+    const relevanceScore = scoreTrackRelevance(rawTrack, query);
+    const enriched: NormalizedTrack = { ...rawTrack, relevanceScore };
+    const key = computeTrackDeduplicationKey(enriched);
+    const existing = bestByKey.get(key);
+
+    if (!existing) {
+      bestByKey.set(key, enriched);
+      continue;
+    }
+
+    // Do NOT merge distinct songs that share title+firstArtist word if artists clearly diverge or durations differ significantly (> 12s)
+    const normExistingArtist = normalizeCatalogText(existing.artist);
+    const normCandidateArtist = normalizeCatalogText(enriched.artist);
+    const artistsCompatible =
+      normExistingArtist === normCandidateArtist ||
+      normExistingArtist.includes(normCandidateArtist) ||
+      normCandidateArtist.includes(normExistingArtist);
+    const durationsCompatible =
+      existing.durationSec <= 0 ||
+      enriched.durationSec <= 0 ||
+      Math.abs(existing.durationSec - enriched.durationSec) <= 12;
+
+    if (!artistsCompatible || !durationsCompatible) {
+      const distinctKey = `${key}::${enriched.provider}:${enriched.providerTrackId}`;
+      bestByKey.set(distinctKey, enriched);
+      continue;
+    }
+
+    const existingPriority =
+      (existing.playable && existing.status === 'playable' ? 1000 : 0) +
+      (existing.licenseInfo.commercialCleared ? 200 : 0) +
+      (existing.relevanceScore ?? 0);
+    const candidatePriority =
+      (enriched.playable && enriched.status === 'playable' ? 1000 : 0) +
+      (enriched.licenseInfo.commercialCleared ? 200 : 0) +
+      (enriched.relevanceScore ?? 0);
+
+    if (candidatePriority > existingPriority) {
+      bestByKey.set(key, enriched);
+    }
+  }
+
+  return Array.from(bestByKey.values()).sort((a, b) => {
+    if (a.playable !== b.playable) return a.playable ? -1 : 1;
+    if (a.licenseInfo.commercialCleared !== b.licenseInfo.commercialCleared) {
+      return a.licenseInfo.commercialCleared ? -1 : 1;
+    }
+    return (b.relevanceScore ?? 0) - (a.relevanceScore ?? 0);
+  });
+}
+
+// ============================================================================
+// 1. Project Backend Licensed Catalog Adapter (/api/music/*)
+// ============================================================================
+export class BackendMusicCatalogAdapter implements MusicCatalogAdapter {
+  public readonly id: MusicProviderId = 'backend_catalog';
+  public readonly displayName = 'Katalog Resmi (Backend)';
+  public readonly kind: MusicProviderKind = 'backend_proxy';
+
+  private resolveBaseUrl(context: MusicCatalogContext): string {
+    return (context.backendUrl ?? readClientEnv('VITE_MUSIC_BACKEND_URL')).replace(/\/+$/, '');
+  }
+
+  getProviderStatus(context: MusicCatalogContext): MusicProviderStatus {
+    const baseUrl = this.resolveBaseUrl(context);
+    const configured = Boolean(baseUrl && /^https?:\/\//i.test(baseUrl));
+    return {
+      id: this.id,
+      name: this.displayName,
+      kind: this.kind,
+      configured,
+      enabled: configured,
+      supportsPlayableAudio: true,
+      requiresCommercialLicense: true,
+      statusText: configured
+        ? 'Terhubung ke backend katalog proyek'
+        : 'Backend katalog belum dikonfigurasi (VITE_MUSIC_BACKEND_URL)',
+    };
+  }
+
+  private mapDtoToTrack(dto: BackendMusicTrackDto): NormalizedTrack {
+    const validStreamUrl =
+      dto.playable && dto.audioUrl && isPlayableAudioStreamUrl(dto.audioUrl, dto.mimeType)
+        ? dto.audioUrl.trim()
+        : undefined;
+    const commercialCleared = dto.commercialCleared === true;
+    const status: CanonicalTrackStatus = validStreamUrl
+      ? commercialCleared
+        ? 'playable'
+        : 'rejected_by_policy'
+      : dto.availability === 'requires_auth'
+      ? 'pending_authorization'
+      : dto.availability === 'unavailable'
+      ? 'unavailable'
+      : 'metadata_only';
+    const playable = status === 'playable' && Boolean(validStreamUrl);
+    const attributionText =
+      dto.attributionText ||
+      `${dto.title} — ${dto.artist} (${dto.licenseName || 'Licensed Broadcast Audio'})`;
+
+    return {
+      trackId: `backend_${dto.trackId}`,
+      provider: 'backend_catalog',
+      providerTrackId: dto.trackId,
+      title: dto.title.trim(),
+      artist: dto.artist.trim() || 'Unknown Artist',
+      album: dto.album?.trim() || undefined,
+      durationSec: Number.isFinite(dto.durationSec) && (dto.durationSec ?? 0) > 0 ? Math.round(dto.durationSec!) : 0,
+      coverArtUrl: dto.coverArtUrl,
+      externalUrl: dto.externalUrl,
+      playbackSource: validStreamUrl
+        ? { audioUrl: validStreamUrl, mimeType: dto.mimeType, streamVerified: true }
+        : undefined,
+      attribution: attributionText,
+      licenseInfo: {
+        licenseName: dto.licenseName || (commercialCleared ? 'Commercial Broadcast Cleared' : 'Unverified License'),
+        licenseUrl: dto.licenseUrl,
+        commercialCleared,
+        attributionRequired: true,
+        attributionText,
+      },
+      availability: playable ? 'available' : dto.availability || 'unavailable',
+      status,
+      playable,
+      unavailabilityReason: dto.unavailabilityReason,
+    };
+  }
+
+  async search(query: string, context: MusicCatalogContext): Promise<NormalizedTrack[]> {
+    const baseUrl = this.resolveBaseUrl(context);
+    if (!baseUrl || !query.trim()) return [];
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SEARCH_TIMEOUT_MS);
+    try {
+      const url = new URL(`${baseUrl}/api/music/search`);
+      url.searchParams.set('q', query.trim());
+      url.searchParams.set('limit', '8');
+      const res = await fetch(url.toString(), { signal: controller.signal });
+      if (!res.ok) return [];
+      const payload = (await res.json()) as BackendMusicSearchResponse;
+      if (!Array.isArray(payload?.items)) return [];
+      return payload.items
+        .filter((item) => item && item.trackId && item.title)
+        .map((item) => this.mapDtoToTrack(item));
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async getTrackDetails(trackId: string, context: MusicCatalogContext): Promise<NormalizedTrack | null> {
+    const baseUrl = this.resolveBaseUrl(context);
+    if (!baseUrl || !trackId.trim()) return null;
+    const rawId = trackId.replace(/^backend_/, '');
+    try {
+      const res = await fetch(`${baseUrl}/api/music/tracks/${encodeURIComponent(rawId)}`);
+      if (!res.ok) return null;
+      const dto = (await res.json()) as BackendMusicTrackDto;
+      if (!dto?.trackId || !dto?.title) return null;
+      return this.mapDtoToTrack(dto);
+    } catch {
+      return null;
+    }
+  }
+
+  async resolvePlayableSource(
+    trackId: string,
+    context: MusicCatalogContext
+  ): Promise<PlayableSourceResolution> {
+    const baseUrl = this.resolveBaseUrl(context);
+    if (!baseUrl) {
+      return {
+        resolved: false,
+        status: 'pending_authorization',
+        reason: 'Backend katalog proyek belum dikonfigurasi.',
+      };
+    }
+    const rawId = trackId.replace(/^backend_/, '');
+    try {
+      const res = await fetch(`${baseUrl}/api/music/tracks/${encodeURIComponent(rawId)}/source`);
+      if (!res.ok) {
+        return {
+          resolved: false,
+          status: 'unavailable',
+          reason: `Gagal memperoleh sumber audio backend (HTTP ${res.status}).`,
+        };
+      }
+      const data = (await res.json()) as BackendMusicSourceResponse;
+      if (!data.available || !data.audioUrl || !isPlayableAudioStreamUrl(data.audioUrl, data.mimeType)) {
+        return {
+          resolved: false,
+          status: 'unavailable',
+          reason: data.reason || 'Sumber stream audio backend belum tersedia.',
+        };
+      }
+      if (data.commercialCleared === false) {
+        return {
+          resolved: false,
+          status: 'rejected_by_policy',
+          reason: 'Lisensi trek backend belum lolos clearance siaran komersial.',
+        };
+      }
+      return {
+        resolved: true,
+        status: 'playable',
+        audioUrl: data.audioUrl,
+        mimeType: data.mimeType,
+      };
+    } catch {
+      return {
+        resolved: false,
+        status: 'unavailable',
+        reason: 'Koneksi ke backend katalog gagal.',
+      };
+    }
+  }
+
+  validatePlaybackRights(track: NormalizedTrack): RightsValidationResult {
+    if (!track.licenseInfo.commercialCleared) {
+      return {
+        allowed: false,
+        status: 'rejected_by_policy',
+        commercialCleared: false,
+        reason: 'Trek tidak memiliki clearance hak siar komersial.',
+      };
+    }
+    if (!isPlayableAudioStreamUrl(track.playbackSource?.audioUrl, track.playbackSource?.mimeType)) {
+      return {
+        allowed: false,
+        status: 'unavailable',
+        commercialCleared: true,
+        reason: 'Sumber audio terverifikasi tidak ditemukan.',
+      };
+    }
+    return { allowed: true, status: 'playable', commercialCleared: true };
+  }
+
+  getAttribution(track: NormalizedTrack): string {
+    return track.licenseInfo.attributionText || track.attribution;
+  }
+
+  async getAvailability(
+    track: NormalizedTrack,
+    context: MusicCatalogContext
+  ): Promise<TrackAvailabilityResult> {
+    if (!track.playbackSource?.audioUrl) {
+      return { available: false, status: 'pending_source', reason: 'URL audio belum tersedia.' };
+    }
+    if (context.verifyRemoteStreamAvailability === false) {
+      return {
+        available: isPlayableAudioStreamUrl(track.playbackSource.audioUrl, track.playbackSource.mimeType),
+        status: track.status,
+      };
+    }
+    return verifyRemoteStreamAvailability(track.playbackSource.audioUrl);
+  }
+}
+
+// ============================================================================
+// 2. Jamendo Official API v3 Adapter (Commercial / CC Cleared)
+// ============================================================================
+interface JamendoApiTrack {
+  id: string;
+  name: string;
+  duration?: number;
+  artist_name?: string;
+  album_name?: string;
+  album_image?: string;
+  image?: string;
+  audio?: string;
+  audiodownload?: string;
+  shareurl?: string;
+  license_ccurl?: string;
+  licenses?: {
+    ccnc?: boolean;
+    ccnd?: boolean;
+    ccsa?: boolean;
+    cczero?: boolean;
+  };
+}
+
+export class JamendoCatalogAdapter implements MusicCatalogAdapter {
+  public readonly id: MusicProviderId = 'jamendo';
+  public readonly displayName = 'Jamendo Catalog';
+  public readonly kind: MusicProviderKind = 'licensed_playable';
+
+  private resolveClientId(context: MusicCatalogContext): string {
+    return (context.jamendoClientId ?? readClientEnv('VITE_JAMENDO_CLIENT_ID')).trim();
+  }
+
+  getProviderStatus(context: MusicCatalogContext): MusicProviderStatus {
+    const clientId = this.resolveClientId(context);
+    const configured = Boolean(clientId);
+    return {
+      id: this.id,
+      name: this.displayName,
+      kind: this.kind,
+      configured,
+      enabled: configured,
+      supportsPlayableAudio: true,
+      requiresCommercialLicense: true,
+      statusText: configured
+        ? 'Client ID Jamendo terkonfigurasi'
+        : 'Membutuhkan Client ID Jamendo milik proyek (VITE_JAMENDO_CLIENT_ID)',
+    };
+  }
+
+  private mapJamendoTrack(
+    raw: JamendoApiTrack,
+    context: MusicCatalogContext
+  ): NormalizedTrack {
+    const licenseUrl = (raw.license_ccurl || '').toLowerCase();
+    const isNonCommercial =
+      raw.licenses?.ccnc === true ||
+      licenseUrl.includes('-nc') ||
+      licenseUrl.includes('/by-nc');
+    const isCommercialCleared = Boolean(context.jamendoCommercialLicensed) || (!isNonCommercial && (Boolean(raw.licenses?.cczero) || licenseUrl.includes('creativecommons.org/')));
+    const audioUrl =
+      raw.audio && isPlayableAudioStreamUrl(raw.audio, 'audio/mpeg') ? raw.audio : undefined;
+    const status: CanonicalTrackStatus = !isCommercialCleared
+      ? 'rejected_by_policy'
+      : audioUrl
+      ? 'playable'
+      : 'unavailable';
+
+    const title = (raw.name || '').trim() || 'Untitled Track';
+    const artist = (raw.artist_name || '').trim() || 'Jamendo Artist';
+    const licenseName = isNonCommercial
+      ? 'CC BY-NC (Non-Commercial)'
+      : raw.licenses?.cczero
+      ? 'CC0 Public Domain'
+      : 'Jamendo / Creative Commons Commercial';
+    const attributionText = `${title} — ${artist} (${licenseName} · Jamendo)`;
+
+    return {
+      trackId: `jamendo_${raw.id}`,
+      provider: 'jamendo',
+      providerTrackId: String(raw.id),
+      title,
+      artist,
+      album: raw.album_name?.trim() || undefined,
+      durationSec: Number.isFinite(raw.duration) && (raw.duration ?? 0) > 0 ? Math.round(raw.duration!) : 0,
+      coverArtUrl: raw.album_image || raw.image || undefined,
+      externalUrl: raw.shareurl || undefined,
+      playbackSource: audioUrl
+        ? { audioUrl, mimeType: 'audio/mpeg', streamVerified: true }
+        : undefined,
+      attribution: attributionText,
+      licenseInfo: {
+        licenseName,
+        licenseUrl: raw.license_ccurl,
+        commercialCleared: isCommercialCleared,
+        attributionRequired: true,
+        attributionText,
+      },
+      availability: status === 'playable' ? 'available' : status === 'rejected_by_policy' ? 'policy_blocked' : 'unavailable',
+      status,
+      playable: status === 'playable',
+      unavailabilityReason: !isCommercialCleared
+        ? 'Trek Jamendo berlisensi Non-Commercial (CC-NC) ditolak untuk siaran komersial.'
+        : !audioUrl
+        ? 'URL stream Jamendo tidak tersedia.'
+        : undefined,
+    };
+  }
+
+  async search(query: string, context: MusicCatalogContext): Promise<NormalizedTrack[]> {
+    const clientId = this.resolveClientId(context);
+    if (!clientId || !query.trim()) return [];
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SEARCH_TIMEOUT_MS);
+    try {
+      const url = new URL('https://api.jamendo.com/v3.0/tracks/');
+      url.searchParams.set('client_id', clientId);
+      url.searchParams.set('format', 'json');
+      url.searchParams.set('limit', '8');
+      url.searchParams.set('search', query.trim());
+      url.searchParams.set('include', 'licenses');
+      url.searchParams.set('audioformat', 'mp32');
+
+      const res = await fetch(url.toString(), { signal: controller.signal });
+      if (!res.ok) return [];
+      const payload = (await res.json()) as { results?: JamendoApiTrack[] };
+      if (!Array.isArray(payload?.results)) return [];
+      return payload.results
+        .filter((item) => item && item.id && item.name)
+        .map((item) => this.mapJamendoTrack(item, context));
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async getTrackDetails(trackId: string, context: MusicCatalogContext): Promise<NormalizedTrack | null> {
+    const clientId = this.resolveClientId(context);
+    if (!clientId) return null;
+    const rawId = trackId.replace(/^jamendo_/, '');
+    try {
+      const url = new URL('https://api.jamendo.com/v3.0/tracks/');
+      url.searchParams.set('client_id', clientId);
+      url.searchParams.set('format', 'json');
+      url.searchParams.set('id', rawId);
+      url.searchParams.set('include', 'licenses');
+      url.searchParams.set('audioformat', 'mp32');
+      const res = await fetch(url.toString());
+      if (!res.ok) return null;
+      const payload = (await res.json()) as { results?: JamendoApiTrack[] };
+      const first = payload?.results?.[0];
+      return first ? this.mapJamendoTrack(first, context) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async resolvePlayableSource(
+    trackId: string,
+    context: MusicCatalogContext
+  ): Promise<PlayableSourceResolution> {
+    const track = await this.getTrackDetails(trackId, context);
+    if (!track) {
+      return { resolved: false, status: 'unavailable', reason: 'Detail trek Jamendo tidak ditemukan.' };
+    }
+    const rights = this.validatePlaybackRights(track);
+    if (!rights.allowed) {
+      return { resolved: false, status: rights.status, reason: rights.reason };
+    }
+    return {
+      resolved: true,
+      status: 'playable',
+      audioUrl: track.playbackSource?.audioUrl,
+      mimeType: track.playbackSource?.mimeType || 'audio/mpeg',
+    };
+  }
+
+  validatePlaybackRights(track: NormalizedTrack): RightsValidationResult {
+    if (!track.licenseInfo.commercialCleared) {
+      return {
+        allowed: false,
+        status: 'rejected_by_policy',
+        commercialCleared: false,
+        reason: 'Lisensi Non-Commercial tidak diperbolehkan tanpa perjanjian B2B Jamendo Licensing.',
+      };
+    }
+    return { allowed: true, status: 'playable', commercialCleared: true };
+  }
+
+  getAttribution(track: NormalizedTrack): string {
+    return track.attribution;
+  }
+
+  async getAvailability(
+    track: NormalizedTrack,
+    context: MusicCatalogContext
+  ): Promise<TrackAvailabilityResult> {
+    if (!track.playbackSource?.audioUrl) {
+      return { available: false, status: 'unavailable', reason: 'Stream audio Jamendo kosong.' };
+    }
+    if (context.verifyRemoteStreamAvailability === false) {
+      return { available: true, status: 'playable', mimeType: 'audio/mpeg' };
+    }
+    return verifyRemoteStreamAvailability(track.playbackSource.audioUrl);
+  }
+}
+
+// ============================================================================
+// 3. Internet Archive Open CC / Public Domain Music Adapter (Zero-Key Public)
+// ============================================================================
+const ALLOWED_COMMERCIAL_CC_URL_PREFIXES = [
+  'creativecommons.org/publicdomain/zero/1.0',
+  'creativecommons.org/publicdomain/mark/1.0',
+  'creativecommons.org/licenses/by/',
+  'creativecommons.org/licenses/by-sa/',
+];
+
+export function isCommercialClearedLicenseUrl(rawLicenseUrl: string | undefined | null): boolean {
+  if (typeof rawLicenseUrl !== 'string' || !rawLicenseUrl.trim()) return false;
+  const lower = rawLicenseUrl.toLowerCase();
+  if (lower.includes('by-nc') || lower.includes('-nc') || lower.includes('-nd')) {
+    return false;
+  }
+  return ALLOWED_COMMERCIAL_CC_URL_PREFIXES.some((prefix) => lower.includes(prefix));
+}
+
+interface ArchiveSearchDoc {
+  identifier?: string;
+  title?: string;
+  creator?: string | string[];
+  licenseurl?: string;
+}
+
+interface ArchiveFileMeta {
+  name?: string;
+  format?: string;
+  length?: string;
+  title?: string;
+  artist?: string;
+}
+
+export class InternetArchiveMusicAdapter implements MusicCatalogAdapter {
+  public readonly id: MusicProviderId = 'internet_archive';
+  public readonly displayName = 'Open CC Archive';
+  public readonly kind: MusicProviderKind = 'open_cc_playable';
+
+  getProviderStatus(context: MusicCatalogContext): MusicProviderStatus {
+    const enabled = context.enableOpenCcCatalog === true;
+    return {
+      id: this.id,
+      name: this.displayName,
+      kind: this.kind,
+      configured: true,
+      enabled,
+      supportsPlayableAudio: true,
+      requiresCommercialLicense: false,
+      statusText: enabled
+        ? 'Aktif (CC0 / CC BY / CC BY-SA / Public Domain)'
+        : 'Nonaktif (opsional fallback CC bebas royalti)',
+    };
+  }
+
+  async search(query: string, context: MusicCatalogContext): Promise<NormalizedTrack[]> {
+    if (context.enableOpenCcCatalog !== true) return [];
+    const tokens = tokenizeCatalogText(query);
+    if (tokens.length === 0) return [];
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SEARCH_TIMEOUT_MS);
+    try {
+      const searchUrl = new URL('https://archive.org/advancedsearch.php');
+      const termQuery = tokens.slice(0, 4).join(' AND ');
+      searchUrl.searchParams.set(
+        'q',
+        `mediatype:(audio) AND (${termQuery}) AND (licenseurl:(*licenses/by/* OR *publicdomain/zero* OR *licenses/by-sa/*))`
+      );
+      searchUrl.searchParams.set('fl[]', 'identifier,title,creator,licenseurl');
+      searchUrl.searchParams.set('rows', '5');
+      searchUrl.searchParams.set('page', '1');
+      searchUrl.searchParams.set('output', 'json');
+
+      const res = await fetch(searchUrl.toString(), { signal: controller.signal });
+      if (!res.ok) return [];
+      const payload = (await res.json()) as { response?: { docs?: ArchiveSearchDoc[] } };
+      const docs = Array.isArray(payload?.response?.docs) ? payload.response!.docs! : [];
+
+      const tracks: NormalizedTrack[] = [];
+      for (const doc of docs.slice(0, 4)) {
+        if (!doc?.identifier || !doc?.title || !isCommercialClearedLicenseUrl(doc.licenseurl)) {
+          continue;
+        }
+        const detail = await this.fetchArchiveItemAsTrack(doc.identifier, query, doc, context);
+        if (detail) tracks.push(detail);
+      }
+      return tracks;
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async fetchArchiveItemAsTrack(
+    identifier: string,
+    query: string,
+    docHint?: ArchiveSearchDoc,
+    _context?: MusicCatalogContext
+  ): Promise<NormalizedTrack | null> {
+    try {
+      const metaRes = await fetch(`https://archive.org/metadata/${encodeURIComponent(identifier)}`);
+      if (!metaRes.ok) return null;
+      const metaJson = (await metaRes.json()) as {
+        metadata?: {
+          title?: string;
+          creator?: string | string[];
+          licenseurl?: string;
+          subject?: string | string[];
+        };
+        files?: ArchiveFileMeta[];
+      };
+
+      const licenseUrl = metaJson?.metadata?.licenseurl || docHint?.licenseurl;
+      if (!isCommercialClearedLicenseUrl(licenseUrl)) return null;
+
+      const files = Array.isArray(metaJson?.files) ? metaJson.files : [];
+      const audioFile =
+        files.find((f) => typeof f.name === 'string' && /\.mp3$/i.test(f.name) && (f.format || '').toLowerCase().includes('mp3')) ||
+        files.find((f) => typeof f.name === 'string' && /\.(ogg|m4a|flac|mp3)$/i.test(f.name));
+      if (!audioFile?.name) return null;
+
+      const rawCreator = metaJson?.metadata?.creator ?? docHint?.creator;
+      const artist = Array.isArray(rawCreator)
+        ? String(rawCreator[0] || 'CC Creator')
+        : String(rawCreator || 'CC Creator').trim();
+      const title = String(audioFile.title || metaJson?.metadata?.title || docHint?.title || identifier).trim();
+
+      // Guard relevance strictly so unrelated netlabel compilations do not hijack missing song searches
+      const queryTokens = tokenizeCatalogText(query);
+      const hayTokens = new Set(tokenizeCatalogText(`${title} ${artist}`));
+      const overlap = queryTokens.filter((t) => hayTokens.has(t)).length;
+      if (queryTokens.length >= 2 && overlap < Math.ceil(queryTokens.length * 0.5)) {
+        return null;
+      }
+      if (queryTokens.length === 1 && overlap === 0) {
+        return null;
+      }
+
+      const encodedFileName = audioFile.name
+        .split('/')
+        .map((seg) => encodeURIComponent(seg))
+        .join('/');
+      const audioUrl = `https://archive.org/download/${encodeURIComponent(identifier)}/${encodedFileName}`;
+      if (!isPlayableAudioStreamUrl(audioUrl, 'audio/mpeg')) return null;
+
+      const durSec = Number(audioFile.length);
+      const licenseName = licenseUrl?.toLowerCase().includes('zero')
+        ? 'CC0 Public Domain'
+        : licenseUrl?.toLowerCase().includes('by-sa')
+        ? 'CC BY-SA (Open CC)'
+        : 'CC BY (Open CC)';
+      const attributionText = `${title} — ${artist} (${licenseName} · Internet Archive)`;
+
+      return {
+        trackId: `archive_${identifier}`,
+        provider: 'internet_archive',
+        providerTrackId: identifier,
+        title,
+        artist,
+        durationSec: Number.isFinite(durSec) && durSec > 0 ? Math.round(durSec) : 0,
+        externalUrl: `https://archive.org/details/${encodeURIComponent(identifier)}`,
+        playbackSource: {
+          audioUrl,
+          mimeType: audioFile.name.toLowerCase().endsWith('.ogg') ? 'audio/ogg' : 'audio/mpeg',
+          streamVerified: false,
+        },
+        attribution: attributionText,
+        licenseInfo: {
+          licenseName,
+          licenseUrl: licenseUrl || undefined,
+          commercialCleared: true,
+          attributionRequired: true,
+          attributionText,
+        },
+        availability: 'available',
+        status: 'playable',
+        playable: true,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async getTrackDetails(trackId: string, context: MusicCatalogContext): Promise<NormalizedTrack | null> {
+    if (context.enableOpenCcCatalog !== true) return null;
+    const rawId = trackId.replace(/^archive_/, '');
+    return this.fetchArchiveItemAsTrack(rawId, rawId, undefined, context);
+  }
+
+  async resolvePlayableSource(
+    trackId: string,
+    context: MusicCatalogContext
+  ): Promise<PlayableSourceResolution> {
+    const track = await this.getTrackDetails(trackId, context);
+    if (!track?.playbackSource?.audioUrl) {
+      return {
+        resolved: false,
+        status: 'unavailable',
+        reason: 'Sumber audio Open CC tidak ditemukan atau tidak memenuhi lisensi.',
+      };
+    }
+    return {
+      resolved: true,
+      status: 'playable',
+      audioUrl: track.playbackSource.audioUrl,
+      mimeType: track.playbackSource.mimeType || 'audio/mpeg',
+    };
+  }
+
+  validatePlaybackRights(track: NormalizedTrack): RightsValidationResult {
+    if (!isCommercialClearedLicenseUrl(track.licenseInfo.licenseUrl)) {
+      return {
+        allowed: false,
+        status: 'rejected_by_policy',
+        commercialCleared: false,
+        reason: 'Lisensi bukan CC0 / CC BY / CC BY-SA.',
+      };
+    }
+    return { allowed: true, status: 'playable', commercialCleared: true };
+  }
+
+  getAttribution(track: NormalizedTrack): string {
+    return track.attribution;
+  }
+
+  async getAvailability(
+    track: NormalizedTrack,
+    context: MusicCatalogContext
+  ): Promise<TrackAvailabilityResult> {
+    if (!track.playbackSource?.audioUrl) {
+      return { available: false, status: 'unavailable', reason: 'Stream audio kosong.' };
+    }
+    if (context.verifyRemoteStreamAvailability === false) {
+      return { available: true, status: 'playable', mimeType: track.playbackSource.mimeType };
+    }
+    return verifyRemoteStreamAvailability(track.playbackSource.audioUrl);
+  }
+}
+
+// ============================================================================
+// 4. Local Authorized Audio Catalog Adapter (Lazy Studio Assets & Local Library)
+// ============================================================================
+export class LocalAuthorizedCatalogAdapter implements MusicCatalogAdapter {
+  public readonly id: MusicProviderId = 'local_authorized';
+  public readonly displayName = 'Koleksi Audio Lokal (Authorized)';
+  public readonly kind: MusicProviderKind = 'local_authorized';
+
+  getProviderStatus(context: MusicCatalogContext): MusicProviderStatus {
+    const enabled = context.enableLocalAuthorizedCatalog === true;
+    return {
+      id: this.id,
+      name: this.displayName,
+      kind: this.kind,
+      configured: Boolean(context.getStudioAudioAssetsMeta || context.getLocalTracksMeta),
+      enabled,
+      supportsPlayableAudio: true,
+      requiresCommercialLicense: false,
+      statusText: enabled
+        ? 'Aktif (menggunakan aset audio Studio/Lokal secara lazy)'
+        : 'Nonaktif',
+    };
+  }
+
+  async search(query: string, context: MusicCatalogContext): Promise<NormalizedTrack[]> {
+    if (context.enableLocalAuthorizedCatalog !== true) return [];
+    const queryTokens = tokenizeCatalogText(query);
+    if (queryTokens.length === 0) return [];
+
+    const candidates: NormalizedTrack[] = [];
+
+    if (context.getStudioAudioAssetsMeta) {
+      try {
+        const assets = await context.getStudioAudioAssetsMeta();
+        for (const asset of assets) {
+          const cleanName = asset.name.replace(/\.[a-z0-9]{2,5}$/i, '').replace(/[_-]+/g, ' ').trim();
+          const candidate: NormalizedTrack = {
+            trackId: `local_studio_${asset.id}`,
+            provider: 'local_authorized',
+            providerTrackId: asset.id,
+            title: cleanName || asset.name,
+            artist: 'Studio Local Audio',
+            durationSec: 0,
+            playbackSource: {
+              localAssetId: asset.id,
+              mimeType: asset.mimeType || 'audio/mpeg',
+              isBlobBacked: true,
+            },
+            attribution: 'Audio Lokal Milik Streamer (Studio Media Storage)',
+            licenseInfo: {
+              licenseName: 'Local Authorized Asset',
+              commercialCleared: true,
+              attributionRequired: false,
+              attributionText:
+                'Audio lokal milik streamer. Hak siar dan izin penggunaan tetap menjadi tanggung jawab streamer.',
+              policyNote: 'Aset disimpan terindeks di perangkat tanpa memuat Blob ke RAM hingga diputar.',
+            },
+            availability: 'available',
+            status: 'playable',
+            playable: true,
+          };
+          const score = scoreTrackRelevance(candidate, query);
+          if (score >= 45) {
+            candidates.push({ ...candidate, relevanceScore: score });
+          }
+        }
+      } catch {
+        // ignore storage read issues safely
+      }
+    }
+
+    if (context.getLocalTracksMeta) {
+      try {
+        const metas: LocalAudioTrackMeta[] = await context.getLocalTracksMeta();
+        for (const meta of metas) {
+          const hasLiveSessionHandle = Boolean(context.getSessionLocalFile?.(meta.id));
+          const candidate: NormalizedTrack = {
+            trackId: `local_session_${meta.id}`,
+            provider: 'local_authorized',
+            providerTrackId: meta.id,
+            title: (meta.title || meta.filename).trim(),
+            artist: (meta.artist || 'Local Library').trim(),
+            durationSec: Number.isFinite(meta.duration) ? Math.round(meta.duration) : 0,
+            playbackSource: hasLiveSessionHandle
+              ? {
+                  localSessionTrackId: meta.id,
+                  mimeType: meta.mimeType || 'audio/mpeg',
+                  isBlobBacked: true,
+                }
+              : undefined,
+            attribution: 'Audio Lokal Milik Streamer (Music Center)',
+            licenseInfo: {
+              licenseName: 'Local Authorized Asset',
+              commercialCleared: true,
+              attributionRequired: false,
+              attributionText:
+                'Audio lokal milik streamer. Hak siar dan izin penggunaan tetap menjadi tanggung jawab streamer.',
+            },
+            availability: hasLiveSessionHandle ? 'available' : 'unavailable',
+            status: hasLiveSessionHandle ? 'playable' : 'unavailable',
+            playable: hasLiveSessionHandle,
+            unavailabilityReason: hasLiveSessionHandle
+              ? undefined
+              : 'File audio lokal sesi sebelumnya belum dimuat ulang di Music Center.',
+          };
+          const score = scoreTrackRelevance(candidate, query);
+          if (score >= 45) {
+            candidates.push({ ...candidate, relevanceScore: score });
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    return candidates;
+  }
+
+  async getTrackDetails(trackId: string, context: MusicCatalogContext): Promise<NormalizedTrack | null> {
+    if (trackId.startsWith('local_studio_') && context.getStudioAudioAssetsMeta) {
+      const assetId = trackId.replace(/^local_studio_/, '');
+      const assets = await context.getStudioAudioAssetsMeta();
+      const asset = assets.find((a) => a.id === assetId);
+      if (!asset) return null;
+      const cleanName = asset.name.replace(/\.[a-z0-9]{2,5}$/i, '').replace(/[_-]+/g, ' ').trim();
+      return {
+        trackId,
+        provider: 'local_authorized',
+        providerTrackId: asset.id,
+        title: cleanName || asset.name,
+        artist: 'Studio Local Audio',
+        durationSec: 0,
+        playbackSource: { localAssetId: asset.id, mimeType: asset.mimeType, isBlobBacked: true },
+        attribution: 'Audio Lokal Milik Streamer (Studio Media Storage)',
+        licenseInfo: {
+          licenseName: 'Local Authorized Asset',
+          commercialCleared: true,
+          attributionRequired: false,
+          attributionText: 'Audio lokal milik streamer. Hak siar tetap tanggung jawab streamer.',
+        },
+        availability: 'available',
+        status: 'playable',
+        playable: true,
+      };
+    }
+
+    if (trackId.startsWith('local_session_') && context.getLocalTracksMeta) {
+      const id = trackId.replace(/^local_session_/, '');
+      const metas = await context.getLocalTracksMeta();
+      const meta = metas.find((m) => m.id === id);
+      if (!meta) return null;
+      const hasFile = Boolean(context.getSessionLocalFile?.(meta.id));
+      return {
+        trackId,
+        provider: 'local_authorized',
+        providerTrackId: meta.id,
+        title: meta.title,
+        artist: meta.artist,
+        durationSec: meta.duration,
+        playbackSource: hasFile
+          ? { localSessionTrackId: meta.id, mimeType: meta.mimeType, isBlobBacked: true }
+          : undefined,
+        attribution: 'Audio Lokal Milik Streamer (Music Center)',
+        licenseInfo: {
+          licenseName: 'Local Authorized Asset',
+          commercialCleared: true,
+          attributionRequired: false,
+          attributionText: 'Audio lokal milik streamer. Hak siar tetap tanggung jawab streamer.',
+        },
+        availability: hasFile ? 'available' : 'unavailable',
+        status: hasFile ? 'playable' : 'unavailable',
+        playable: hasFile,
+      };
+    }
+    return null;
+  }
+
+  async resolvePlayableSource(
+    trackId: string,
+    context: MusicCatalogContext
+  ): Promise<PlayableSourceResolution> {
+    if (trackId.startsWith('local_studio_') || (!trackId.startsWith('local_session_') && context.loadStudioAssetBlob)) {
+      const assetId = trackId.replace(/^local_studio_/, '');
+      if (!context.loadStudioAssetBlob) {
+        return { resolved: false, status: 'unavailable', reason: 'Loader aset Studio tidak tersedia.' };
+      }
+      const loaded = await context.loadStudioAssetBlob(assetId);
+      if (!loaded?.blob) {
+        return { resolved: false, status: 'unavailable', reason: 'File audio lokal Studio tidak ditemukan.' };
+      }
+      return {
+        resolved: true,
+        status: 'playable',
+        blob: loaded.blob,
+        mimeType: loaded.mimeType || loaded.blob.type || 'audio/mpeg',
+        localAssetId: assetId,
+      };
+    }
+
+    const sessionId = trackId.replace(/^local_session_/, '');
+    const file = context.getSessionLocalFile?.(sessionId);
+    if (!file) {
+      return {
+        resolved: false,
+        status: 'unavailable',
+        reason: 'File audio lokal sesi belum dipilih ulang di perangkat.',
+      };
+    }
+    return {
+      resolved: true,
+      status: 'playable',
+      blob: file,
+      mimeType: file.type || 'audio/mpeg',
+      localSessionTrackId: sessionId,
+    };
+  }
+
+  validatePlaybackRights(): RightsValidationResult {
+    return {
+      allowed: true,
+      status: 'playable',
+      commercialCleared: true,
+      reason: 'Aset lokal milik streamer (tanggung jawab lisensi pada streamer).',
+    };
+  }
+
+  getAttribution(track: NormalizedTrack): string {
+    return track.licenseInfo.attributionText || track.attribution;
+  }
+
+  async getAvailability(
+    track: NormalizedTrack,
+    context: MusicCatalogContext
+  ): Promise<TrackAvailabilityResult> {
+    if (track.playbackSource?.localAssetId && context.loadStudioAssetBlob) {
+      const loaded = await context.loadStudioAssetBlob(track.playbackSource.localAssetId);
+      if (loaded?.blob) {
+        return {
+          available: true,
+          status: 'playable',
+          mimeType: loaded.mimeType || loaded.blob.type,
+          contentLength: loaded.blob.size,
+        };
+      }
+      return { available: false, status: 'unavailable', reason: 'Aset audio lokal tidak ditemukan di storage.' };
+    }
+    if (track.playbackSource?.localSessionTrackId) {
+      const file = context.getSessionLocalFile?.(track.playbackSource.localSessionTrackId);
+      return file
+        ? { available: true, status: 'playable', mimeType: file.type, contentLength: file.size }
+        : { available: false, status: 'unavailable', reason: 'File sesi lokal tidak tersedia.' };
+    }
+    return { available: false, status: 'unavailable', reason: 'Aset audio lokal belum siap.' };
+  }
+}
+
+// ============================================================================
+// 5. YouTube Music & YouTube Discovery Adapter (Metadata-Only, Compliant)
+// ============================================================================
+export class YouTubeDiscoveryAdapter implements MusicCatalogAdapter {
+  public readonly id: MusicProviderId = 'youtube_music';
+  public readonly displayName = 'YouTube Music Discovery';
+  public readonly kind: MusicProviderKind = 'discovery_metadata';
+
+  private resolveKey(context: MusicCatalogContext): string {
+    return (context.youtubeApiKey ?? readClientEnv('VITE_YOUTUBE_API_KEY')).trim();
+  }
+
+  getProviderStatus(context: MusicCatalogContext): MusicProviderStatus {
+    const configured = Boolean(this.resolveKey(context));
+    return {
+      id: this.id,
+      name: this.displayName,
+      kind: this.kind,
+      configured,
+      enabled: configured,
+      supportsPlayableAudio: false,
+      requiresCommercialLicense: false,
+      statusText: configured
+        ? 'Discovery metadata aktif (non-playable deep-link)'
+        : 'YouTube Data API v3 Key belum diatur',
+    };
+  }
+
+  async search(query: string, context: MusicCatalogContext): Promise<NormalizedTrack[]> {
+    const apiKey = this.resolveKey(context);
+    if (!apiKey || !query.trim()) return [];
+
+    const ytm = await YouTubeMusicService.searchMusicCatalog(query.trim(), apiKey);
+    if (ytm.success && ytm.results.length > 0) {
+      return ytm.results.map((item) => ({
+        trackId: `ytm_${item.id}`,
+        provider: 'youtube_music' as const,
+        providerTrackId: item.id,
+        title: item.title,
+        artist: item.artist,
+        durationSec: 0,
+        coverArtUrl: item.thumbnailUrl,
+        externalUrl: item.musicUrl,
+        attribution: `${item.title} — ${item.artist} (Referensi YouTube Music)`,
+        licenseInfo: {
+          licenseName: 'YouTube Discovery Metadata Only',
+          commercialCleared: false,
+          attributionRequired: true,
+          attributionText: 'Metadata katalog resmi YouTube Data API v3. Tidak menyediakan stream audio.',
+        },
+        availability: 'metadata_only' as const,
+        status: 'metadata_only' as const,
+        playable: false,
+        unavailabilityReason: `Lagu "${item.title}" ditemukan sebagai metadata YouTube Music, tetapi playback otomatis membutuhkan sumber audio berlisensi.`,
+      }));
+    }
+
+    if (!ytm.success && !ytm.isKeyMissing) return [];
+
+    const yt = await YouTubeService.searchCatalog(query.trim(), apiKey);
+    if (!yt.success || yt.results.length === 0) return [];
+    return yt.results.map((item) => {
+      const artist = extractYouTubeMusicArtist(item.channelTitle);
+      return {
+        trackId: `yt_${item.id}`,
+        provider: 'youtube' as const,
+        providerTrackId: item.id,
+        title: item.title,
+        artist,
+        durationSec: 0,
+        coverArtUrl: item.thumbnailUrl,
+        externalUrl: item.videoUrl,
+        attribution: `${item.title} — ${artist} (Referensi YouTube)`,
+        licenseInfo: {
+          licenseName: 'YouTube Discovery Metadata Only',
+          commercialCleared: false,
+          attributionRequired: true,
+          attributionText: 'Metadata katalog resmi YouTube Data API v3. Tidak menyediakan stream audio.',
+        },
+        availability: 'metadata_only' as const,
+        status: 'metadata_only' as const,
+        playable: false,
+        unavailabilityReason: `Lagu "${item.title}" ditemukan sebagai metadata YouTube, tetapi playback otomatis membutuhkan sumber audio berlisensi.`,
+      };
+    });
+  }
+
+  async getTrackDetails(): Promise<NormalizedTrack | null> {
+    return null;
+  }
+
+  async resolvePlayableSource(): Promise<PlayableSourceResolution> {
+    return {
+      resolved: false,
+      status: 'metadata_only',
+      reason: 'YouTube / YouTube Music hanya menyediakan metadata discovery dan deep-link resmi.',
+    };
+  }
+
+  validatePlaybackRights(): RightsValidationResult {
+    return {
+      allowed: false,
+      status: 'metadata_only',
+      commercialCleared: false,
+      reason: 'Kebijakan resmi YouTube API melarang ekstraksi audio/pemutaran audio-only di latar belakang.',
+    };
+  }
+
+  getAttribution(track: NormalizedTrack): string {
+    return track.attribution;
+  }
+
+  async getAvailability(): Promise<TrackAvailabilityResult> {
+    return {
+      available: false,
+      status: 'metadata_only',
+      reason: 'Metadata only — playback stream tidak tersedia dari YouTube API.',
+    };
+  }
+}
+
+// ============================================================================
+// 6. Spotify Discovery Adapter (Metadata-Only)
+// ============================================================================
+export class SpotifyDiscoveryAdapter implements MusicCatalogAdapter {
+  public readonly id: MusicProviderId = 'spotify';
+  public readonly displayName = 'Spotify Discovery';
+  public readonly kind: MusicProviderKind = 'discovery_metadata';
+
+  getProviderStatus(context: MusicCatalogContext): MusicProviderStatus {
+    const configured = Boolean(context.spotifyAccessToken?.trim());
+    return {
+      id: this.id,
+      name: this.displayName,
+      kind: this.kind,
+      configured,
+      enabled: configured,
+      supportsPlayableAudio: false,
+      requiresCommercialLicense: false,
+      statusText: configured
+        ? 'Discovery metadata Spotify aktif (non-playable)'
+        : 'Token Spotify belum terhubung',
+    };
+  }
+
+  async search(query: string, context: MusicCatalogContext): Promise<NormalizedTrack[]> {
+    const token = context.spotifyAccessToken?.trim();
+    if (!token || !query.trim()) return [];
+    const sp = await SpotifyService.searchCatalog(query.trim(), token);
+    if (!sp.success || sp.results.length === 0) return [];
+
+    return sp.results.map((item) => ({
+      trackId: `sp_${item.id}`,
+      provider: 'spotify' as const,
+      providerTrackId: item.id,
+      title: item.title,
+      artist: item.artist,
+      album: item.albumName,
+      durationSec: Math.round((item.durationMs || 0) / 1000),
+      coverArtUrl: item.thumbnailUrl,
+      externalUrl: item.spotifyUrl,
+      attribution: `${item.title} — ${item.artist} (Referensi Spotify)`,
+      licenseInfo: {
+        licenseName: 'Spotify Catalog Metadata Only',
+        commercialCleared: false,
+        attributionRequired: true,
+        attributionText: 'Metadata katalog resmi Spotify Web API. Tidak menyediakan full-track stream bebas.',
+      },
+      availability: 'metadata_only' as const,
+      status: 'metadata_only' as const,
+      playable: false,
+      unavailabilityReason: `Lagu "${item.title}" ditemukan sebagai metadata Spotify, tetapi playback penuh otomatis belum tersedia tanpa sumber audio berlisensi.`,
+    }));
+  }
+
+  async getTrackDetails(): Promise<NormalizedTrack | null> {
+    return null;
+  }
+
+  async resolvePlayableSource(): Promise<PlayableSourceResolution> {
+    return {
+      resolved: false,
+      status: 'metadata_only',
+      reason: 'Spotify hanya menyediakan metadata referensi.',
+    };
+  }
+
+  validatePlaybackRights(): RightsValidationResult {
+    return {
+      allowed: false,
+      status: 'metadata_only',
+      commercialCleared: false,
+      reason: 'Spotify tidak menyediakan stream penuh untuk pemutaran lintas aplikasi tanpa lisensi khusus.',
+    };
+  }
+
+  getAttribution(track: NormalizedTrack): string {
+    return track.attribution;
+  }
+
+  async getAvailability(): Promise<TrackAvailabilityResult> {
+    return {
+      available: false,
+      status: 'metadata_only',
+      reason: 'Metadata only — tidak dapat diputar langsung.',
+    };
+  }
+}
+
+// ============================================================================
+// Multi-Provider Orchestrator (Discovery + Playable Resolution + Deduplication)
+// ============================================================================
+export interface CatalogSearchSummary {
+  bestTrack: NormalizedTrack | null;
+  bestPlayable: NormalizedTrack | null;
+  bestMetadataReference: NormalizedTrack | null;
+  tracks: NormalizedTrack[];
+  providerStatuses: MusicProviderStatus[];
+  errorMessage?: string;
+}
+
+export class MusicCatalogOrchestrator {
+  private readonly backendAdapter = new BackendMusicCatalogAdapter();
+  private readonly jamendoAdapter = new JamendoCatalogAdapter();
+  private readonly openCcAdapter = new InternetArchiveMusicAdapter();
+  private readonly localAdapter = new LocalAuthorizedCatalogAdapter();
+  private readonly youtubeAdapter = new YouTubeDiscoveryAdapter();
+  private readonly spotifyAdapter = new SpotifyDiscoveryAdapter();
+
+  private readonly adapters: MusicCatalogAdapter[];
+
+  constructor() {
+    this.adapters = [
+      this.backendAdapter,
+      this.jamendoAdapter,
+      this.localAdapter,
+      this.openCcAdapter,
+      this.youtubeAdapter,
+      this.spotifyAdapter,
+    ];
+  }
+
+  getAdapter(providerId: MusicProviderId): MusicCatalogAdapter | undefined {
+    return this.adapters.find((adapter) => adapter.id === providerId);
+  }
+
+  getProviderStatuses(context: MusicCatalogContext): MusicProviderStatus[] {
+    return this.adapters.map((adapter) => adapter.getProviderStatus(context));
+  }
+
+  async searchCatalog(query: string, context: MusicCatalogContext): Promise<CatalogSearchSummary> {
+    const cleanQuery = query.trim();
+    const providerStatuses = this.getProviderStatuses(context);
+    if (!cleanQuery) {
+      return {
+        bestTrack: null,
+        bestPlayable: null,
+        bestMetadataReference: null,
+        tracks: [],
+        providerStatuses,
+        errorMessage: 'Judul lagu tidak boleh kosong.',
+      };
+    }
+
+    const playableAdapters: MusicCatalogAdapter[] = [
+      this.backendAdapter,
+      this.jamendoAdapter,
+      this.localAdapter,
+      this.openCcAdapter,
+    ];
+    const discoveryAdapters: MusicCatalogAdapter[] = [
+      this.youtubeAdapter,
+      this.spotifyAdapter,
+    ];
+
+    const [playableGroups, discoveryGroups] = await Promise.all([
+      Promise.all(
+        playableAdapters.map(async (adapter) => {
+          const st = adapter.getProviderStatus(context);
+          if (!st.enabled) return [] as NormalizedTrack[];
+          try {
+            return await adapter.search(cleanQuery, context);
+          } catch {
+            return [] as NormalizedTrack[];
+          }
+        })
+      ),
+      Promise.all(
+        discoveryAdapters.map(async (adapter) => {
+          const st = adapter.getProviderStatus(context);
+          if (!st.enabled) return [] as NormalizedTrack[];
+          try {
+            return await adapter.search(cleanQuery, context);
+          } catch {
+            return [] as NormalizedTrack[];
+          }
+        })
+      ),
+    ]);
+
+    const allCandidates: NormalizedTrack[] = [
+      ...playableGroups.flat(),
+      ...discoveryGroups.flat(),
+    ];
+
+    const hasDirectPlayable = allCandidates.some((t) => t.playable && t.status === 'playable');
+    const topDiscovery = discoveryGroups.flat()[0];
+
+    // Cross-provider matching: if discovery resolved canonical title+artist and we don't have a playable hit yet,
+    // query configured playable adapters with canonical title+artist while guarding strictly against artist collision.
+    if (!hasDirectPlayable && topDiscovery) {
+      const canonicalQuery = `${topDiscovery.title} ${topDiscovery.artist}`.trim();
+      if (canonicalQuery && canonicalQuery.toLowerCase() !== cleanQuery.toLowerCase()) {
+        const crossResults = (
+          await Promise.all(
+            playableAdapters.map(async (adapter) => {
+              const st = adapter.getProviderStatus(context);
+              if (!st.enabled) return [] as NormalizedTrack[];
+              try {
+                const found = await adapter.search(canonicalQuery, context);
+                return found.filter((cand) => {
+                  const candTitle = normalizeCatalogText(cand.title);
+                  const discTitle = normalizeCatalogText(topDiscovery.title);
+                  const candArtist = normalizeCatalogText(cand.artist);
+                  const discArtist = normalizeCatalogText(topDiscovery.artist);
+                  const titleSimilar =
+                    candTitle === discTitle || candTitle.includes(discTitle) || discTitle.includes(candTitle);
+                  const artistSimilar =
+                    candArtist === discArtist || candArtist.includes(discArtist) || discArtist.includes(candArtist);
+                  return titleSimilar && artistSimilar;
+                });
+              } catch {
+                return [] as NormalizedTrack[];
+              }
+            })
+          )
+        ).flat();
+        allCandidates.push(...crossResults);
+      }
+    }
+
+    const ranked = deduplicateAndRankTracks(allCandidates, cleanQuery);
+    const bestPlayable = ranked.find((t) => t.playable && t.status === 'playable') || null;
+    const bestMetadataReference = ranked.find((t) => !t.playable) || null;
+    const bestTrack = bestPlayable || ranked[0] || null;
+
+    let errorMessage: string | undefined;
+    if (!bestTrack) {
+      const anyDiscoveryConfigured = providerStatuses.some(
+        (s) => (s.id === 'youtube_music' || s.id === 'spotify') && s.configured
+      );
+      const anyPlayableEnabled = providerStatuses.some(
+        (s) => s.supportsPlayableAudio && s.enabled
+      );
+      if (!anyDiscoveryConfigured && !anyPlayableEnabled) {
+        errorMessage =
+          'Provider musik belum terkonfigurasi. Aktifkan katalog backend / Jamendo / audio lokal, atau atur YouTube Data API v3 Key untuk discovery.';
+      } else {
+        errorMessage = `Lagu "${cleanQuery}" tidak ditemukan di provider katalog yang aktif.`;
+      }
+    } else if (!bestPlayable) {
+      errorMessage =
+        bestTrack.unavailabilityReason ||
+        `Lagu "${bestTrack.title}" ditemukan (${bestTrack.attribution}), tetapi playback otomatis membutuhkan sumber audio terlisensi.`;
+    }
+
+    return {
+      bestTrack,
+      bestPlayable,
+      bestMetadataReference,
+      tracks: ranked,
+      providerStatuses,
+      errorMessage,
+    };
+  }
+
+  async resolvePlayableSource(
+    providerId: MusicProviderId,
+    trackId: string,
+    context: MusicCatalogContext
+  ): Promise<PlayableSourceResolution> {
+    const adapter = this.getAdapter(providerId);
+    if (!adapter) {
+      return { resolved: false, status: 'unavailable', reason: `Provider ${providerId} tidak dikenal.` };
+    }
+    return adapter.resolvePlayableSource(trackId, context);
+  }
+}
+
+export const musicCatalogOrchestrator = new MusicCatalogOrchestrator();
