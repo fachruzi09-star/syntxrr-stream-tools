@@ -2095,7 +2095,7 @@ public final class TikTokLiveConnector {
     }
 
     @Nullable
-    private JSONObject normalizeEulerEvent(@NonNull String type, @NonNull JSONObject data) {
+    static JSONObject normalizeEulerEvent(@NonNull String type, @NonNull JSONObject data) {
         String method;
         switch (type) {
             case "chat":
@@ -2174,9 +2174,41 @@ public final class TikTokLiveConnector {
                     String giftId = firstNonEmpty(data.optString("giftId", ""), gift.optString("id", ""), gift.optString("giftId", ""));
                     String giftName = firstNonEmpty(data.optString("giftName", ""), gift.optString("name", ""), gift.optString("giftName", ""));
                     if (giftId.isEmpty() && giftName.isEmpty()) return null;
+                    long repeatCount = Math.max(
+                            1L,
+                            firstLong(
+                                    data,
+                                    firstLong(gift, 1L, "repeatCount", "repeat_count"),
+                                    "repeatCount",
+                                    "repeat_count",
+                                    "count"
+                            )
+                    );
+                    long groupCount = Math.max(
+                            1L,
+                            firstLong(
+                                    data,
+                                    firstLong(gift, 1L, "groupCount", "group_count"),
+                                    "groupCount",
+                                    "group_count"
+                            )
+                    );
+                    long comboCount = Math.max(
+                            0L,
+                            firstLong(
+                                    data,
+                                    firstLong(gift, 0L, "comboCount", "combo_count"),
+                                    "comboCount",
+                                    "combo_count"
+                            )
+                    );
+                    Object repeatEnd = resolveEulerRepeatEnd(data, gift);
                     event.put("giftId", giftId);
                     event.put("giftName", giftName);
-                    event.put("repeatCount", Math.max(1L, firstLong(data, 1L, "repeatCount", "repeat_count", "count")));
+                    event.put("repeatCount", repeatCount);
+                    event.put("groupCount", groupCount);
+                    event.put("comboCount", comboCount);
+                    event.put("repeatEnd", repeatEnd);
                     event.put("diamondCount", firstLong(data, firstLong(gift, 0L, "diamondCount", "diamond_count", "diamondValue"), "diamondCount", "diamond_count", "diamondValue"));
                     event.put("giftImage", firstNonEmpty(data.optString("giftImage", ""), gift.optString("imageUrl", ""), gift.optString("image", "")));
                     break;
@@ -2199,7 +2231,8 @@ public final class TikTokLiveConnector {
                     long memberCount = firstLong(data, 0L, "memberCount", "member_count", "count");
                     if (username.isEmpty() && nickname.isEmpty() && memberCount <= 0L) return null;
                     event.put("memberCount", memberCount);
-                    event.put("action", firstLong(data, 0L, "action", "actionType", "action_type"));
+                    long defaultAction = "join".equals(type) ? 1L : 0L;
+                    event.put("action", firstLong(data, defaultAction, "action", "actionType", "action_type"));
                     break;
                 }
                 case "WebcastRoomUserSeqMessage": {
@@ -2228,6 +2261,51 @@ public final class TikTokLiveConnector {
             return null;
         }
         return event;
+    }
+
+    @NonNull
+    private static Object resolveEulerRepeatEnd(@NonNull JSONObject data, @NonNull JSONObject gift) {
+        Object topLevel = findRepeatEndPrimitive(data);
+        if (topLevel != null) {
+            return topLevel;
+        }
+        Object nested = findRepeatEndPrimitive(gift);
+        if (nested != null) {
+            return nested;
+        }
+        return 0L;
+    }
+
+    @Nullable
+    private static Object findRepeatEndPrimitive(@NonNull JSONObject source) {
+        String[] keys = {"repeatEnd", "repeat_end"};
+        for (String key : keys) {
+            if (!source.has(key) || source.isNull(key)) {
+                continue;
+            }
+            Object value = source.opt(key);
+            if (value instanceof Boolean) {
+                return value;
+            }
+            if (value instanceof Number) {
+                double d = ((Number) value).doubleValue();
+                if (!Double.isNaN(d) && !Double.isInfinite(d)) {
+                    return value;
+                }
+            } else if (value instanceof String) {
+                String trimmed = ((String) value).trim();
+                if (!trimmed.isEmpty()) {
+                    try {
+                        double d = Double.parseDouble(trimmed);
+                        if (!Double.isNaN(d) && !Double.isInfinite(d)) {
+                            return trimmed;
+                        }
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     private static String firstNonEmpty(String... values) {
