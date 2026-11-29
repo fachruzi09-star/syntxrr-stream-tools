@@ -18,6 +18,7 @@ import type {
   TikTokRoomStatus,
   TikTokTransportMode,
 } from '../types';
+import type { NativeDeliveryMode } from './liveEventOwnership';
 
 export interface OverlayPermissionResult {
   granted: boolean;

@@ -19,6 +19,7 @@ import type {
   TikTokRoomStatus,
 } from '../types';
 import { streamEventBus } from './eventBus';
+import { LiveEventOwnership } from './liveEventOwnership';
 import {
   connectTikTokLiveNative,
   disconnectTikTokLiveNative,
@@ -479,6 +480,11 @@ export class TikTokLiveConnector {
   private readonly adapter: TikTokTransportAdapter;
   private readonly normalizer = new TikTokEventNormalizer();
   private readonly replayNormalizer = new TikTokEventNormalizer();
+  /**
+   * Pemilik tunggal keputusan side effect di sisi JS. Native sudah menstempel setiap
+   * event; kelas ini memastikan backlog background/replay tidak memicu TTS/SFX ulang.
+   */
+  private readonly liveOwnership = new LiveEventOwnership();
   private readonly emitToBus: (event: NonNullable<ReturnType<TikTokEventNormalizer['normalize']>['event']>) => void;
   private readonly updateToBus: (update: StreamEventMetadataUpdate) => void;
   private readonly replayToBus: (event: StreamEvent) => void;
@@ -1410,6 +1416,7 @@ export class TikTokLiveConnector {
       return false;
     }
     try {
+      const ownership = this.liveOwnership.classifyLive(raw);
       const outcome = this.normalizer.normalize(raw);
       if (outcome.ignoredReason === 'invalid_payload' || outcome.ignoredReason === 'missing_method') {
         return false;
@@ -1444,7 +1451,12 @@ export class TikTokLiveConnector {
       }
 
       if (outcome.event) {
-        this.emitToBus(outcome.event);
+        this.emitToBus({
+          ...outcome.event,
+          sideEffectsAllowed: ownership.runSideEffects,
+          displayOnly: ownership.displayOnly,
+          nativeDeliveryMode: ownership.mode,
+        });
       }
       if (outcome.giftComboUpdate) {
         this.updateToBus(outcome.giftComboUpdate);
@@ -1466,7 +1478,13 @@ export class TikTokLiveConnector {
         return false;
       }
       if (outcome.event) {
-        this.replayToBus(outcome.event);
+        const replayOwnership = this.liveOwnership.classifyReplay(raw);
+        this.replayToBus({
+          ...outcome.event,
+          sideEffectsAllowed: false,
+          displayOnly: true,
+          nativeDeliveryMode: replayOwnership.mode,
+        });
         this.replayDiagnostics.replayedEventCount++;
       } else if (outcome.giftComboUpdate) {
         this.replayUpdateToBus(outcome.giftComboUpdate);
