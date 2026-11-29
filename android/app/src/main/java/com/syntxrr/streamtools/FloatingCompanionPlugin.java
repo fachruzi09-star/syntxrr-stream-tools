@@ -122,6 +122,53 @@ public class FloatingCompanionPlugin extends Plugin {
         return runtime;
     }
 
+    private boolean mMusicMuted = false;
+
+    /**
+     * Menjalankan perintah musik HUD langsung pada pemutar native (MediaPlayer),
+     * sehingga kontrol tetap bekerja ketika WebView tidak merespons. Status panel
+     * HUD hanya diperbarui dari snapshot nyata, bukan tebakan optimistis.
+     */
+    private void applyNativeMusicCommand(@Nullable FloatingHudManager hud, @NonNull String action, int value) {
+        NativeMusicPlayer player;
+        try {
+            player = NativeMusicPlayer.getInstance(getContext().getApplicationContext());
+        } catch (Exception err) {
+            Log.w(RUNTIME_TAG, "NativeMusicPlayer tidak tersedia: " + err.getMessage());
+            return;
+        }
+        NativeMusicPlayer.MusicSnapshot before = player.getStatus();
+        switch (action) {
+            case "music.toggle":
+                if (before != null && before.isPlaying) {
+                    player.pause();
+                } else if (before != null && before.trackId != null && before.trackId.length() > 0) {
+                    player.resume();
+                }
+                break;
+            case "music.mute":
+                mMusicMuted = !mMusicMuted;
+                player.setVolume(mMusicMuted ? 0f : mLastNonZeroMusicVolume);
+                break;
+            case "music.volume": {
+                float volume = Math.max(0, Math.min(100, value)) / 100f;
+                if (volume > 0f) {
+                    mLastNonZeroMusicVolume = volume;
+                    mMusicMuted = false;
+                } else {
+                    mMusicMuted = true;
+                }
+                player.setVolume(volume);
+                break;
+            }
+            default:
+                break;
+        }
+        if (hud != null) {
+            hud.applyNativeMusicSnapshot(player.getStatus());
+        }
+    }
+
     private static final TikTokLiveConnector.Listener sSharedTikTokListener =
             new TikTokLiveConnector.Listener() {
                 @Override
@@ -608,21 +655,17 @@ public class FloatingCompanionPlugin extends Plugin {
                         plugin.getSoundPoolManager().playSynthSound(soundId, 1.0f);
                     }
                 } else if ("music.toggle".equals(action)) {
-                    if (currentHud != null) {
-                        currentHud.toggleMusicState();
-                    }
+                    applyNativeMusicCommand(currentHud, "music.toggle", value);
                 } else if ("music.next".equals(action)) {
+                    // Antrean lagu dimiliki JS; HUD hanya boleh menampilkan status menunggu,
+                    // tidak pernah mengklaim pemutaran sebelum konfirmasi native/JS.
                     if (currentHud != null) {
                         currentHud.advanceMusicQueue();
                     }
                 } else if ("music.mute".equals(action)) {
-                    if (currentHud != null) {
-                        currentHud.toggleMusicMute();
-                    }
+                    applyNativeMusicCommand(currentHud, "music.mute", value);
                 } else if ("music.volume".equals(action)) {
-                    if (currentHud != null) {
-                        currentHud.setMusicVolume(value);
-                    }
+                    applyNativeMusicCommand(currentHud, "music.volume", value);
                 } else if ("mixer.sfx".equals(action)) {
                     if (plugin != null) {
                         plugin.getSoundPoolManager().setMasterVolume(value / 100.0f);
@@ -1429,6 +1472,40 @@ public class FloatingCompanionPlugin extends Plugin {
         call.resolve(toJsObject(snapshot.toJsonObject()));
     }
 
+    // =========================================================================
+    // BACKGROUND RUNTIME OWNERSHIP
+    // =========================================================================
+
+    /**
+     * Mengatur side effect native yang harus tetap berjalan ketika WebView beku.
+     */
+    @PluginMethod
+    public void configureBackgroundRuntime(PluginCall call) {
+        NativeLiveSideEffectBridge runtime = ensureLiveRuntime();
+        JSONObject rules = call.getObject("rules");
+        if (rules != null) {
+            runtime.setRules(rules);
+        }
+        runtime.beginSession(sEventBuffer.getSessionId());
+        JSObject ret = new JSObject();
+        ret.put("applied", true);
+        ret.put("sessionGeneration", runtime.getSessionGeneration());
+        call.resolve(ret);
+    }
+
+    /**
+     * Diagnostik ownership runtime: generation, mode, dan jumlah side effect native.
+     */
+    @PluginMethod
+    public void getBackgroundRuntimeStats(PluginCall call) {
+        NativeLiveSideEffectBridge runtime = obtainLiveRuntime();
+        JSObject ret = new JSObject();
+        ret.put("interactive", runtime.isInteractive());
+        ret.put("sessionGeneration", runtime.getSessionGeneration());
+        ret.put("stats", toJsObject(runtime.runtimeStatsJson()));
+        call.resolve(ret);
+    }
+
     @Override
     protected void handleOnDestroy() {
         clearPendingTikTokEventBatch();
@@ -1474,6 +1551,13 @@ public class FloatingCompanionPlugin extends Plugin {
         if (mSoundPoolManager != null) {
             mSoundPoolManager.release();
             mSoundPoolManager = null;
+        }
+        synchronized (this) {
+            if (mBackgroundTts != null) {
+                mBackgroundTts.shutdown();
+                mBackgroundTts = null;
+            }
+            mLiveRuntime = null;
         }
         super.handleOnDestroy();
     }
