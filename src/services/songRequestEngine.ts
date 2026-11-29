@@ -679,6 +679,19 @@ export class SongRequestEngine {
       pauseForFocusLoss: async () => {
         if (this.state.isPlaying) {
           await this.pause();
+          return;
+        }
+        if (
+          this.state.playbackStatus === 'searching' ||
+          this.state.playbackStatus === 'preparing' ||
+          this.state.playbackStatus === 'buffering'
+        ) {
+          this.playbackGeneration += 1;
+          await this.stopActivePlaybackOnly();
+          this.updateState({
+            isPlaying: false,
+            playbackStatus: this.state.currentTrack ? 'paused' : 'idle',
+          });
         }
       },
     });
@@ -708,7 +721,13 @@ export class SongRequestEngine {
       });
 
       audio.addEventListener('playing', () => {
-        if (this.suppressAudioEvents || !this.state.currentTrack) return;
+        if (
+          this.suppressAudioEvents ||
+          !this.state.currentTrack ||
+          playbackCoordinator.getSnapshot().activeChannel !== 'song_request'
+        ) {
+          return;
+        }
         const duration =
           Number.isFinite(audio.duration) && audio.duration > 0
             ? Math.round(audio.duration)
@@ -1598,7 +1617,12 @@ export class SongRequestEngine {
         trackRef,
         this.getCatalogContext()
       );
-      if (gen !== this.playbackGeneration) return false;
+      if (
+        gen !== this.playbackGeneration ||
+        playbackCoordinator.getSnapshot().activeChannel !== 'song_request'
+      ) {
+        return false;
+      }
       if (!localResolution.resolved || !localResolution.blob) {
         const msg = localResolution.reason || `File audio lokal untuk "${activeItem.title}" tidak ditemukan.`;
         this.updateState({
@@ -1739,11 +1763,32 @@ export class SongRequestEngine {
     });
 
     try {
+      if (
+        gen !== this.playbackGeneration ||
+        playbackCoordinator.getSnapshot().activeChannel !== 'song_request'
+      ) {
+        await this.stopActivePlaybackOnly();
+        this.updateState({
+          isPlaying: false,
+          playbackStatus: this.state.currentTrack ? 'paused' : 'idle',
+        });
+        return false;
+      }
       this.audioElement.volume = this.effectiveVolumeUnit();
       this.audioElement.src = authorizedUrl;
       this.audioElement.load();
       await this.audioElement.play();
-      if (gen !== this.playbackGeneration) return false;
+      if (
+        gen !== this.playbackGeneration ||
+        playbackCoordinator.getSnapshot().activeChannel !== 'song_request'
+      ) {
+        await this.stopActivePlaybackOnly();
+        this.updateState({
+          isPlaying: false,
+          playbackStatus: this.state.currentTrack ? 'paused' : 'idle',
+        });
+        return false;
+      }
       const actualDur =
         Number.isFinite(this.audioElement.duration) && this.audioElement.duration > 0
           ? Math.round(this.audioElement.duration)

@@ -1694,7 +1694,7 @@ export default function App() {
     duration: item.durationSec,
     requesterName: item.requester,
     platform:
-      item.platform === 'Stream' || String(item.platform || '') === 'Audius'
+      String(item.platform || '') === 'Audius'
         ? 'Manual'
         : item.platform || (item.provider === 'youtube_music' ? 'YouTube Music' : 'TikTok'),
     addedAt: item.requestedAt,
@@ -1723,7 +1723,7 @@ export default function App() {
         duration: srState.durationSec || srState.currentTrack.durationSec,
         requesterName: srState.currentTrack.requester,
         platform:
-          srState.currentTrack.platform === 'Stream' || String(srState.currentTrack.platform || '') === 'Audius'
+          String(srState.currentTrack.platform || '') === 'Audius'
             ? 'Manual'
             : srState.currentTrack.platform ||
               (srState.currentTrack.provider === 'youtube_music' ? 'YouTube Music' : 'TikTok'),
@@ -2521,12 +2521,10 @@ export default function App() {
   };
 
   const handleHudToggleMusicMute = () => {
-    setMusicMuted((prev) => {
-      const next = !prev;
-      audioEngine.setVolume(next ? 0 : musicVolumeUnit);
-      songRequestEngine.setMuted(next);
-      return next;
-    });
+    const nextMuted = !(musicMuted || srState.muted);
+    setMusicMuted(nextMuted);
+    audioEngine.setVolume(nextMuted ? 0 : musicVolumeUnit);
+    songRequestEngine.setMuted(nextMuted);
   };
 
   const handleHudMusicVolume = (percent: number) => {
@@ -2704,6 +2702,29 @@ export default function App() {
       if (panel === 'music') {
         const isLiveTransportConnected =
           tiktokStatus.state === 'connected_direct' || tiktokStatus.state === 'connected_euler';
+        const hasSrStatusOverride =
+          Boolean(srState.currentTrack) ||
+          srState.playbackStatus === 'searching' ||
+          srState.playbackStatus === 'preparing' ||
+          srState.playbackStatus === 'buffering' ||
+          (!audioEngineState.currentTrackId &&
+            (srState.playbackStatus === 'waiting_for_source' || srState.playbackStatus === 'error'));
+        const effectiveHudPlaybackStatus = hasSrStatusOverride
+          ? srState.playbackStatus
+          : audioEngineState.currentTrackId
+          ? audioEngineState.error
+            ? 'error'
+            : audioEngineState.isLoading
+            ? 'preparing'
+            : audioEngineState.isPlaying
+            ? 'playing'
+            : 'paused'
+          : undefined;
+        const effectiveHudError = hasSrStatusOverride
+          ? srState.lastError
+          : audioEngineState.currentTrackId
+          ? audioEngineState.error
+          : srState.lastError;
         return buildMusicModel({
           nowPlaying: effectiveNowPlayingSong
             ? {
@@ -2729,11 +2750,8 @@ export default function App() {
           requestSourceConnected:
             isLiveTransportConnected ||
             hudEventSourceStatus(hudEvents, tiktokStatus.state, modeASessionMode).tone === 'ok',
-          playbackStatus:
-            srState.currentTrack || srState.playbackStatus === 'searching'
-              ? srState.playbackStatus
-              : undefined,
-          errorMessage: srState.lastError,
+          playbackStatus: effectiveHudPlaybackStatus,
+          errorMessage: effectiveHudError,
         });
       }
       return buildMixerModel({
@@ -2764,6 +2782,10 @@ export default function App() {
       srState.playbackStatus,
       srState.lastError,
       srState.currentTrack,
+      audioEngineState.currentTrackId,
+      audioEngineState.error,
+      audioEngineState.isLoading,
+      audioEngineState.isPlaying,
     ]
   );
 

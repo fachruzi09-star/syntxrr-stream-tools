@@ -579,7 +579,15 @@ export class JamendoCatalogAdapter implements MusicCatalogAdapter {
       raw.licenses?.ccnc === true ||
       licenseUrl.includes('-nc') ||
       licenseUrl.includes('/by-nc');
-    const isCommercialCleared = Boolean(context.jamendoCommercialLicensed) || (!isNonCommercial && (Boolean(raw.licenses?.cczero) || licenseUrl.includes('creativecommons.org/')));
+    const isNoDerivatives =
+      raw.licenses?.ccnd === true ||
+      licenseUrl.includes('-nd') ||
+      licenseUrl.includes('/by-nd');
+    const isCommercialCleared =
+      Boolean(context.jamendoCommercialLicensed) ||
+      (!isNonCommercial &&
+        !isNoDerivatives &&
+        (Boolean(raw.licenses?.cczero) || licenseUrl.includes('creativecommons.org/')));
     const audioUrl =
       raw.audio && isPlayableAudioStreamUrl(raw.audio, 'audio/mpeg') ? raw.audio : undefined;
     const status: CanonicalTrackStatus = !isCommercialCleared
@@ -592,6 +600,8 @@ export class JamendoCatalogAdapter implements MusicCatalogAdapter {
     const artist = (raw.artist_name || '').trim() || 'Jamendo Artist';
     const licenseName = isNonCommercial
       ? 'CC BY-NC (Non-Commercial)'
+      : isNoDerivatives
+      ? 'CC BY-ND (No Derivatives)'
       : raw.licenses?.cczero
       ? 'CC0 Public Domain'
       : 'Jamendo / Creative Commons Commercial';
@@ -622,7 +632,9 @@ export class JamendoCatalogAdapter implements MusicCatalogAdapter {
       status,
       playable: status === 'playable',
       unavailabilityReason: !isCommercialCleared
-        ? 'Trek Jamendo berlisensi Non-Commercial (CC-NC) ditolak untuk siaran komersial.'
+        ? isNoDerivatives
+          ? 'Trek Jamendo berlisensi No-Derivatives (CC-ND) tidak dapat disinkronkan ke siaran tanpa lisensi komersial.'
+          : 'Trek Jamendo berlisensi Non-Commercial (CC-NC) ditolak untuk siaran komersial.'
         : !audioUrl
         ? 'URL stream Jamendo tidak tersedia.'
         : undefined,

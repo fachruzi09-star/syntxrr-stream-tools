@@ -227,14 +227,20 @@ export const FloatingHudPanel: React.FC<FloatingHudPanelProps> = ({
         );
 
       case 'music': {
-        const srStatus = songRequestState?.playbackStatus;
+        const hasSrOwnership =
+          Boolean(songRequestState?.currentTrack) ||
+          songRequestState?.playbackStatus === 'searching' ||
+          songRequestState?.playbackStatus === 'preparing' ||
+          songRequestState?.playbackStatus === 'buffering' ||
+          !nowPlaying;
+        const srStatus = hasSrOwnership ? songRequestState?.playbackStatus : undefined;
         const effectiveThumb =
           songRequestState?.currentTrack?.thumbnailUrl || nowPlaying?.thumbnailUrl;
         const effectiveRequester =
           songRequestState?.currentTrack?.requester || nowPlaying?.requesterName;
         const effectiveProvider =
           songRequestState?.currentTrack?.platform || nowPlaying?.platform;
-        const effectiveError = songRequestState?.lastError;
+        const effectiveError = hasSrOwnership ? songRequestState?.lastError : null;
         const volumePct = clampPercent(musicVolumePercent ?? masterVolume, 0, 100);
         const statusLabel =
           srStatus === 'searching'

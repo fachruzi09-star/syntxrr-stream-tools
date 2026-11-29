@@ -15,7 +15,8 @@ import {
   isPlayableAudioStreamUrl,
   verifyRemoteStreamAvailability,
 } from '../musicCatalogProviders';
-import { SongRequestEngine, songRequestEngine } from '../songRequestEngine';
+import { SongRequestEngine, isPlayableSongRequestItem, songRequestEngine } from '../songRequestEngine';
+import { LocalAudioEngine } from '../localAudioEngine';
 import { playbackCoordinator } from '../playbackCoordinator';
 import { buildMusicModel } from '../hudController';
 import { streamEventBus } from '../eventBus';
@@ -282,6 +283,15 @@ async function runTests(): Promise<void> {
               license_ccurl: 'https://creativecommons.org/licenses/by-nc/4.0/',
             },
             {
+              id: 'jam_nd',
+              name: 'No Derivatives Track',
+              artist_name: 'Restricted Artist',
+              duration: 155,
+              audio: 'https://mp3d.jamendo.com/?trackid=jam_nd&format=mp32',
+              audiodownload_allowed: true,
+              license_ccurl: 'https://creativecommons.org/licenses/by-nd/4.0/',
+            },
+            {
               id: 'jam_ok',
               name: 'Cleared Breeze',
               artist_name: 'Free Sound',
@@ -300,9 +310,12 @@ async function runTests(): Promise<void> {
       jamendoCommercialLicensed: false,
     });
     const ncTrack = jamTracks.find((t) => t.providerTrackId === 'jam_nc');
+    const ndTrack = jamTracks.find((t) => t.providerTrackId === 'jam_nd');
     const okTrack = jamTracks.find((t) => t.providerTrackId === 'jam_ok');
     assertEqual(ncTrack?.status, 'rejected_by_policy', '4a: CC-NC rejected for live stream commercial safety');
     assertEqual(ncTrack?.playable, false, '4b: rejected track is NOT playable');
+    assertEqual(ndTrack?.status, 'rejected_by_policy', '4d: CC-ND rejected without commercial license');
+    assertEqual(ndTrack?.playable, false, '4e: CC-ND track is NOT playable');
     assertEqual(okTrack?.status, 'playable', '4c: CC BY track is playable');
 
     // 5. Open CC Internet Archive fallback
@@ -508,6 +521,135 @@ async function runTests(): Promise<void> {
       (hudModel.rows?.[1].label || '').startsWith('Berikutnya:'),
       '12f: HUD previews next queued song'
     );
+
+    // 12g-h: Truthful waiting_for_source & error HUD status + metadata-only defense-in-depth + LocalAudioEngine setVolume unmute
+    const waitingHudModel = buildMusicModel({
+      nowPlaying: null,
+      isPlaying: false,
+      muted: false,
+      volume: 70,
+      queue: [],
+      requestSourceConnected: true,
+      playbackStatus: 'waiting_for_source',
+      errorMessage: 'Menunggu sumber audio sah',
+    });
+    assertEqual(waitingHudModel.status.text, 'Menunggu sumber', '12g: HUD reports waiting_for_source truthfully');
+
+    const errorHudModel = buildMusicModel({
+      nowPlaying: null,
+      isPlaying: false,
+      muted: false,
+      volume: 70,
+      queue: [],
+      requestSourceConnected: true,
+      playbackStatus: 'error',
+      errorMessage: 'Stream gagal dimuat',
+    });
+    assertEqual(errorHudModel.status.text, 'Gagal putar', '12h: HUD reports playback error truthfully');
+
+    assertEqual(
+      isPlayableSongRequestItem({
+        provider: 'youtube',
+        sourceType: 'youtube_metadata',
+        playable: true,
+        audioUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      }),
+      false,
+      '15a: youtube_metadata never treated as playable even if playable=true'
+    );
+    assertEqual(
+      isPlayableSongRequestItem({
+        provider: 'youtube_music',
+        sourceType: 'remote_url',
+        playable: true,
+        audioUrl: 'https://music.youtube.com/watch?v=dQw4w9WgXcQ',
+      }),
+      false,
+      '15b: music.youtube.com URL never treated as playable audio stream'
+    );
+    assertEqual(
+      isPlayableSongRequestItem({
+        provider: 'spotify',
+        sourceType: 'spotify_metadata',
+        playable: true,
+        audioUrl: 'https://open.spotify.com/track/123',
+      }),
+      false,
+      '15c: spotify_metadata and open.spotify.com URL never treated as playable'
+    );
+
+    // 16: LocalAudioEngine setVolume unmutes previously muted element cleanly
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = globalThis;
+    const localEngine = new LocalAudioEngine();
+    try {
+      localEngine.toggleMute();
+      assertEqual(localEngine.getState().isMuted, true, '16a: LocalAudioEngine mutes cleanly');
+      localEngine.setVolume(0.45);
+      assertEqual(localEngine.getState().isMuted, false, '16b: LocalAudioEngine setVolume(>0) clears isMuted state');
+      assertEqual(
+        (localEngine as unknown as { audio: MockHtmlAudio | null }).audio?.muted,
+        false,
+        '16c: LocalAudioEngine setVolume(>0) clears HTMLAudioElement.muted'
+      );
+      localEngine.setVolume(0);
+      assertEqual(localEngine.getState().isMuted, true, '16d: LocalAudioEngine setVolume(0) sets isMuted state');
+    } finally {
+      localEngine.cleanup();
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
+
+    // 17: SongRequestEngine preempts cleanly if focus is acquired during async preparing load
+    let resolveSlowLoad!: () => void;
+    const slowLoadPromise = new Promise<void>((res) => {
+      resolveSlowLoad = res;
+    });
+    const slowPreemptEngine = new SongRequestEngine(new MusicCatalogOrchestrator());
+    try {
+      const slowFile = new File([fakeBlob], 'slow-sunset.mp3', { type: 'audio/mpeg' });
+      slowPreemptEngine.configureContext({
+        operatingMode: 'MODE_A_TIKTOK_COMPANION',
+        catalogContext: {
+          ...localCtx,
+          loadStudioAssetBlob: async () => {
+            await slowLoadPromise;
+            return { blob: slowFile, mimeType: 'audio/mpeg', name: 'slow-sunset.mp3' };
+          },
+          getSessionLocalFile: () => undefined,
+          getLocalTracksMeta: async () => [],
+          getStudioAudioAssetsMeta: async () => [
+            {
+              id: 'asset_slow_1',
+              title: 'Slow Prepare Track',
+              name: 'slow-sunset.mp3',
+              mimeType: 'audio/mpeg',
+              sizeBytes: fakeFile.size,
+              durationSec: 120,
+            },
+          ],
+        },
+      });
+      const pendingPlay = slowPreemptEngine.handlePlayCommand('viewer_race', 'Slow Prepare', false);
+      await new Promise((r) => setTimeout(r, 10));
+      await playbackCoordinator.acquireMusicFocus('local_audio');
+      resolveSlowLoad();
+      await pendingPlay;
+      assertEqual(
+        slowPreemptEngine.getState().isPlaying,
+        false,
+        '17a: SongRequestEngine does not hijack focus after async preparing load is preempted'
+      );
+      assert(
+        slowPreemptEngine.getState().playbackStatus !== 'playing',
+        '17b: SongRequestEngine status is not playing after focus preemption'
+      );
+    } finally {
+      slowPreemptEngine.destroy();
+    }
 
     const hudManagerJava = readFileSync(
       join(process.cwd(), 'android', 'app', 'src', 'main', 'java', 'com', 'syntxrr', 'streamtools', 'FloatingHudManager.java'),

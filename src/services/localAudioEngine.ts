@@ -16,7 +16,7 @@ export interface AudioEngineState {
 
 type AudioStateListener = (state: AudioEngineState) => void;
 
-class LocalAudioEngine {
+export class LocalAudioEngine {
   private audio: HTMLAudioElement | null = null;
   private currentObjectUrl: string | null = null;
   private listeners: Set<AudioStateListener> = new Set();
@@ -230,6 +230,7 @@ class LocalAudioEngine {
     if (!this.audio) return;
     const clamped = Math.max(0, Math.min(1, vol));
     this.audio.volume = clamped;
+    this.audio.muted = clamped === 0;
     this.updateState({ volume: clamped, isMuted: clamped === 0 });
   }
 

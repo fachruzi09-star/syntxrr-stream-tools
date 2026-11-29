@@ -990,6 +990,13 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
                           void songRequestEngine.enqueueAndPlayItem(track).then((ok) => {
                             if (ok) {
                               setNotice({ text: `"${track.title}" ditambahkan ke pemutar.`, tone: 'ok' });
+                            } else {
+                              setNotice({
+                                text:
+                                  songRequestEngine.getState().lastError ||
+                                  `Gagal memutar atau menambahkan "${track.title}" ke antrean.`,
+                                tone: 'error',
+                              });
                             }
                           });
                         }}
