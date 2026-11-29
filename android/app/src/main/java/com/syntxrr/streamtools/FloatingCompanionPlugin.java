@@ -76,6 +76,24 @@ public class FloatingCompanionPlugin extends Plugin {
     private static final String RUNTIME_TAG = "SyntxrrLiveRuntime";
 
     /**
+     * Jaring pengaman: bila WebView tidak pernah mengonfirmasi catch-up (mis. renderer
+     * macet), event LIVE baru tetap kembali dimiliki JS setelah jendela ini.
+     */
+    private static final long CATCH_UP_GRACE_MS = 4000L;
+
+    private final android.os.Handler mCatchUpHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+
+    private final Runnable mCatchUpFinish = new Runnable() {
+        @Override
+        public void run() {
+            NativeLiveSideEffectBridge runtime = obtainLiveRuntime();
+            runtime.finishCatchUp();
+            Log.i(RUNTIME_TAG, "catch-up window elapsed; live events owned by JS again");
+        }
+    };
+
+    /**
      * Pemilik tunggal klasifikasi event LIVE (live vs replay vs sudah dieksekusi native).
      * WebView tidak lagi menjadi penentu apakah sebuah side effect boleh berjalan.
      */
@@ -1130,6 +1148,8 @@ public class FloatingCompanionPlugin extends Plugin {
         NativeLiveSideEffectBridge runtime = ensureLiveRuntime();
         runtime.beginSession(sEventBuffer.getCurrentSessionId());
         runtime.setInteractive(true);
+        mCatchUpHandler.removeCallbacks(mCatchUpFinish);
+        mCatchUpHandler.postDelayed(mCatchUpFinish, CATCH_UP_GRACE_MS);
         TikTokLiveConnector connector = getTikTokConnector();
         boolean liveActive = connector.isSessionActive();
         if (!liveActive) {
@@ -1159,6 +1179,7 @@ public class FloatingCompanionPlugin extends Plugin {
     protected void handleOnPause() {
         super.handleOnPause();
         // WebView bisa dibekukan kapan saja setelah ini: native mengambil alih side effect.
+        mCatchUpHandler.removeCallbacks(mCatchUpFinish);
         obtainLiveRuntime().setInteractive(false);
         TikTokLiveConnector connector = getTikTokConnector();
         boolean liveActive = connector.isSessionActive();
@@ -1496,6 +1517,21 @@ public class FloatingCompanionPlugin extends Plugin {
     /**
      * Diagnostik ownership runtime: generation, mode, dan jumlah side effect native.
      */
+    /**
+     * Konfirmasi dari JS bahwa tampilan/histori backlog sudah dipulihkan. Setelah ini
+     * event LIVE baru kembali dijalankan JS; backlog tidak pernah diulang.
+     */
+    @PluginMethod
+    public void finishBackgroundCatchUp(PluginCall call) {
+        mCatchUpHandler.removeCallbacks(mCatchUpFinish);
+        NativeLiveSideEffectBridge runtime = obtainLiveRuntime();
+        runtime.finishCatchUp();
+        JSObject ret = new JSObject();
+        ret.put("catchUpPending", runtime.isCatchUpPending());
+        ret.put("generation", runtime.getSessionGeneration());
+        call.resolve(ret);
+    }
+
     @PluginMethod
     public void getBackgroundRuntimeStats(PluginCall call) {
         NativeLiveSideEffectBridge runtime = obtainLiveRuntime();
