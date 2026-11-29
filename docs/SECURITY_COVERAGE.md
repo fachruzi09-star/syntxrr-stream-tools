@@ -7,6 +7,9 @@ melengkapinya. Jangan pernah menyebut hasil ini sebagai "scan bersih" atau "depe
 
 Diperbarui pada branch `appjet` pada commit `7011f45` (setelah perbaikan kontinuitas data Floating HUD).
 
+Bagian 7 menambahkan bukti revisi 25 di branch `appjet-v2`: pemindaian npm terbaru dan verifikasi
+advisory langsung terhadap koordinat Maven yang di-pin.
+
 ## 1. Yang sudah diperiksa (npm / JavaScript)
 
 | Item | Nilai |
@@ -136,3 +139,74 @@ tidak boleh mengutip angka advisory Maven seolah-olah baru diverifikasi.
   diverifikasi oleh scanner.
 - Scan hanya mencakup paket yang dilaporkan dan snapshot advisory pada saat pemindaian; itu bukan
   bukti keamanan seluruh aplikasi.
+
+## 7. Revisi 25 (`appjet-v2`) — bukti pin Bouncy Castle dan celah yang tersisa
+
+### 7.1 Hasil pemindaian npm terbaru
+
+| Item | Nilai |
+|---|---|
+| Scanner | OSV-Scanner 2.7.0 (policy `workspace-dependencies-v1`) |
+| Paket diperiksa | 357 |
+| Temuan | 0 (0 blocking, 0 high/critical) |
+| Status | `incomplete` |
+| Bukti | job `71782835d8cb3958fcd636f129a40794`, revisi 19, `package.json`/`bun.lock` tidak berubah |
+
+Status tetap `incomplete` karena satu-satunya penyebabnya adalah cakupan Maven/Gradle, bukan temuan
+npm. Mengulang perintah yang sama tidak akan mengubah status.
+
+### 7.2 Kemampuan yang benar-benar tidak tersedia (bukan sekadar belum dicoba)
+
+Diperiksa langsung di workspace pada revisi 25:
+
+1. `ANDROID_HOME` dan `ANDROID_SDK_ROOT` kosong, dan tidak ada direktori Android SDK.
+2. Tidak ada binary `gradle` di PATH dan tidak ada cache `~/.gradle`.
+3. `android/gradlew` + `android/gradle/wrapper/gradle-wrapper.properties` ada, tetapi menjalankan
+   `:app` tetap memerlukan Android SDK untuk mengonfigurasi `com.android.application`.
+4. Scanner layanan hanya membaca file dependency ter-resolve; `android/build.gradle` dan
+   `android/app/build.gradle` bukan file ter-resolve, sehingga keduanya dilaporkan sebagai
+   "No resolved dependency file".
+5. Menambahkan lockfile Gradle berarti mengubah konfigurasi build, yang dilarang oleh brief revisi
+   ini, jadi tidak dilakukan.
+
+Konsekuensi: graf Maven transitif penuh (termasuk transitive `com.github.pedroSG94.RootEncoder`,
+AndroidX/Capacitor, dan `androidTestUtil`) **tidak diverifikasi oleh scanner** pada revisi ini.
+
+### 7.3 Verifikasi advisory langsung pada koordinat yang di-pin
+
+Satu permintaan `POST https://api.osv.dev/v1/querybatch` (Maven, snapshot saat query) untuk
+koordinat yang benar-benar di-force/dipakai build:
+
+| Koordinat | Versi | Advisory |
+|---|---|---|
+| `org.bouncycastle:bcprov-jdk15to18` | 1.85 | 0 |
+| `org.bouncycastle:bctls-jdk15to18` | 1.85 | 0 |
+| `org.bouncycastle:bcpkix-jdk15to18` | 1.85 | 0 |
+| `org.bouncycastle:bcprov-jdk18on` | 1.85 | 0 |
+| `org.bouncycastle:bcpkix-jdk18on` | 1.85 | 0 |
+| `org.bouncycastle:bcutil-jdk18on` | 1.85 | 0 |
+| `org.jdom:jdom2` | 2.0.6.1 | 0 |
+| `io.netty:netty-handler` | 4.1.137.Final | 0 |
+| `org.bouncycastle:bcprov-jdk18on` (pembanding, versi lama) | 1.79 | 5: `GHSA-574f-3g2m-x479`, `GHSA-9pwp-9qqc-pr26`, `GHSA-c3fc-8qff-9hwx`, `GHSA-p93r-85wp-75v3`, `GHSA-qp49-qgx5-5m26` |
+
+Kesimpulan yang boleh diklaim: pin 1.85 **terjustifikasi** — versi yang ditarik transitif (1.79)
+tercatat memiliki 5 advisory pada snapshot OSV, sedangkan seluruh artefak 1.85 yang di-force tidak
+memiliki advisory pada snapshot yang sama. `android/app/build.gradle` juga mencatat dua advisory
+(`GHSA-9pwp-9qqc-pr26`, `GHSA-qp49-qgx5-5m26`) yang cocok dengan hasil ini.
+
+Batas bukti ini — jangan dilebih-lebihkan:
+
+- Ini bukti **tingkat versi** untuk koordinat yang di-query, bukan hasil resolusi graf Gradle.
+- Snapshot OSV bersifat point-in-time; advisory baru setelah query tidak tercakup.
+- Ini tidak membuktikan alert Dependabot sudah tertutup; penutupan hanya terbukti setelah GitHub
+  memindai ulang dependency graph.
+- Artifact `com.github.pedroSG94.RootEncoder:library` tidak di-query ulang pada revisi ini; versi
+  `2.8.1` tetap seperti yang dideklarasikan, dan transitifnya termasuk yang belum terverifikasi.
+
+### 7.4 Prasyarat untuk melengkapi
+
+1. Build/resolusi Gradle di lingkungan dengan Android SDK, lalu submit graph Maven (job
+   `dependency-submission` di CI sudah ada) agar scanner/Dependabot memindai graf nyata.
+2. Akses baca ke Dependabot alerts (token GitHub) untuk mengutip status alert Maven secara langsung.
+3. Setelah kedua hal di atas, ulangi pemindaian dan ganti status `incomplete` hanya bila cakupan
+   Maven benar-benar terbaca.
