@@ -7,6 +7,7 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
+import android.util.Log;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -72,6 +73,55 @@ public class FloatingCompanionPlugin extends Plugin {
     private static volatile WeakReference<FloatingCompanionPlugin> sActivePluginRef;
     private static volatile boolean sTikTokListenerAttached = false;
 
+    private static final String RUNTIME_TAG = "SyntxrrLiveRuntime";
+
+    /**
+     * Pemilik tunggal klasifikasi event LIVE (live vs replay vs sudah dieksekusi native).
+     * WebView tidak lagi menjadi penentu apakah sebuah side effect boleh berjalan.
+     */
+    @Nullable
+    private volatile NativeLiveSideEffectBridge mLiveRuntime;
+
+    /** TTS native khusus side effect background. Dibuat di main thread. */
+    @Nullable
+    private NativeTtsManager mBackgroundTts;
+
+    private float mLastNonZeroMusicVolume = 1.0f;
+
+    @NonNull
+    private NativeLiveSideEffectBridge obtainLiveRuntime() {
+        NativeLiveSideEffectBridge runtime = mLiveRuntime;
+        if (runtime != null) {
+            return runtime;
+        }
+        synchronized (this) {
+            if (mLiveRuntime == null) {
+                mLiveRuntime = new NativeLiveSideEffectBridge();
+            }
+            return mLiveRuntime;
+        }
+    }
+
+    /**
+     * Dipanggil dari main thread: memasang executor native (TTS + SoundPool) ke runtime.
+     * Tanpa executor, keputusan ownership tetap berjalan namun side effect dilewati.
+     */
+    @NonNull
+    private NativeLiveSideEffectBridge ensureLiveRuntime() {
+        NativeLiveSideEffectBridge runtime = obtainLiveRuntime();
+        synchronized (this) {
+            if (mBackgroundTts == null) {
+                try {
+                    mBackgroundTts = new NativeTtsManager(getContext().getApplicationContext());
+                } catch (Exception err) {
+                    Log.w(RUNTIME_TAG, "TTS native background tidak tersedia: " + err.getMessage());
+                }
+            }
+            runtime.attachExecutors(mBackgroundTts, getSoundPoolManager());
+        }
+        return runtime;
+    }
+
     private static final TikTokLiveConnector.Listener sSharedTikTokListener =
             new TikTokLiveConnector.Listener() {
                 @Override
@@ -97,11 +147,14 @@ public class FloatingCompanionPlugin extends Plugin {
                         hud.pushNativeTikTokEvent(eventJson);
                     }
 
-                    // 3. Antrekan salinan berurutan ke batch queue plugin aktif (jika ada).
+                    // 3. Klasifikasikan ownership SEKALI di native. Bila WebView tidak
+                    //    interaktif, side effect LIVE dijalankan di sini; JS hanya menampilkan.
                     FloatingCompanionPlugin plugin = getActivePlugin();
-                    if (plugin != null) {
-                        plugin.enqueueTikTokEventForBatch(sequencedEvent);
+                    if (plugin == null) {
+                        return;
                     }
+                    JSONObject ownedEvent = plugin.obtainLiveRuntime().stampLiveEvent(sequencedEvent);
+                    plugin.enqueueTikTokEventForBatch(ownedEvent);
                 }
             };
 
@@ -1029,6 +1082,11 @@ public class FloatingCompanionPlugin extends Plugin {
     @Override
     protected void handleOnResume() {
         super.handleOnResume();
+        // WebView kembali interaktif: side effect berikutnya milik JS, backlog background
+        // tetap display-only sehingga chat lama tidak dibacakan ulang.
+        NativeLiveSideEffectBridge runtime = ensureLiveRuntime();
+        runtime.beginSession(sEventBuffer.getSessionId());
+        runtime.setInteractive(true);
         TikTokLiveConnector connector = getTikTokConnector();
         boolean liveActive = connector.isSessionActive();
         if (!liveActive) {
@@ -1057,6 +1115,8 @@ public class FloatingCompanionPlugin extends Plugin {
     @Override
     protected void handleOnPause() {
         super.handleOnPause();
+        // WebView bisa dibekukan kapan saja setelah ini: native mengambil alih side effect.
+        obtainLiveRuntime().setInteractive(false);
         TikTokLiveConnector connector = getTikTokConnector();
         boolean liveActive = connector.isSessionActive();
         // Jangan ubah status ke "Status terakhir" hanya karena onPause jika koneksi
@@ -1068,6 +1128,8 @@ public class FloatingCompanionPlugin extends Plugin {
         FloatingHudManager hud = getSharedHudManagerIfCreated();
         if (hud != null) {
             hud.renderLastKnownModel(!liveActive);
+            hud.applyNativeMusicSnapshot(
+                    NativeMusicPlayer.getInstance(getContext().getApplicationContext()).getStatus());
         }
     }
 
