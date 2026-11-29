@@ -1480,9 +1480,8 @@ public class FloatingCompanionPlugin extends Plugin {
 
         clearPendingTikTokEventBatch();
         sEventBuffer.beginSession();
-
-        JSObject ret = new JSObject();
-        ret.put("accepted", true);
+        // Koneksi LIVE baru: sesi runtime dimulai eksplisit di sini (bukan saat resume).
+        obtainLiveRuntime().beginSession(sEventBuffer.getCurrentSessionId());
         ret.put("status", toJsObject(connector.getStateSnapshot()));
         call.resolve(ret);
     }
@@ -1497,8 +1496,8 @@ public class FloatingCompanionPlugin extends Plugin {
         }
         clearPendingTikTokEventBatch();
         sEventBuffer.beginSession();
-
-        FloatingHudManager hud = getSharedHudManagerIfCreated();
+        // Disconnect menutup sesi runtime: generation naik dan ledger dedup dibersihkan.
+        obtainLiveRuntime().beginSession(sEventBuffer.getCurrentSessionId());
         if (hud != null) {
             hud.clearNativeTikTokSession(true);
         }
@@ -1596,7 +1595,7 @@ public class FloatingCompanionPlugin extends Plugin {
                 connector.disconnect("Plugin dihancurkan tanpa CompanionService.");
             }
             sEventBuffer.beginSession();
-            final FloatingHudManager hudToDestroy;
+            obtainLiveRuntime().beginSession(sEventBuffer.getCurrentSessionId());
             synchronized (sSharedLock) {
                 sTikTokListenerAttached = false;
                 hudToDestroy = sSharedHudManager;
@@ -1627,7 +1626,14 @@ public class FloatingCompanionPlugin extends Plugin {
                 mBackgroundTts.shutdown();
                 mBackgroundTts = null;
             }
-            mLiveRuntime = null;
+            // Runtime dimiliki proses: JANGAN di-null agar generation dan ledger dedup
+            // bertahan saat Activity/renderer dibuat ulang. Executor dilepas karena milik
+            // instance plugin ini; event yang tiba sebelum executor dipasang ulang akan
+            // jatuh ke NATIVE_FALLBACK_JS sehingga JS memegang kewajiban side effect.
+            NativeLiveSideEffectBridge sharedRuntime = sSharedLiveRuntime;
+            if (sharedRuntime != null) {
+                sharedRuntime.detachExecutors();
+            }
         }
         super.handleOnDestroy();
     }
