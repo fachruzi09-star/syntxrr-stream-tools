@@ -19,7 +19,7 @@ import type {
   TikTokRoomStatus,
 } from '../types';
 import { streamEventBus } from './eventBus';
-import { LiveEventOwnership } from './liveEventOwnership';
+import { LiveEventOwnership, readNativeDeliveryStamp } from './liveEventOwnership';
 import {
   connectTikTokLiveNative,
   disconnectTikTokLiveNative,
@@ -1416,7 +1416,7 @@ export class TikTokLiveConnector {
       return false;
     }
     try {
-      const ownership = this.liveOwnership.classifyLive(raw);
+      const ownership = this.liveOwnership.classifyLive(readNativeDeliveryStamp(raw));
       const outcome = this.normalizer.normalize(raw);
       if (outcome.ignoredReason === 'invalid_payload' || outcome.ignoredReason === 'missing_method') {
         return false;
@@ -1478,7 +1478,7 @@ export class TikTokLiveConnector {
         return false;
       }
       if (outcome.event) {
-        const replayOwnership = this.liveOwnership.classifyReplay(raw);
+        const replayOwnership = this.liveOwnership.classifyReplay(readNativeDeliveryStamp(raw));
         this.replayToBus({
           ...outcome.event,
           sideEffectsAllowed: false,
