@@ -433,6 +433,13 @@ export interface StreamEvent {
   viewerCount?: number;
   timestamp: number;
   isSimulation?: boolean;
+  /**
+   * Keputusan ownership dari native runtime. Event dengan sideEffectsAllowed=false
+   * hanya boleh mengubah tampilan/histori (replay, catch-up, atau sudah dieksekusi native).
+   */
+  sideEffectsAllowed?: boolean;
+  displayOnly?: boolean;
+  nativeDeliveryMode?: 'live' | 'native_executed' | 'replay';
 }
 
 export interface StreamEventMetadataUpdate {

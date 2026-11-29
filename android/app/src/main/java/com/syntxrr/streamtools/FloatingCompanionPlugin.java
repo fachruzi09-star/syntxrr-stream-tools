@@ -1128,7 +1128,7 @@ public class FloatingCompanionPlugin extends Plugin {
         // WebView kembali interaktif: side effect berikutnya milik JS, backlog background
         // tetap display-only sehingga chat lama tidak dibacakan ulang.
         NativeLiveSideEffectBridge runtime = ensureLiveRuntime();
-        runtime.beginSession(sEventBuffer.getSessionId());
+        runtime.beginSession(sEventBuffer.getCurrentSessionId());
         runtime.setInteractive(true);
         TikTokLiveConnector connector = getTikTokConnector();
         boolean liveActive = connector.isSessionActive();
@@ -1486,7 +1486,7 @@ public class FloatingCompanionPlugin extends Plugin {
         if (rules != null) {
             runtime.setRules(rules);
         }
-        runtime.beginSession(sEventBuffer.getSessionId());
+        runtime.beginSession(sEventBuffer.getCurrentSessionId());
         JSObject ret = new JSObject();
         ret.put("applied", true);
         ret.put("sessionGeneration", runtime.getSessionGeneration());
