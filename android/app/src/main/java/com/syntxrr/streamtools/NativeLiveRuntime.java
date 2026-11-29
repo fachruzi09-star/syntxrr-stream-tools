@@ -87,6 +87,8 @@ final class NativeLiveRuntime {
     };
 
     private long mSessionGeneration = 1L;
+    /** Session id milik NativeTikTokEventBuffer yang sedang diikuti (0 = belum diketahui). */
+    private long mSessionId = 0L;
     private boolean mInteractive = false;
     /**
      * True setelah transisi background -> foreground sampai backlog background selesai
@@ -103,8 +105,16 @@ final class NativeLiveRuntime {
 
     /** Memulai sesi runtime baru: menaikkan generation dan membersihkan ledger. */
     long beginSession() {
+        return beginSession(0L);
+    }
+
+    /** Memulai sesi runtime baru untuk session id buffer tertentu. */
+    long beginSession(long sessionId) {
         synchronized (mLock) {
             mSessionGeneration++;
+            if (sessionId > 0L) {
+                mSessionId = sessionId;
+            }
             mClaimed.clear();
             mCatchUpPending = false;
             mNativeExecutedCount = 0L;
@@ -117,6 +127,12 @@ final class NativeLiveRuntime {
     long getSessionGeneration() {
         synchronized (mLock) {
             return mSessionGeneration;
+        }
+    }
+
+    long getSessionId() {
+        synchronized (mLock) {
+            return mSessionId;
         }
     }
 
@@ -166,7 +182,6 @@ final class NativeLiveRuntime {
     Decision classifyLive(long sessionId, long sequence) {
         synchronized (mLock) {
             if (sequence <= 0L) {
-                mLiveJsCount = mLiveJsCount;
                 return record(new Decision(
                         DeliveryMode.REPLAY_ONLY,
                         mSessionGeneration,
@@ -175,7 +190,10 @@ final class NativeLiveRuntime {
                         "invalid-sequence"
                 ));
             }
-            if (sessionId != mSessionGeneration) {
+            // Sesi native (bukan generation) yang menentukan kesegaran event.
+            if (mSessionId == 0L) {
+                mSessionId = sessionId;
+            } else if (sessionId < mSessionId) {
                 return record(new Decision(
                         DeliveryMode.REPLAY_ONLY,
                         mSessionGeneration,
@@ -183,6 +201,11 @@ final class NativeLiveRuntime {
                         false,
                         "stale-session"
                 ));
+            } else if (sessionId > mSessionId) {
+                // Reconnect: sesi baru dimulai, ledger lama tidak relevan.
+                mSessionGeneration++;
+                mSessionId = sessionId;
+                mClaimed.clear();
             }
 
             String key = key(sessionId, sequence);
@@ -246,7 +269,9 @@ final class NativeLiveRuntime {
                     mSessionGeneration,
                     sequence,
                     false,
-                    sessionId != mSessionGeneration ? "replay-stale-session" : "replay-display-only"
+                    (mSessionId != 0L && sessionId < mSessionId)
+                            ? "replay-stale-session"
+                            : "replay-display-only"
             ));
         }
     }
@@ -262,6 +287,7 @@ final class NativeLiveRuntime {
     String statsJson() {
         synchronized (mLock) {
             return "{\"generation\":" + mSessionGeneration
+                    + ",\"sessionId\":" + mSessionId
                     + ",\"interactive\":" + mInteractive
                     + ",\"catchUpPending\":" + mCatchUpPending
                     + ",\"nativeExecuted\":" + mNativeExecutedCount
