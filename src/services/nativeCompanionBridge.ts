@@ -194,6 +194,11 @@ export interface NativeTikTokRawEventPayload {
   method: string;
   nativeSequence?: number;
   nativeSessionId?: number;
+  /** Keputusan ownership dari native runtime: live | native_executed | replay. */
+  nativeDeliveryMode?: NativeDeliveryMode;
+  /** True bila native sudah menjalankan side effect event ini (TTS/SFX). */
+  nativeSideEffectApplied?: boolean;
+  nativeRuntimeGeneration?: number;
   msgId?: string;
   createTime?: number;
   userId?: string;

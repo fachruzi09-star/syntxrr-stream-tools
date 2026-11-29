@@ -688,6 +688,53 @@ public class FloatingHudManager {
         }
     }
 
+    /**
+     * Memperbarui panel musik HUD dari snapshot pemutar native. Status "Memutar" hanya
+     * boleh berasal dari sini (atau konfirmasi JS), tidak pernah dari tebakan tombol.
+     */
+    public synchronized void applyNativeMusicSnapshot(@Nullable NativeMusicPlayer.MusicSnapshot snapshot) {
+        String musicJson = mPanelModels.get("music");
+        if (musicJson == null) return;
+        try {
+            JSONObject model = new JSONObject(musicJson);
+            JSONObject status = model.optJSONObject("status");
+            if (status == null) {
+                status = new JSONObject();
+                model.put("status", status);
+            }
+            boolean hasTrack = snapshot != null && snapshot.trackId != null && snapshot.trackId.length() > 0;
+            boolean playing = snapshot != null && snapshot.isPlaying;
+            if (!hasTrack) {
+                status.put("text", "Tidak ada lagu");
+                status.put("tone", "off");
+            } else if (playing) {
+                status.put("text", "Memutar");
+                status.put("tone", "ok");
+            } else if (snapshot.errorMessage != null && snapshot.errorMessage.length() > 0) {
+                status.put("text", "Gagal putar");
+                status.put("tone", "warn");
+            } else {
+                status.put("text", "Dijeda");
+                status.put("tone", "warn");
+            }
+            JSONArray buttons = model.optJSONArray("buttons");
+            if (buttons != null) {
+                for (int i = 0; i < buttons.length(); i++) {
+                    JSONObject b = buttons.optJSONObject(i);
+                    if (b != null && ("play".equals(b.optString("id")) || "music.toggle".equals(b.optString("action")))) {
+                        b.put("label", playing ? "Pause" : "Play");
+                        b.put("active", playing);
+                    }
+                }
+            }
+            mPanelModels.put("music", model.toString());
+            if ("music".equals(mActivePanel)) {
+                mLastModelJson = mPanelModels.get("music");
+                renderLastKnownModel(false);
+            }
+        } catch (Exception ignored) {}
+    }
+
     public synchronized void toggleMusicState() {
         String musicJson = mPanelModels.get("music");
         if (musicJson == null) return;
