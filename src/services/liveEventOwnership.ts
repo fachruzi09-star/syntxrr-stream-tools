@@ -193,25 +193,6 @@ export class LiveEventOwnership {
   classifyLive(stamp: NativeDeliveryStamp): SideEffectDecision {
     const { sessionId, sequence } = stamp;
 
-    // Event yang sudah dijalankan native tidak boleh diulang JS.
-    if (stamp.mode === 'native_executed') {
-      this.claim(sessionId, sequence);
-      this.counters.nativeExecuted += 1;
-      return this.decision(false, stamp, 'native-already-executed');
-    }
-    // Native sengaja membisukan efek (aturan pengguna / tipe tidak ditangani):
-    // ini BUKAN kegagalan, jadi JS tidak boleh menjalankan efek yang dimatikan pengguna.
-    if (stamp.mode === 'native_suppressed') {
-      this.claim(sessionId, sequence);
-      this.counters.nativeSuppressed += 1;
-      return this.decision(false, stamp, 'native-suppressed');
-    }
-    if (stamp.mode === 'replay') {
-      this.claim(sessionId, sequence);
-      this.counters.replayOnly += 1;
-      return this.decision(false, stamp, 'replay-payload');
-    }
-
     if (sessionId === null || sequence === null) {
       // Payload lama tanpa stempel: hormati status interaktif WebView.
       if (!this.interactive) {
@@ -239,6 +220,25 @@ export class LiveEventOwnership {
     if (this.isClaimed(sessionId, sequence)) {
       this.counters.duplicate += 1;
       return this.decision(false, stamp, 'duplicate');
+    }
+
+    // Event yang sudah dijalankan native tidak boleh diulang JS.
+    if (stamp.mode === 'native_executed') {
+      this.claim(sessionId, sequence);
+      this.counters.nativeExecuted += 1;
+      return this.decision(false, stamp, 'native-already-executed');
+    }
+    // Native sengaja membisukan efek (aturan pengguna / tipe tidak ditangani):
+    // ini BUKAN kegagalan, jadi JS tidak boleh menjalankan efek yang dimatikan pengguna.
+    if (stamp.mode === 'native_suppressed') {
+      this.claim(sessionId, sequence);
+      this.counters.nativeSuppressed += 1;
+      return this.decision(false, stamp, 'native-suppressed');
+    }
+    if (stamp.mode === 'replay') {
+      this.claim(sessionId, sequence);
+      this.counters.replayOnly += 1;
+      return this.decision(false, stamp, 'replay-payload');
     }
 
     // Native gagal / executor tidak tersedia: nol efek berjalan di native, sehingga JS
