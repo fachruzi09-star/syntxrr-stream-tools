@@ -127,12 +127,14 @@ final class NativeLiveSideEffectBridge {
     }
 
     void setInteractive(boolean interactive) {
+        // Catch-up TIDAK ditutup otomatis: backlog background harus selesai dipulihkan
+        // (replay snapshot) sebelum event LIVE baru kembali dijalankan JS.
         mRuntime.setInteractive(interactive);
-        if (interactive) {
-            // Backlog background sudah diklasifikasikan sebagai native_executed/replay,
-            // jadi catch-up JS berikutnya hanya menampilkan.
-            mRuntime.finishCatchUp();
-        }
+    }
+
+    /** Dipanggil setelah WebView selesai memulihkan tampilan/histori backlog. */
+    void finishCatchUp() {
+        mRuntime.finishCatchUp();
     }
 
     long beginSession(long sessionId) {
