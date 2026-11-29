@@ -91,6 +91,12 @@ final class NativeLiveRuntime {
     private long mSessionId = 0L;
     private boolean mInteractive = false;
     /**
+     * True bila runtime pernah benar-benar melewati satu episode background.
+     * Catch-up hanya relevan setelah episode itu; resume pertama saat startup tidak
+     * boleh membuat event LIVE baru dianggap backlog.
+     */
+    private boolean mBackgroundEpisode = false;
+    /**
      * True setelah transisi background -> foreground sampai backlog background selesai
      * diklasifikasikan. Event backlog tidak boleh memicu side effect JS.
      */
@@ -117,6 +123,7 @@ final class NativeLiveRuntime {
             }
             mClaimed.clear();
             mCatchUpPending = false;
+            mBackgroundEpisode = false;
             mNativeExecutedCount = 0L;
             mReplayOnlyCount = 0L;
             mLiveJsCount = 0L;
@@ -159,7 +166,11 @@ final class NativeLiveRuntime {
                 return;
             }
             mInteractive = interactive;
-            if (interactive) {
+            if (!interactive) {
+                // Episode background nyata dimulai: event berikutnya milik native.
+                mBackgroundEpisode = true;
+            } else if (mBackgroundEpisode) {
+                mBackgroundEpisode = false;
                 mCatchUpPending = true;
             }
         }
