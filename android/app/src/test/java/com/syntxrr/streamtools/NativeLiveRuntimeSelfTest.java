@@ -24,6 +24,12 @@ public final class NativeLiveRuntimeSelfTest {
         runReplayNeverRunsSideEffects();
         runStaleSessionProtection();
         runLedgerIsBounded();
+        runSameSessionPauseResumePreservesOwnership();
+        runRepeatedTransitionsKeepOwnership();
+        runGenuineNewSessionStartsFresh();
+        runRendererRecreationPreservesLedger();
+        runDelayedCatchUpKeepsNativeEpisode();
+        runExecutionFailureTransfersOwnershipOnce();
         System.out.println("ALL_NATIVE_LIVE_RUNTIME_TESTS_PASSED assertions=" + sAssertions);
     }
 
@@ -145,6 +151,175 @@ public final class NativeLiveRuntimeSelfTest {
                 "ledger bounded at capacity");
         check(!runtime.isClaimed(7L, 1L), "oldest claim evicted");
         check(runtime.isClaimed(7L, NativeLiveRuntime.LEDGER_CAPACITY + 100L), "newest claim retained");
+    }
+
+    /**
+     * Sesi LIVE yang sama harus mempertahankan generation + ledger saat pause/resume.
+     * Resume memakai adoptSession, bukan beginSession.
+     */
+    private static void runSameSessionPauseResumePreservesOwnership() {
+        NativeLiveRuntime runtime = new NativeLiveRuntime();
+        runtime.beginSession(7L);
+        runtime.setInteractive(true);
+
+        check(runtime.classifyLive(7L, 1L).sideEffectsAllowedInJs, "pause/resume: initial live owned by JS");
+        long generation = runtime.getSessionGeneration();
+
+        runtime.setInteractive(false);
+        check(runtime.classifyLive(7L, 2L).isDisplayOnly(), "pause/resume: background event display-only");
+
+        runtime.setInteractive(true);
+        runtime.adoptSession(7L);
+        check(runtime.getSessionGeneration() == generation, "pause/resume: generation preserved");
+        check(runtime.isClaimed(7L, 1L), "pause/resume: earlier claim preserved");
+        check(runtime.isClaimed(7L, 2L), "pause/resume: background claim preserved");
+
+        NativeLiveRuntime.Decision duplicate = runtime.classifyLive(7L, 1L);
+        check(!duplicate.sideEffectsAllowedInJs, "pause/resume: no replay of old event");
+        check("duplicate".equals(duplicate.reason), "pause/resume: duplicate reported");
+
+        check(runtime.isCatchUpPending(), "pause/resume: catch-up pending until confirmed");
+        runtime.finishCatchUp();
+        check(runtime.classifyLive(7L, 3L).sideEffectsAllowedInJs, "pause/resume: new live event owned by JS");
+    }
+
+    /** Transisi foreground/background berulang tidak menduplikasi atau menghilangkan event. */
+    private static void runRepeatedTransitionsKeepOwnership() {
+        NativeLiveRuntime runtime = new NativeLiveRuntime();
+        runtime.beginSession(7L);
+        runtime.setInteractive(true);
+        long generation = runtime.getSessionGeneration();
+
+        for (int cycle = 0; cycle < 4; cycle++) {
+            long sequence = 100L + cycle;
+            runtime.setInteractive(false);
+            runtime.adoptSession(7L);
+            check(runtime.classifyLive(7L, sequence).isDisplayOnly(),
+                    "repeated: background event native-owned in cycle " + cycle);
+
+            runtime.setInteractive(true);
+            runtime.adoptSession(7L);
+            NativeLiveRuntime.Decision duplicate = runtime.classifyLive(7L, sequence);
+            check(!duplicate.sideEffectsAllowedInJs, "repeated: duplicate blocked in cycle " + cycle);
+            runtime.finishCatchUp();
+        }
+
+        check(runtime.getSessionGeneration() == generation, "repeated: generation stable across transitions");
+        for (int cycle = 0; cycle < 4; cycle++) {
+            check(runtime.isClaimed(7L, 100L + cycle), "repeated: claim retained in cycle " + cycle);
+        }
+        check(runtime.classifyLive(7L, 200L).sideEffectsAllowedInJs, "repeated: fresh event still processed");
+    }
+
+    /** Sesi TikTok LIVE yang benar-benar baru memulai sesi runtime baru. */
+    private static void runGenuineNewSessionStartsFresh() {
+        NativeLiveRuntime runtime = new NativeLiveRuntime();
+        runtime.beginSession(7L);
+        runtime.setInteractive(true);
+        runtime.classifyLive(7L, 1L);
+        long generationBefore = runtime.getSessionGeneration();
+
+        runtime.beginSession(9L);
+        check(runtime.getSessionGeneration() > generationBefore, "new session bumps generation");
+        check(runtime.getSessionId() == 9L, "new session adopted");
+        check(!runtime.isClaimed(7L, 1L), "new session clears previous ledger");
+        check(runtime.classifyLive(9L, 1L).sideEffectsAllowedInJs, "new session first event owned by JS");
+    }
+
+    /** Renderer/Activity recreation tidak boleh mengubah ownership atau memutar ulang event. */
+    private static void runRendererRecreationPreservesLedger() {
+        NativeLiveRuntime runtime = new NativeLiveRuntime();
+        runtime.beginSession(7L);
+        runtime.setInteractive(true);
+        runtime.classifyLive(7L, 1L);
+        long generation = runtime.getSessionGeneration();
+
+        runtime.setInteractive(false);
+        for (int recreation = 0; recreation < 3; recreation++) {
+            runtime.adoptSession(7L);
+        }
+        runtime.setInteractive(true);
+        runtime.adoptSession(7L);
+
+        check(runtime.getSessionGeneration() == generation, "renderer recreation keeps generation");
+        check(runtime.isClaimed(7L, 1L), "renderer recreation keeps claim");
+        check(!runtime.classifyLive(7L, 1L).sideEffectsAllowedInJs, "renderer recreation no replay");
+    }
+
+    /** Catch-up tertunda tetap mempertahankan episode background sampai backlog pulih. */
+    private static void runDelayedCatchUpKeepsNativeEpisode() {
+        NativeLiveRuntime runtime = new NativeLiveRuntime();
+        runtime.beginSession(7L);
+        runtime.setInteractive(true);
+        runtime.setInteractive(false);
+        runtime.classifyLive(7L, 30L);
+        runtime.classifyLive(7L, 31L);
+        runtime.setInteractive(true);
+        runtime.adoptSession(7L);
+
+        check(runtime.isCatchUpPending(), "delayed catch-up: pending after resume");
+        check(!runtime.finishCatchUpIfBacklogDrained(40L), "delayed catch-up: not closed while backlog remains");
+        check(runtime.isCatchUpPending(), "delayed catch-up: still pending after failed attempt");
+        check(runtime.classifyLive(7L, 32L).isDisplayOnly(), "delayed catch-up: backlog stays display-only");
+        check(!runtime.classifyLive(7L, 30L).sideEffectsAllowedInJs, "delayed catch-up: background claim retained");
+
+        check(runtime.finishCatchUpIfBacklogDrained(32L), "delayed catch-up: closed once backlog drained");
+        check(!runtime.isCatchUpPending(), "delayed catch-up: cleared after drain");
+        check(runtime.classifyLive(7L, 33L).sideEffectsAllowedInJs, "delayed catch-up: fresh event owned by JS");
+    }
+
+    /**
+     * Kegagalan eksekusi native mengembalikan ownership ke JS tepat sekali:
+     * tidak ada efek hilang dan tidak ada efek ganda.
+     */
+    private static void runExecutionFailureTransfersOwnershipOnce() {
+        NativeLiveRuntime runtime = new NativeLiveRuntime();
+        runtime.beginSession(7L);
+        runtime.setInteractive(false);
+
+        NativeLiveRuntime.Decision claimed = runtime.classifyLive(7L, 50L);
+        check(claimed.awaitingNativeExecution, "failure: background event awaits native execution");
+
+        NativeLiveRuntime.Decision fallback = runtime.resolveExecution(
+                claimed,
+                NativeLiveRuntime.ExecutionOutcome.NO_EXECUTOR,
+                "executor-unavailable"
+        );
+        check(fallback.mode == NativeLiveRuntime.DeliveryMode.NATIVE_FALLBACK_JS,
+                "failure: no executor hands ownership to JS");
+        check(fallback.sideEffectsAllowedInJs, "failure: JS must run the effect");
+
+        NativeLiveRuntime.Decision retry = runtime.classifyLive(7L, 50L);
+        check(!retry.sideEffectsAllowedInJs, "failure: retried event must not run twice");
+        check("duplicate".equals(retry.reason), "failure: retry reported as duplicate");
+
+        NativeLiveRuntime.Decision failedClaim = runtime.classifyLive(7L, 51L);
+        NativeLiveRuntime.Decision failed = runtime.resolveExecution(
+                failedClaim,
+                NativeLiveRuntime.ExecutionOutcome.FAILED,
+                "executor-error"
+        );
+        check(failed.mode == NativeLiveRuntime.DeliveryMode.NATIVE_FALLBACK_JS, "failure: executor error falls back");
+        check(failed.sideEffectsAllowedInJs, "failure: executor error allows JS once");
+
+        NativeLiveRuntime.Decision executedClaim = runtime.classifyLive(7L, 52L);
+        NativeLiveRuntime.Decision executed = runtime.resolveExecution(
+                executedClaim,
+                NativeLiveRuntime.ExecutionOutcome.EXECUTED,
+                "native-applied"
+        );
+        check(executed.mode == NativeLiveRuntime.DeliveryMode.NATIVE_EXECUTED, "success: native executed mode");
+        check(!executed.sideEffectsAllowedInJs, "success: JS must not repeat native effect");
+
+        NativeLiveRuntime.Decision suppressedClaim = runtime.classifyLive(7L, 53L);
+        NativeLiveRuntime.Decision suppressed = runtime.resolveExecution(
+                suppressedClaim,
+                NativeLiveRuntime.ExecutionOutcome.SUPPRESSED,
+                "rules-disabled"
+        );
+        check(suppressed.mode == NativeLiveRuntime.DeliveryMode.NATIVE_SUPPRESSED,
+                "disabled: intentionally suppressed, not failed");
+        check(!suppressed.sideEffectsAllowedInJs, "disabled: JS does not override user setting");
     }
 
     private static void check(boolean condition, String message) {

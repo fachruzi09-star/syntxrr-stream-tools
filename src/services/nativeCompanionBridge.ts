@@ -19,6 +19,11 @@ import type {
   TikTokTransportMode,
 } from '../types';
 import type { NativeDeliveryMode } from './liveEventOwnership';
+import {
+  buildBackgroundRuntimeRules,
+  type BackgroundRuntimeConfigInput,
+  type BackgroundRuntimeRules,
+} from './backgroundRuntimeConfig';
 
 export interface OverlayPermissionResult {
   granted: boolean;
@@ -940,6 +945,94 @@ export async function finishBackgroundCatchUp(): Promise<boolean> {
     console.warn('Gagal mengonfirmasi catch-up background ke native:', error);
     return false;
   }
+}
+
+export interface BackgroundRuntimeConfigResult {
+  applied: boolean;
+  sessionGeneration: number;
+}
+
+export interface BackgroundRuntimeStatsResult {
+  interactive: boolean;
+  sessionGeneration: number;
+  stats: Record<string, unknown>;
+}
+
+/**
+ * Mengirim aturan native (TTS/SFX) ke runtime background.
+ *
+ * Konfigurasi ulang BUKAN sesi baru: plugin memakai adoptSession sehingga
+ * generation dan ledger dedup tetap dipertahankan.
+ */
+export async function configureBackgroundRuntime(
+  rules: BackgroundRuntimeRules
+): Promise<BackgroundRuntimeConfigResult | null> {
+  if (!isNativeAndroid()) {
+    return null;
+  }
+  try {
+    const plugin = FloatingCompanion as unknown as {
+      configureBackgroundRuntime?: (options: { rules: BackgroundRuntimeRules }) => Promise<unknown>;
+    };
+    if (typeof plugin.configureBackgroundRuntime !== 'function') {
+      return null;
+    }
+    const raw = (await plugin.configureBackgroundRuntime({ rules })) as Record<string, unknown> | null;
+    if (!raw || typeof raw !== 'object') {
+      return null;
+    }
+    return {
+      applied: raw.applied === true,
+      sessionGeneration:
+        typeof raw.sessionGeneration === 'number' && Number.isFinite(raw.sessionGeneration)
+          ? raw.sessionGeneration
+          : 0,
+    };
+  } catch (error: any) {
+    console.warn('Gagal mengirim konfigurasi background runtime ke native:', error);
+    return null;
+  }
+}
+
+/** Diagnostik ownership runtime native; null bila bukan Android atau plugin gagal. */
+export async function getBackgroundRuntimeStats(): Promise<BackgroundRuntimeStatsResult | null> {
+  if (!isNativeAndroid()) {
+    return null;
+  }
+  try {
+    const plugin = FloatingCompanion as unknown as {
+      getBackgroundRuntimeStats?: () => Promise<unknown>;
+    };
+    if (typeof plugin.getBackgroundRuntimeStats !== 'function') {
+      return null;
+    }
+    const raw = (await plugin.getBackgroundRuntimeStats()) as Record<string, unknown> | null;
+    if (!raw || typeof raw !== 'object') {
+      return null;
+    }
+    const stats = raw.stats;
+    return {
+      interactive: raw.interactive === true,
+      sessionGeneration:
+        typeof raw.sessionGeneration === 'number' && Number.isFinite(raw.sessionGeneration)
+          ? raw.sessionGeneration
+          : 0,
+      stats:
+        stats && typeof stats === 'object' && !Array.isArray(stats)
+          ? (stats as Record<string, unknown>)
+          : {},
+    };
+  } catch (error: any) {
+    console.warn('Gagal membaca statistik background runtime:', error);
+    return null;
+  }
+}
+
+/** Memetakan pengaturan aplikasi nyata lalu menerapkannya ke runtime native. */
+export async function applyBackgroundRuntimeSettings(
+  input: BackgroundRuntimeConfigInput
+): Promise<BackgroundRuntimeConfigResult | null> {
+  return configureBackgroundRuntime(buildBackgroundRuntimeRules(input));
 }
 
 export async function getTikTokLiveEventsSinceNative(options?: {
