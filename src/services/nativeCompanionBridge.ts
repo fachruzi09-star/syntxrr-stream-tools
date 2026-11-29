@@ -923,6 +923,25 @@ function isValidNativeTikTokRawEvent(value: unknown): value is NativeTikTokRawEv
   return true;
 }
 
+export async function finishBackgroundCatchUp(): Promise<boolean> {
+  if (!isNativeAndroid()) {
+    return false;
+  }
+  try {
+    const plugin = FloatingCompanion as unknown as {
+      finishBackgroundCatchUp?: () => Promise<unknown>;
+    };
+    if (typeof plugin.finishBackgroundCatchUp !== 'function') {
+      return false;
+    }
+    await plugin.finishBackgroundCatchUp();
+    return true;
+  } catch (error: any) {
+    console.warn('Gagal mengonfirmasi catch-up background ke native:', error);
+    return false;
+  }
+}
+
 export async function getTikTokLiveEventsSinceNative(options?: {
   sessionId?: number;
   afterSequence?: number;
