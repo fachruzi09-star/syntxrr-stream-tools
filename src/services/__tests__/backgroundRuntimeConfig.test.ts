@@ -103,11 +103,11 @@ function runReplayIsolationTests(): void {
   ownership.beginSession(7);
   ownership.setInteractive(true);
 
-  const replay = ownership.classifyReplay({
+  const replay = ownership.classifyReplay(readNativeDeliveryStamp({
     nativeSessionId: 7,
     nativeSequence: 4,
     nativeRuntimeGeneration: 1,
-  });
+  }));
   assert(!replay.runSideEffects, 'replay never runs side effects');
   assert(!ownership.isClaimed(7, 4), 'replay does not claim ownership');
 

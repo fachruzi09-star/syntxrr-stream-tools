@@ -439,7 +439,12 @@ export interface StreamEvent {
    */
   sideEffectsAllowed?: boolean;
   displayOnly?: boolean;
-  nativeDeliveryMode?: 'live' | 'native_executed' | 'replay';
+  nativeDeliveryMode?:
+    | 'live'
+    | 'native_executed'
+    | 'native_suppressed'
+    | 'native_fallback_js'
+    | 'replay';
 }
 
 export interface StreamEventMetadataUpdate {
