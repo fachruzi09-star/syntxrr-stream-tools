@@ -84,12 +84,31 @@ public class FloatingCompanionPlugin extends Plugin {
     private final android.os.Handler mCatchUpHandler =
             new android.os.Handler(android.os.Looper.getMainLooper());
 
+    /**
+     * Batas percobaan timer catch-up. Timer TIDAK pernah memindahkan ownership: ia hanya
+     * menutup penanda pemulihan, dan itu pun hanya bila backlog sudah selesai
+     * diklasifikasikan. Bila backlog masih berjalan, timer berhenti tanpa mengubah status.
+     */
+    private static final int CATCH_UP_MAX_ATTEMPTS = 30;
+
+    private int mCatchUpAttempts = 0;
+
     private final Runnable mCatchUpFinish = new Runnable() {
         @Override
         public void run() {
             NativeLiveSideEffectBridge runtime = obtainLiveRuntime();
-            runtime.finishCatchUp();
-            Log.i(RUNTIME_TAG, "catch-up window elapsed; live events owned by JS again");
+            long latestBuffered = sEventBuffer.getLatestSequence();
+            if (runtime.finishCatchUpIfBacklogDrained(latestBuffered)) {
+                Log.i(RUNTIME_TAG, "catch-up backlog drained; recovery window closed");
+                return;
+            }
+            if (mCatchUpAttempts >= CATCH_UP_MAX_ATTEMPTS) {
+                Log.w(RUNTIME_TAG,
+                        "catch-up backlog still incomplete; ownership left unchanged");
+                return;
+            }
+            mCatchUpAttempts++;
+            mCatchUpHandler.postDelayed(this, CATCH_UP_GRACE_MS);
         }
     };
 
@@ -97,8 +116,13 @@ public class FloatingCompanionPlugin extends Plugin {
      * Pemilik tunggal klasifikasi event LIVE (live vs replay vs sudah dieksekusi native).
      * WebView tidak lagi menjadi penentu apakah sebuah side effect boleh berjalan.
      */
+    /**
+     * Runtime dimiliki proses (bukan instance plugin) agar rekreasi Activity/renderer
+     * tidak menaikkan generation dan tidak membersihkan ledger dedup. Sesi baru hanya
+     * dimulai secara eksplisit oleh koneksi LIVE baru.
+     */
     @Nullable
-    private volatile NativeLiveSideEffectBridge mLiveRuntime;
+    private static volatile NativeLiveSideEffectBridge sSharedLiveRuntime;
 
     /** TTS native khusus side effect background. Dibuat di main thread. */
     @Nullable
@@ -108,15 +132,15 @@ public class FloatingCompanionPlugin extends Plugin {
 
     @NonNull
     private NativeLiveSideEffectBridge obtainLiveRuntime() {
-        NativeLiveSideEffectBridge runtime = mLiveRuntime;
+        NativeLiveSideEffectBridge runtime = sSharedLiveRuntime;
         if (runtime != null) {
             return runtime;
         }
-        synchronized (this) {
-            if (mLiveRuntime == null) {
-                mLiveRuntime = new NativeLiveSideEffectBridge();
+        synchronized (FloatingCompanionPlugin.class) {
+            if (sSharedLiveRuntime == null) {
+                sSharedLiveRuntime = new NativeLiveSideEffectBridge();
             }
-            return mLiveRuntime;
+            return sSharedLiveRuntime;
         }
     }
 
@@ -252,6 +276,11 @@ public class FloatingCompanionPlugin extends Plugin {
             activePlugin.clearPendingTikTokEventBatch();
         }
         sEventBuffer.beginSession();
+        // Koneksi benar-benar berakhir: ini titik eksplisit untuk memulai sesi runtime baru.
+        NativeLiveSideEffectBridge sharedRuntime = sSharedLiveRuntime;
+        if (sharedRuntime != null) {
+            sharedRuntime.beginSession(sEventBuffer.getCurrentSessionId());
+        }
 
         final FloatingHudManager hud;
         final boolean shouldDestroyHud;
@@ -1146,8 +1175,12 @@ public class FloatingCompanionPlugin extends Plugin {
         // WebView kembali interaktif: side effect berikutnya milik JS, backlog background
         // tetap display-only sehingga chat lama tidak dibacakan ulang.
         NativeLiveSideEffectBridge runtime = ensureLiveRuntime();
-        runtime.beginSession(sEventBuffer.getCurrentSessionId());
+        // Resume TIDAK memulai sesi baru. Generation dan ledger dedup dipertahankan agar
+        // event yang sama tidak diulang dan event LIVE baru tidak hilang. Episode background
+        // yang nyata tetap tercatat sampai catch-up dikonfirmasi selesai.
+        runtime.adoptSession(sEventBuffer.getCurrentSessionId());
         runtime.setInteractive(true);
+        mCatchUpAttempts = 0;
         mCatchUpHandler.removeCallbacks(mCatchUpFinish);
         mCatchUpHandler.postDelayed(mCatchUpFinish, CATCH_UP_GRACE_MS);
         TikTokLiveConnector connector = getTikTokConnector();
@@ -1507,7 +1540,8 @@ public class FloatingCompanionPlugin extends Plugin {
         if (rules != null) {
             runtime.setRules(rules);
         }
-        runtime.beginSession(sEventBuffer.getCurrentSessionId());
+        // Konfigurasi ulang BUKAN sesi baru: generation dan ledger dedup dipertahankan.
+        runtime.adoptSession(sEventBuffer.getCurrentSessionId());
         JSObject ret = new JSObject();
         ret.put("applied", true);
         ret.put("sessionGeneration", runtime.getSessionGeneration());
