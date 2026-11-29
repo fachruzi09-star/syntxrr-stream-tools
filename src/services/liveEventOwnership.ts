@@ -14,7 +14,12 @@
 // Modul ini bebas side effect dan bebas dependensi agar dapat diuji deterministik.
 
 /** Mode pengiriman event yang dipasang native pada payload. */
-export type NativeDeliveryMode = 'live' | 'native_executed' | 'replay';
+export type NativeDeliveryMode =
+  | 'live'
+  | 'native_executed'
+  | 'native_suppressed'
+  | 'native_fallback_js'
+  | 'replay';
 
 /** Stempel ownership yang dibaca dari payload event native. */
 export interface NativeDeliveryStamp {
@@ -72,6 +77,12 @@ export function normalizeDeliveryMode(raw: unknown): NativeDeliveryMode {
   if (raw === 'native_executed') {
     return 'native_executed';
   }
+  if (raw === 'native_suppressed') {
+    return 'native_suppressed';
+  }
+  if (raw === 'native_fallback_js') {
+    return 'native_fallback_js';
+  }
   if (raw === 'replay') {
     return 'replay';
   }
@@ -116,7 +127,15 @@ export class LiveEventOwnership {
   private catchUpPending = false;
   private readonly claimed = new Set<string>();
   private readonly claimOrder: string[] = [];
-  private counters = { live: 0, nativeExecuted: 0, replayOnly: 0, duplicate: 0, stale: 0 };
+  private counters = {
+    live: 0,
+    nativeExecuted: 0,
+    nativeSuppressed: 0,
+    jsFallback: 0,
+    replayOnly: 0,
+    duplicate: 0,
+    stale: 0,
+  };
 
   /** Memulai sesi baru: cursor sesi diadopsi dan ledger dibersihkan. */
   beginSession(sessionId?: number | null): number {
@@ -180,6 +199,13 @@ export class LiveEventOwnership {
       this.counters.nativeExecuted += 1;
       return this.decision(false, stamp, 'native-already-executed');
     }
+    // Native sengaja membisukan efek (aturan pengguna / tipe tidak ditangani):
+    // ini BUKAN kegagalan, jadi JS tidak boleh menjalankan efek yang dimatikan pengguna.
+    if (stamp.mode === 'native_suppressed') {
+      this.claim(sessionId, sequence);
+      this.counters.nativeSuppressed += 1;
+      return this.decision(false, stamp, 'native-suppressed');
+    }
     if (stamp.mode === 'replay') {
       this.claim(sessionId, sequence);
       this.counters.replayOnly += 1;
@@ -215,6 +241,15 @@ export class LiveEventOwnership {
       return this.decision(false, stamp, 'duplicate');
     }
 
+    // Native gagal / executor tidak tersedia: nol efek berjalan di native, sehingga JS
+    // WAJIB menjalankannya. Klaim dicatat lebih dulu agar pengiriman ulang tidak
+    // menghasilkan efek ganda.
+    if (stamp.mode === 'native_fallback_js') {
+      this.claim(sessionId, sequence);
+      this.counters.jsFallback += 1;
+      return this.decision(true, stamp, 'native-fallback-js');
+    }
+
     if (!this.interactive) {
       this.claim(sessionId, sequence);
       this.counters.nativeExecuted += 1;
@@ -246,6 +281,8 @@ export class LiveEventOwnership {
     ledgerSize: number;
     live: number;
     nativeExecuted: number;
+    nativeSuppressed: number;
+    jsFallback: number;
     replayOnly: number;
     duplicate: number;
     stale: number;

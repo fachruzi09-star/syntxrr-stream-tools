@@ -1571,8 +1571,21 @@ public class FloatingCompanionPlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("interactive", runtime.isInteractive());
         ret.put("sessionGeneration", runtime.getSessionGeneration());
-        ret.put("stats", toJsObject(runtime.runtimeStatsJson()));
+        ret.put("stats", toJsObject(runtimeStatsObject(runtime)));
         call.resolve(ret);
+    }
+
+    /**
+     * runtimeStatsJson() mengembalikan String agar runtime bebas dependensi JSON;
+     * plugin mengubahnya menjadi objek sebelum dikirim ke JS.
+     */
+    @NonNull
+    private static JSONObject runtimeStatsObject(@NonNull NativeLiveSideEffectBridge runtime) {
+        try {
+            return new JSONObject(runtime.runtimeStatsJson());
+        } catch (JSONException err) {
+            return new JSONObject();
+        }
     }
 
     @Override
