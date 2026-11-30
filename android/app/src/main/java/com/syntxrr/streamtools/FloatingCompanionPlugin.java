@@ -1561,6 +1561,12 @@ public class FloatingCompanionPlugin extends Plugin {
         // diserahkan (live atau replay). Konfirmasi basi tidak boleh menutup backlog yang
         // masih tertahan, dan timer tidak dipakai sebagai bukti backlog selesai.
         long latestBuffered = sEventBuffer.getLatestSequence();
+        // Cursor yang dilaporkan JS diutamakan bila lebih maju: konfirmasi hanya sah untuk
+        // backlog yang benar-benar sudah diserahkan ke tampilan.
+        Integer reported = call.getInt("latestBufferedSequence");
+        if (reported != null && reported > 0 && reported > latestBuffered) {
+            latestBuffered = reported;
+        }
         boolean closed = runtime.finishCatchUpIfBacklogDrained(latestBuffered);
         if (closed) {
             mCatchUpHandler.removeCallbacks(mCatchUpFinish);
