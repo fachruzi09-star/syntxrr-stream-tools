@@ -203,10 +203,65 @@ Batas bukti ini — jangan dilebih-lebihkan:
 - Artifact `com.github.pedroSG94.RootEncoder:library` tidak di-query ulang pada revisi ini; versi
   `2.8.1` tetap seperti yang dideklarasikan, dan transitifnya termasuk yang belum terverifikasi.
 
-### 7.4 Prasyarat untuk melengkapi
+### 7.4 Dependency langsung yang dideklarasikan (bukti tingkat versi, revisi 21)
+
+Satu `POST https://api.osv.dev/v1/querybatch` (Maven) untuk seluruh koordinat yang benar-benar
+dideklarasikan di `android/app/build.gradle`, `android/variables.gradle`, dan `android/build.gradle`:
+
+| Koordinat | Versi | Advisory |
+|---|---|---|
+| `androidx.appcompat:appcompat` | 1.7.1 | 0 |
+| `androidx.coordinatorlayout:coordinatorlayout` | 1.3.0 | 0 |
+| `androidx.core:core-splashscreen` | 1.2.0 | 0 |
+| `androidx.core:core` | 1.17.0 | 0 |
+| `androidx.activity:activity` | 1.11.0 | 0 |
+| `androidx.fragment:fragment` | 1.8.9 | 0 |
+| `androidx.webkit:webkit` | 1.14.0 | 0 |
+| `com.github.pedroSG94.RootEncoder:library` | 2.8.1 | 0 |
+| `junit:junit` | 4.13.2 | 0 |
+| `org.json:json` | 20240303 | **1: `GHSA-ghc9-756g-vrcv`** |
+| `androidx.test.ext:junit` | 1.3.0 | 0 |
+| `androidx.test.espresso:espresso-core` | 3.7.0 | 0 |
+| `com.android.tools.build:gradle` | 8.13.0 | 0 |
+| `com.google.gms:google-services` | 4.4.4 | 0 |
+| `org.apache.cordova:framework` | 14.0.1 | 0 |
+
+### 7.5 Temuan terbuka: `org.json:json` 20240303
+
+- Advisory `GHSA-ghc9-756g-vrcv` / `CVE-2026-59171` — "JSONTokener Has Unbounded Numeric String
+  Resource-Exhaustion DoS", `CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:H` (dampak ketersediaan tinggi).
+- Versi fixed menurut OSV: `20260719`.
+- Deklarasi di `android/app/build.gradle`: `testImplementation 'org.json:json:20240303'` — **scope test
+  saja**, tidak dipaketkan ke APK; kode runtime memakai `org.json` dari framework Android.
+- **Tidak diubah pada revisi ini.** Alasan: brief melarang perubahan dependency kecuali benar-benar
+  diperlukan, dan versi baru tidak dapat diverifikasi di sini karena kompilasi/tes Android tidak
+  tersedia. Rekomendasi konkret: naikkan ke `20260719` pada perubahan berikutnya yang dapat
+  diverifikasi di CI.
+
+### 7.6 Kemampuan eksternal yang tetap tidak tersedia (diperiksa langsung, revisi 21)
+
+1. Tidak ada Android SDK (`ANDROID_HOME`/`ANDROID_SDK_ROOT` kosong), tidak ada binary/distribusi
+   `gradle`, dan tidak ada cache `~/.gradle` → graf Gradle tidak dapat di-resolve di sandbox.
+2. Tidak ada jalur terautentikasi ke GitHub: `gh auth status` melaporkan belum login, dan
+   `GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_PAT`, `DEPENDENCY_GRAPH_TOKEN` tidak ada di environment.
+   Toolset GitHub platform hanya menyediakan operasi branch/PR/refresh token, bukan endpoint
+   Dependency Graph/SBOM.
+3. Rekonstruksi graf lewat Maven di `/tmp` dicoba dan gagal: `androidx.test.ext:junit`,
+   `espresso-core`, dan `androidx.lifecycle:*` hanya tersedia sebagai AAR/version-range yang tidak
+   diterima resolusi Maven, dan `RootEncoder` dari JitPack tidak terambil. Hasilnya **tidak dipakai
+   sebagai bukti**.
+
+Konsekuensi yang harus dinyatakan apa adanya: graf transitif penuh (termasuk transitif RootEncoder,
+Capacitor/AndroidX, dan `androidTestUtil`) dan status alert Dependabot **belum terbukti**. Status
+keseluruhan tetap `incomplete`, bukan "aman".
+
+### 7.7 Prasyarat untuk melengkapi
 
 1. Build/resolusi Gradle di lingkungan dengan Android SDK, lalu submit graph Maven (job
-   `dependency-submission` di CI sudah ada) agar scanner/Dependabot memindai graf nyata.
+   `dependency-submission` di `.github/workflows/android.yml` sudah ada) agar scanner/Dependabot
+   memindai graf nyata.
 2. Akses baca ke Dependabot alerts (token GitHub) untuk mengutip status alert Maven secara langsung.
 3. Setelah kedua hal di atas, ulangi pemindaian dan ganti status `incomplete` hanya bila cakupan
    Maven benar-benar terbaca.
+4. Naikkan `org.json:json` ke `20260719` bersamaan dengan itu, agar temuan 7.5 tertutup dengan
+   verifikasi CI yang nyata.
