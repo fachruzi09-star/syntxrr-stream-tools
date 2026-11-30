@@ -304,3 +304,32 @@ Mengubah workflow atau menambah lockfile Gradle tidak dilakukan karena dilarang 
    Maven benar-benar terbaca.
 4. Naikkan `org.json:json` ke `20260719` bersamaan dengan itu, agar temuan 7.5 tertutup dengan
    verifikasi CI yang nyata.
+
+### 7.9 Mode B engine finalization (`appjet-v2`) — bukti scan terbaru dan status celah
+
+| Item | Nilai |
+|---|---|
+| Scanner | OSV-Scanner 2.7.0 (policy `workspace-dependencies-v1`) |
+| Paket diperiksa | 357 (ekosistem npm) |
+| Temuan | 0 (0 blocking, 0 high/critical) |
+| Status | `incomplete` |
+| Bukti | job `4c3ab2074cb30d8f03223637def60206`, revisi 3 |
+
+Peringatan yang dilaporkan scanner, apa adanya:
+
+- `No resolved dependency file for android/app/build.gradle.`
+- `No resolved dependency file for android/build.gradle.`
+
+Revisi Mode B hanya menyentuh Java native (`ModeBStartRequestPolicy.java`, `ModeBStreamService.java`)
+dan satu tes Java. Tidak ada `package.json`, lockfile, `build.gradle`, atau workflow yang berubah,
+sehingga cakupan scan tidak berubah dan pemindaian **tidak** diulang. Analisis kapabilitas yang
+hilang tidak berubah dari 7.6 dan prasyarat penutupnya tidak berubah dari 7.7.
+
+Satu bukti tambahan yang baru diverifikasi: `maven-metadata.xml` resmi `org/json/json` di
+`repo1.maven.org` mencantumkan versi `20260719` **dan** `20260814`. Artinya versi fixed untuk
+`GHSA-ghc9-756g-vrcv` (7.5) benar-benar sudah dipublikasikan dan dapat diambil build, sehingga
+langkah 4 di atas bersifat konkret dan dapat dijalankan. Batas bukti: ini bukti **ketersediaan
+artefak**, bukan bukti kompatibilitas build maupun bukti bahwa alert Dependabot sudah tertutup.
+
+Status keseluruhan dokumen ini tetap **INCOMPLETE**. Hasil npm di atas tidak boleh disebut
+"scan bersih".
