@@ -6,10 +6,17 @@
 //    membacakan chat lama), dan
 //  - event replay/histori tidak pernah memicu side effect (TTS, SFX, aksi Studio).
 //
+// Revisi 26 mengubah dua hal penting:
+//  1. Catch-up TIDAK lagi memblokir event LIVE baru. Catch-up hanya menandai backlog
+//     sebagai tampilan/histori; event yang baru tiba dari transport tetap diproses
+//     menurut status interaktif dan stempel per efek.
+//  2. Keputusan dibuat PER EFEK (TTS dan SFX), bukan per event. Keberhasilan TTS tidak
+//     boleh menyembunyikan kegagalan SFX, dan sebaliknya.
+//
 // Keputusan diambil berdasarkan stempel yang dipasang native pada setiap event
-// (nativeDeliveryMode / nativeSideEffectApplied / nativeRuntimeGeneration) dan, untuk
-// event tanpa stempel (adapter lama atau simulasi), berdasarkan status interaktif WebView
-// serta cursor sesi yang dipantau di sini.
+// (nativeDeliveryMode / nativeSideEffectApplied / nativeRuntimeGeneration /
+// nativeTtsStatus / nativeSfxStatus) dan, untuk event tanpa stempel (adapter lama atau
+// simulasi), berdasarkan status interaktif WebView serta cursor sesi yang dipantau di sini.
 //
 // Modul ini bebas side effect dan bebas dependensi agar dapat diuji deterministik.
 
@@ -21,6 +28,21 @@ export type NativeDeliveryMode =
   | 'native_fallback_js'
   | 'replay';
 
+/**
+ * Status nyata satu efek pada satu event (revisi 26).
+ *  - executed       : native benar-benar menjalankan efek ini.
+ *  - failed         : native mencoba tetapi gagal (tidak ada efek yang dihasilkan).
+ *  - not_configured : efek dimatikan pengguna / tidak dikonfigurasi — bukan kegagalan.
+ *  - unsupported    : tidak ada executor native untuk efek ini.
+ *  - unknown        : payload tidak menyatakan status (payload lama / native tidak mencoba).
+ */
+export type NativeEffectStatus =
+  | 'executed'
+  | 'failed'
+  | 'not_configured'
+  | 'unsupported'
+  | 'unknown';
+
 /** Stempel ownership yang dibaca dari payload event native. */
 export interface NativeDeliveryStamp {
   sessionId: number | null;
@@ -28,14 +50,25 @@ export interface NativeDeliveryStamp {
   mode: NativeDeliveryMode;
   sideEffectApplied: boolean;
   runtimeGeneration: number | null;
+  ttsStatus: NativeEffectStatus;
+  sfxStatus: NativeEffectStatus;
 }
 
-/** Keputusan untuk satu event. */
+/** Keputusan untuk satu event, dipisah per efek. */
 export interface SideEffectDecision {
-  /** True hanya jika JS adalah owner side effect untuk event ini. */
+  /** True bila JS masih owner untuk minimal satu efek. */
   runSideEffects: boolean;
-  /** True jika event hanya boleh mengubah tampilan/histori. */
+  /** True bila event hanya boleh mengubah tampilan/histori. */
   displayOnly: boolean;
+  /** JS boleh menjalankan TTS untuk event ini. */
+  runTts: boolean;
+  /** JS boleh menjalankan SFX untuk event ini. */
+  runSfx: boolean;
+  /** Alias granular untuk konsumen yang memisahkan TTS dan SFX. */
+  ttsAllowed: boolean;
+  sfxAllowed: boolean;
+  ttsReason: string;
+  sfxReason: string;
   mode: NativeDeliveryMode;
   reason: string;
   sessionId: number | null;
@@ -51,6 +84,8 @@ type RawStampCarrier = {
   nativeDeliveryMode?: unknown;
   nativeSideEffectApplied?: unknown;
   nativeRuntimeGeneration?: unknown;
+  nativeTtsStatus?: unknown;
+  nativeSfxStatus?: unknown;
 };
 
 function toPositiveInteger(value: unknown): number | null {
@@ -89,6 +124,23 @@ export function normalizeDeliveryMode(raw: unknown): NativeDeliveryMode {
   return 'live';
 }
 
+/** Normalisasi status per efek; field yang tidak ada berarti UNKNOWN (payload lama). */
+export function normalizeEffectStatus(raw: unknown): NativeEffectStatus {
+  if (raw === 'executed') {
+    return 'executed';
+  }
+  if (raw === 'failed') {
+    return 'failed';
+  }
+  if (raw === 'not_configured') {
+    return 'not_configured';
+  }
+  if (raw === 'unsupported') {
+    return 'unsupported';
+  }
+  return 'unknown';
+}
+
 /** Membaca stempel ownership dari payload event native. */
 export function readNativeDeliveryStamp(raw: RawStampCarrier | null | undefined): NativeDeliveryStamp {
   if (!raw || typeof raw !== 'object') {
@@ -98,6 +150,8 @@ export function readNativeDeliveryStamp(raw: RawStampCarrier | null | undefined)
       mode: 'live',
       sideEffectApplied: false,
       runtimeGeneration: null,
+      ttsStatus: 'unknown',
+      sfxStatus: 'unknown',
     };
   }
   return {
@@ -106,7 +160,32 @@ export function readNativeDeliveryStamp(raw: RawStampCarrier | null | undefined)
     mode: normalizeDeliveryMode(raw.nativeDeliveryMode),
     sideEffectApplied: raw.nativeSideEffectApplied === true,
     runtimeGeneration: toPositiveInteger(raw.nativeRuntimeGeneration),
+    ttsStatus: normalizeEffectStatus(raw.nativeTtsStatus),
+    sfxStatus: normalizeEffectStatus(raw.nativeSfxStatus),
   };
+}
+
+/**
+ * Apakah JS masih memegang efek ini.
+ *
+ * `nativeMayHaveExecuted` menandai mode di mana native SUDAH/ mungkin sudah menjalankan
+ * efek (native_executed). Pada mode itu status UNKNOWN tidak boleh memicu fallback karena
+ * dapat menggandakan efek yang sudah diputar. Pada mode di mana native dijamin tidak
+ * menjalankan efek (live, native_fallback_js) status UNKNOWN berarti "native tidak
+ * mencoba", sehingga JS tetap owner.
+ *
+ * not_configured selalu berarti efek dimatikan/diabaikan secara sengaja: bukan kegagalan,
+ * jadi JS tidak boleh menjalankannya.
+ */
+function effectOwnedByJs(status: NativeEffectStatus, nativeMayHaveExecuted: boolean): boolean {
+  if (status === 'executed' || status === 'not_configured') {
+    return false;
+  }
+  if (status === 'unknown') {
+    return !nativeMayHaveExecuted;
+  }
+  // failed | unsupported: native tidak menghasilkan efek apa pun.
+  return true;
 }
 
 /**
@@ -116,8 +195,9 @@ export function readNativeDeliveryStamp(raw: RawStampCarrier | null | undefined)
  *  - Sesi native yang lebih lama tidak boleh memicu side effect (stale protection).
  *  - Event duplikat (sessionId+sequence sama) tidak pernah memicu side effect dua kali.
  *  - Saat WebView tidak interaktif, native adalah owner: JS hanya menampilkan.
- *  - Setelah kembali ke foreground, backlog background hanya untuk tampilan sampai
- *    catch-up selesai.
+ *  - Event LIVE baru SELALU diproses walau catch-up masih pending.
+ *  - Catch-up hanya ditutup setelah backlog benar-benar diserahkan (live atau replay)
+ *    dan dikonfirmasi — bukan oleh timer.
  *  - Replay selalu display-only.
  */
 export class LiveEventOwnership {
@@ -127,6 +207,9 @@ export class LiveEventOwnership {
   private catchUpPending = false;
   private readonly claimed = new Set<string>();
   private readonly claimOrder: string[] = [];
+  private readonly delivered = new Set<string>();
+  private readonly deliveredOrder: string[] = [];
+  private deliveredThrough = 0;
   private counters = {
     live: 0,
     nativeExecuted: 0,
@@ -135,6 +218,7 @@ export class LiveEventOwnership {
     replayOnly: 0,
     duplicate: 0,
     stale: 0,
+    partialFallback: 0,
   };
 
   /** Memulai sesi baru: cursor sesi diadopsi dan ledger dibersihkan. */
@@ -143,6 +227,9 @@ export class LiveEventOwnership {
     this.generation += 1;
     this.claimed.clear();
     this.claimOrder.length = 0;
+    this.delivered.clear();
+    this.deliveredOrder.length = 0;
+    this.deliveredThrough = 0;
     this.catchUpPending = false;
     return this.generation;
   }
@@ -161,6 +248,11 @@ export class LiveEventOwnership {
 
   isCatchUpPending(): boolean {
     return this.catchUpPending;
+  }
+
+  /** Sequence tertinggi yang sudah diserahkan ke konsumen tampilan. */
+  getDeliveredThrough(): number {
+    return this.deliveredThrough;
   }
 
   /**
@@ -182,6 +274,52 @@ export class LiveEventOwnership {
     this.catchUpPending = false;
   }
 
+  /**
+   * Menutup catch-up HANYA bila seluruh backlog sudah diserahkan ke konsumen tampilan.
+   * Timer/grace bukan bukti backlog selesai, jadi keputusan selalu memakai cursor.
+   *
+   * @returns true bila catch-up ditutup oleh pemanggilan ini.
+   */
+  finishCatchUpIfDelivered(latestBufferedSequence: number): boolean {
+    if (!this.catchUpPending) {
+      return false;
+    }
+    if (latestBufferedSequence > this.deliveredThrough) {
+      return false;
+    }
+    this.catchUpPending = false;
+    return true;
+  }
+
+  /**
+   * Mencatat bahwa satu event sudah diserahkan ke konsumen tampilan (live maupun replay).
+   * Pemanggil WAJIB memanggilnya untuk event yang diproses maupun yang dilewati, sehingga
+   * replay yang gagal tidak pernah menahan event LIVE berikutnya.
+   */
+  noteDelivered(sessionId: number | null, sequence: number | null): void {
+    if (sessionId === null || sequence === null) {
+      return;
+    }
+    if (this.sessionId !== null && sessionId < this.sessionId) {
+      return;
+    }
+    if (sequence > this.deliveredThrough) {
+      this.deliveredThrough = sequence;
+    }
+    const key = `${sessionId}:${sequence}`;
+    if (this.delivered.has(key)) {
+      return;
+    }
+    this.delivered.add(key);
+    this.deliveredOrder.push(key);
+    while (this.deliveredOrder.length > OWNERSHIP_LEDGER_CAPACITY) {
+      const evicted = this.deliveredOrder.shift();
+      if (evicted !== undefined) {
+        this.delivered.delete(evicted);
+      }
+    }
+  }
+
   isClaimed(sessionId: number | null, sequence: number | null): boolean {
     if (sessionId === null || sequence === null) {
       return false;
@@ -197,21 +335,17 @@ export class LiveEventOwnership {
       // Payload lama tanpa stempel: hormati status interaktif WebView.
       if (!this.interactive) {
         this.counters.nativeExecuted += 1;
-        return this.decision(false, stamp, 'unstamped-background');
-      }
-      if (this.catchUpPending) {
-        this.counters.replayOnly += 1;
-        return this.decision(false, stamp, 'unstamped-catch-up');
+        return this.decide(stamp, false, false, 'unstamped-background', 'unstamped-background');
       }
       this.counters.live += 1;
-      return this.decision(true, stamp, 'unstamped-live');
+      return this.decide(stamp, true, true, 'unstamped-live', 'unstamped-live');
     }
 
     if (this.sessionId === null) {
       this.sessionId = sessionId;
     } else if (sessionId < this.sessionId) {
       this.counters.stale += 1;
-      return this.decision(false, stamp, 'stale-session');
+      return this.decide(stamp, false, false, 'stale-session', 'stale-session');
     } else if (sessionId > this.sessionId) {
       // Sesi native baru (reconnect): mulai generation baru sebelum klasifikasi.
       this.beginSession(sessionId);
@@ -219,58 +353,78 @@ export class LiveEventOwnership {
 
     if (this.isClaimed(sessionId, sequence)) {
       this.counters.duplicate += 1;
-      return this.decision(false, stamp, 'duplicate');
+      return this.decide(stamp, false, false, 'duplicate', 'duplicate');
     }
 
-    // Event yang sudah dijalankan native tidak boleh diulang JS.
+    // Event yang sudah dijalankan native tidak boleh diulang JS, tetapi status per efek
+    // tetap menentukan apakah ada efek yang GAGAL dan boleh diambil alih dengan aman.
     if (stamp.mode === 'native_executed') {
+      const runTts = effectOwnedByJs(stamp.ttsStatus, true);
+      const runSfx = effectOwnedByJs(stamp.sfxStatus, true);
       this.claim(sessionId, sequence);
+      if (runTts || runSfx) {
+        this.counters.partialFallback += 1;
+        return this.decide(stamp, runTts, runSfx, 'native-partial-fallback', 'native-partial-fallback');
+      }
       this.counters.nativeExecuted += 1;
-      return this.decision(false, stamp, 'native-already-executed');
+      return this.decide(stamp, false, false, 'native-already-executed', 'native-already-executed');
     }
     // Native sengaja membisukan efek (aturan pengguna / tipe tidak ditangani):
     // ini BUKAN kegagalan, jadi JS tidak boleh menjalankan efek yang dimatikan pengguna.
     if (stamp.mode === 'native_suppressed') {
       this.claim(sessionId, sequence);
       this.counters.nativeSuppressed += 1;
-      return this.decision(false, stamp, 'native-suppressed');
+      return this.decide(stamp, false, false, 'native-suppressed', 'native-suppressed');
     }
     if (stamp.mode === 'replay') {
       this.claim(sessionId, sequence);
       this.counters.replayOnly += 1;
-      return this.decision(false, stamp, 'replay-payload');
+      return this.decide(stamp, false, false, 'replay-payload', 'replay-payload');
     }
 
-    // Native gagal / executor tidak tersedia: nol efek berjalan di native, sehingga JS
-    // WAJIB menjalankannya. Klaim dicatat lebih dulu agar pengiriman ulang tidak
-    // menghasilkan efek ganda.
+    // Native melaporkan nol efek berjalan (gagal / executor tidak tersedia), sehingga JS
+    // WAJIB mengambil alih efek yang belum menghasilkan apa pun. Efek yang dimatikan
+    // pengguna (not_configured) tetap tidak dijalankan. Klaim dicatat lebih dulu agar
+    // pengiriman ulang tidak menghasilkan efek ganda.
     if (stamp.mode === 'native_fallback_js') {
+      const runTts = effectOwnedByJs(stamp.ttsStatus, false);
+      const runSfx = effectOwnedByJs(stamp.sfxStatus, false);
       this.claim(sessionId, sequence);
-      this.counters.jsFallback += 1;
-      return this.decision(true, stamp, 'native-fallback-js');
+      if (runTts || runSfx) {
+        this.counters.jsFallback += 1;
+      } else {
+        this.counters.nativeSuppressed += 1;
+      }
+      return this.decide(stamp, runTts, runSfx, 'native-fallback-js', 'native-fallback-js');
     }
 
     if (!this.interactive) {
       this.claim(sessionId, sequence);
       this.counters.nativeExecuted += 1;
-      return this.decision(false, stamp, 'webview-not-interactive');
+      return this.decide(stamp, false, false, 'webview-not-interactive', 'webview-not-interactive');
     }
 
-    if (this.catchUpPending) {
-      this.claim(sessionId, sequence);
-      this.counters.replayOnly += 1;
-      return this.decision(false, stamp, 'background-backlog');
-    }
-
+    // Revisi 26: event LIVE baru tetap diproses walau catch-up masih pending. Catch-up
+    // hanya berlaku untuk backlog, bukan untuk event yang baru tiba dari transport.
+    const runTts = effectOwnedByJs(stamp.ttsStatus, false);
+    const runSfx = effectOwnedByJs(stamp.sfxStatus, false);
     this.claim(sessionId, sequence);
+    if (!runTts && !runSfx) {
+      this.counters.nativeSuppressed += 1;
+      return this.decide(stamp, false, false, 'live-no-effect-needed', 'live-no-effect-needed');
+    }
+    if (this.catchUpPending) {
+      this.counters.live += 1;
+      return this.decide(stamp, runTts, runSfx, 'live-during-catch-up', 'live-during-catch-up');
+    }
     this.counters.live += 1;
-    return this.decision(true, stamp, 'live-foreground');
+    return this.decide(stamp, runTts, runSfx, 'live-foreground', 'live-foreground');
   }
 
   /** Klasifikasi event replay/histori. Selalu display-only. */
   classifyReplay(stamp: NativeDeliveryStamp): SideEffectDecision {
     this.counters.replayOnly += 1;
-    return this.decision(false, stamp, 'replay-display-only');
+    return this.decide(stamp, false, false, 'replay-display-only', 'replay-display-only');
   }
 
   snapshot(): {
@@ -278,6 +432,7 @@ export class LiveEventOwnership {
     sessionId: number | null;
     interactive: boolean;
     catchUpPending: boolean;
+    deliveredThrough: number;
     ledgerSize: number;
     live: number;
     nativeExecuted: number;
@@ -286,27 +441,40 @@ export class LiveEventOwnership {
     replayOnly: number;
     duplicate: number;
     stale: number;
+    partialFallback: number;
   } {
     return {
       generation: this.generation,
       sessionId: this.sessionId,
       interactive: this.interactive,
       catchUpPending: this.catchUpPending,
+      deliveredThrough: this.deliveredThrough,
       ledgerSize: this.claimed.size,
       ...this.counters,
     };
   }
 
-  private decision(
-    runSideEffects: boolean,
+  private decide(
     stamp: NativeDeliveryStamp,
-    reason: string
+    runTts: boolean,
+    runSfx: boolean,
+    ttsReason: string,
+    sfxReason: string
   ): SideEffectDecision {
+    const runSideEffects = runTts || runSfx;
     return {
       runSideEffects,
       displayOnly: !runSideEffects,
+      runTts,
+      runSfx,
+      ttsAllowed: runTts,
+      sfxAllowed: runSfx,
+      ttsReason: runTts ? ttsReason : `${ttsReason}:tts-not-owned`,
+      sfxReason: runSfx ? sfxReason : `${sfxReason}:sfx-not-owned`,
       mode: stamp.mode,
-      reason,
+      // Alasan agregat: bila hanya satu efek dimiliki JS, sebutkan itu eksplisit agar
+      // log/diagnostik tidak menyiratkan seluruh event dijalankan ulang.
+      reason: runTts && runSfx ? ttsReason : runSideEffects ? `${ttsReason}:partial` : ttsReason,
       sessionId: stamp.sessionId,
       sequence: stamp.sequence,
     };
