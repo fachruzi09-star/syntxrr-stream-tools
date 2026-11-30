@@ -45,10 +45,16 @@ class StreamEventBus {
     }
 
     // Event replay/catch-up/sudah-dieksekusi-native hanya boleh mengubah tampilan.
-    // Side effect (TTS, SFX) dilarang agar chat lama tidak dibacakan ulang saat foreground.
-    const displayOnly = event.displayOnly === true || event.sideEffectsAllowed === false;
+    // Revisi 26: keputusan dipisah per efek. Keberhasilan TTS native tidak boleh membuka
+    // kembali SFX yang sudah dijalankan native, dan sebaliknya.
+    const displayOnly = event.displayOnly === true;
+    const hasPerEffectDecision = event.ttsAllowed !== undefined || event.sfxAllowed !== undefined;
+    // Kompatibilitas payload lama: event tanpa field per efek memakai flag agregat.
+    const legacyAllowed = !displayOnly && !hasPerEffectDecision && event.sideEffectsAllowed !== false;
+    const runTts = !displayOnly && (legacyAllowed || event.ttsAllowed === true);
+    const runSfx = !displayOnly && (legacyAllowed || event.sfxAllowed === true);
 
-    if (!displayOnly) {
+    if (runTts) {
       // Trigger TTS jika diizinkan
       const ttsConfig = ttsService.getConfig();
       if (ttsConfig.enabled) {
@@ -60,7 +66,9 @@ class StreamEventBus {
           ttsService.speak(`${event.username} berkata, ${event.detail}`);
         }
       }
+    }
 
+    if (runSfx) {
       // Trigger audio cue
       if (event.type === 'donation') {
         soundboardEngine.playSynthesizedSFX('tada');

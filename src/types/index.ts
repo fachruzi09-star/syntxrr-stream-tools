@@ -445,7 +445,23 @@ export interface StreamEvent {
     | 'native_suppressed'
     | 'native_fallback_js'
     | 'replay';
+  /**
+   * Status nyata TTS/SFX dari native runtime (revisi 26). Fallback JS hanya dilakukan
+   * untuk efek yang tidak menghasilkan apa pun di native.
+   */
+  nativeTtsStatus?: NativeEffectStatusValue;
+  nativeSfxStatus?: NativeEffectStatusValue;
+  /** Keputusan per efek: true hanya bila JS masih owner efek tersebut. */
+  ttsAllowed?: boolean;
+  sfxAllowed?: boolean;
 }
+
+export type NativeEffectStatusValue =
+  | 'executed'
+  | 'failed'
+  | 'not_configured'
+  | 'unsupported'
+  | 'unknown';
 
 export interface StreamEventMetadataUpdate {
   id: string;
