@@ -8,7 +8,9 @@ melengkapinya. Jangan pernah menyebut hasil ini sebagai "scan bersih" atau "depe
 Diperbarui pada branch `appjet` pada commit `7011f45` (setelah perbaikan kontinuitas data Floating HUD).
 
 Bagian 7 menambahkan bukti revisi 25 di branch `appjet-v2`: pemindaian npm terbaru dan verifikasi
-advisory langsung terhadap koordinat Maven yang di-pin.
+advisory langsung terhadap koordinat Maven yang di-pin. Bagian 7.8 menambahkan bukti revisi 26
+(pemindaian npm ulang tanpa perubahan file dependency) dan menyatakan ulang celah cakupan Maven
+beserta kapabilitas yang tidak tersedia.
 
 ## 1. Yang sudah diperiksa (npm / JavaScript)
 
@@ -254,6 +256,43 @@ dideklarasikan di `android/app/build.gradle`, `android/variables.gradle`, dan `a
 Konsekuensi yang harus dinyatakan apa adanya: graf transitif penuh (termasuk transitif RootEncoder,
 Capacitor/AndroidX, dan `androidTestUtil`) dan status alert Dependabot **belum terbukti**. Status
 keseluruhan tetap `incomplete`, bukan "aman".
+
+### 7.8 Revisi 26 (`appjet-v2`) — bukti pemindaian terbaru dan celah yang tetap terbuka
+
+| Item | Nilai |
+|---|---|
+| Scanner | OSV-Scanner 2.7.0 (policy `workspace-dependencies-v1`) |
+| Paket diperiksa | 357 (ekosistem npm) |
+| Temuan | 0 (0 blocking, 0 high/critical) |
+| Status | `incomplete` |
+| Bukti | check `b711a6fc`, revisi 17, `package.json`/`bun.lock` tidak berubah sejak revisi 19 |
+
+Peringatan yang dilaporkan scanner, apa adanya:
+
+- `No resolved dependency file for android/app/build.gradle.`
+- `No resolved dependency file for android/build.gradle.`
+
+Artinya: nol temuan di atas hanya berlaku untuk 357 paket npm. Graf Maven/Gradle **tidak diperiksa**
+pada revisi 26, sehingga status `incomplete` tetap benar dan hasil ini tidak boleh disebut "scan bersih".
+
+Kapabilitas yang hilang (dinyatakan eksplisit, bukan sekadar belum dicoba):
+
+1. **Resolusi graf Gradle.** Tidak ada Android SDK (`ANDROID_HOME`/`ANDROID_SDK_ROOT` kosong), tidak ada
+   binary/distribusi `gradle`, dan tidak ada cache `~/.gradle`, sehingga `com.android.application`
+   tidak dapat dikonfigurasi dan scanner tidak pernah menerima graph Maven ter-resolve.
+2. **Pembacaan hasil Dependency Graph/Dependabot.** Tidak ada jalur terautentikasi GitHub di workspace
+   (`gh auth status` belum login; tidak ada token dependency graph), sehingga status alert Maven tidak
+   dapat dikutip dari sini. Pencarian kredensial tidak diizinkan.
+3. **Rekonstruksi graf lewat Maven.** Sudah dicoba dan gagal (AAR/version-range AndroidX, `RootEncoder`
+   dari JitPack); hasilnya tidak dipakai sebagai bukti.
+
+Yang **boleh** diklaim dari revisi 26: 357 paket npm diperiksa dengan 0 temuan, dan seluruh 15
+koordinat Maven yang dideklarasikan pernah diverifikasi tingkat versi (7.4), dengan satu temuan
+terbuka `org.json:json` 20240303 (`GHSA-ghc9-756g-vrcv`, fixed `20260719`, scope `testImplementation`).
+
+Prasyarat eksternal untuk menutup celah ini: jalankan job `dependency-submission` (sudah ada di
+`.github/workflows/android.yml`) di lingkungan ber-SDK, lalu teruskan hasil scan/alert Maven ke sini.
+Mengubah workflow atau menambah lockfile Gradle tidak dilakukan karena dilarang oleh brief revisi ini.
 
 ### 7.7 Prasyarat untuk melengkapi
 
