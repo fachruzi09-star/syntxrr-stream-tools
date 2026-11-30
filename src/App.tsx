@@ -1920,9 +1920,16 @@ export default function App() {
 
     streamEventBus.getHistory().forEach((item) => pushEvent(item));
 
-    return streamEventBus.subscribe((streamEvent) => {
+    const unsubLive = streamEventBus.subscribe((streamEvent) => {
       pushEvent(streamEvent);
     });
+    const unsubReplay = streamEventBus.subscribeReplay((streamEvent) => {
+      pushEvent(streamEvent);
+    });
+    return () => {
+      unsubLive();
+      unsubReplay();
+    };
   }, []);
 
   const handleDeleteSongRequest = async (id: string) => {

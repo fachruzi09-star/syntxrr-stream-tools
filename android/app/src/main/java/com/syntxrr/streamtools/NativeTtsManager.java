@@ -9,6 +9,7 @@ import android.speech.tts.UtteranceProgressListener;
 import android.util.Log;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.Locale;
 import java.util.Queue;
@@ -24,6 +25,7 @@ import java.util.Queue;
 public class NativeTtsManager implements TextToSpeech.OnInitListener {
 
     private static final String TAG = "NativeTtsManager";
+    private static final int MAX_PENDING_QUEUE = 4;
 
     private final Context mContext;
     @Nullable
@@ -64,6 +66,7 @@ public class NativeTtsManager implements TextToSpeech.OnInitListener {
     }
 
     private final Queue<PendingSpeech> mPendingQueue = new LinkedList<>();
+    private final LinkedHashSet<String> mActiveUtterances = new LinkedHashSet<>();
 
     public NativeTtsManager(@NonNull Context context) {
         this.mContext = context.getApplicationContext();
@@ -132,6 +135,9 @@ public class NativeTtsManager implements TextToSpeech.OnInitListener {
                 @Override
                 public void onDone(String utteranceId) {
                     Log.d(TAG, "TTS utterance finished: " + utteranceId);
+                    synchronized (NativeTtsManager.this) {
+                        mActiveUtterances.remove(utteranceId);
+                    }
                     if (mEventListener != null) {
                         mEventListener.onTtsDone(utteranceId);
                     }
@@ -140,6 +146,9 @@ public class NativeTtsManager implements TextToSpeech.OnInitListener {
                 @Override
                 public void onError(String utteranceId) {
                     Log.w(TAG, "TTS utterance error on: " + utteranceId);
+                    synchronized (NativeTtsManager.this) {
+                        mActiveUtterances.remove(utteranceId);
+                    }
                     if (mEventListener != null) {
                         mEventListener.onTtsError(utteranceId, "Unknown TTS error");
                     }
@@ -148,6 +157,9 @@ public class NativeTtsManager implements TextToSpeech.OnInitListener {
                 @Override
                 public void onError(String utteranceId, int errorCode) {
                     Log.w(TAG, "TTS utterance error on " + utteranceId + " with code: " + errorCode);
+                    synchronized (NativeTtsManager.this) {
+                        mActiveUtterances.remove(utteranceId);
+                    }
                     if (mEventListener != null) {
                         mEventListener.onTtsError(utteranceId, "TTS error code " + errorCode);
                     }
@@ -198,6 +210,12 @@ public class NativeTtsManager implements TextToSpeech.OnInitListener {
             boolean queue
     ) {
         if (!mIsInitialized || mTextToSpeech == null) {
+            if (!queue) {
+                mPendingQueue.clear();
+            }
+            while (mPendingQueue.size() >= MAX_PENDING_QUEUE) {
+                mPendingQueue.poll();
+            }
             if (mIsInitializing) {
                 Log.i(TAG, "TTS engine still initializing. Enqueuing pending request: " + utteranceId);
                 mPendingQueue.offer(new PendingSpeech(utteranceId, text, rate, pitch, language, queue));
@@ -241,7 +259,11 @@ public class NativeTtsManager implements TextToSpeech.OnInitListener {
             mTextToSpeech.setSpeechRate(mSpeechRate);
             mTextToSpeech.setPitch(mPitch);
 
-            int queueMode = queue ? TextToSpeech.QUEUE_ADD : TextToSpeech.QUEUE_FLUSH;
+            boolean shouldFlush = !queue || mActiveUtterances.size() >= MAX_PENDING_QUEUE;
+            if (shouldFlush) {
+                mActiveUtterances.clear();
+            }
+            int queueMode = shouldFlush ? TextToSpeech.QUEUE_FLUSH : TextToSpeech.QUEUE_ADD;
 
             int result;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -252,7 +274,11 @@ public class NativeTtsManager implements TextToSpeech.OnInitListener {
                 result = mTextToSpeech.speak(text, queueMode, null);
             }
 
-            return result == TextToSpeech.SUCCESS;
+            if (result == TextToSpeech.SUCCESS) {
+                mActiveUtterances.add(utteranceId);
+                return true;
+            }
+            return false;
         } catch (Exception e) {
             Log.e(TAG, "Error executing speak: " + e.getMessage(), e);
             return false;
@@ -280,6 +306,7 @@ public class NativeTtsManager implements TextToSpeech.OnInitListener {
      */
     public synchronized void stop() {
         mPendingQueue.clear();
+        mActiveUtterances.clear();
         if (mTextToSpeech != null && mIsInitialized) {
             try {
                 mTextToSpeech.stop();
@@ -294,6 +321,7 @@ public class NativeTtsManager implements TextToSpeech.OnInitListener {
      */
     public synchronized void shutdown() {
         mPendingQueue.clear();
+        mActiveUtterances.clear();
         mEventListener = null;
         if (mTextToSpeech != null) {
             try {

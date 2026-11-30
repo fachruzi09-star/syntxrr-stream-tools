@@ -1454,13 +1454,23 @@ export class TikTokLiveConnector {
         this.updateStatus(nextStatus);
       }
 
+      const staleIpcBacklog =
+        typeof raw.nativeReceivedAtMs === 'number' &&
+        Number.isFinite(raw.nativeReceivedAtMs) &&
+        raw.nativeReceivedAtMs > 0 &&
+        Date.now() - raw.nativeReceivedAtMs > 12_000;
+      const runSideEffects = ownership.runSideEffects && !staleIpcBacklog;
+      const displayOnly = ownership.displayOnly || staleIpcBacklog;
+      const ttsAllowed = ownership.ttsAllowed && !staleIpcBacklog;
+      const sfxAllowed = ownership.sfxAllowed && !staleIpcBacklog;
+
       if (outcome.event) {
         this.emitToBus({
           ...outcome.event,
-          sideEffectsAllowed: ownership.runSideEffects,
-          displayOnly: ownership.displayOnly,
-          ttsAllowed: ownership.ttsAllowed,
-          sfxAllowed: ownership.sfxAllowed,
+          sideEffectsAllowed: runSideEffects,
+          displayOnly,
+          ttsAllowed,
+          sfxAllowed,
           nativeTtsStatus: stamp.ttsStatus,
           nativeSfxStatus: stamp.sfxStatus,
           nativeDeliveryMode: ownership.mode,

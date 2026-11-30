@@ -175,6 +175,8 @@ public final class TikTokWebSocketTransport {
     private byte[] mPendingPingPayload;
     private long mPendingPingSentMs = 0L;
     private long mPendingPingDeadlineMs = 0L;
+    private long mLastIncomingFrameMs = 0L;
+    private boolean mLastKeepaliveWasTikTokDirect = false;
     @Nullable
     private ScheduledFuture<?> mPendingPongTimeoutFuture;
 
@@ -383,6 +385,10 @@ public final class TikTokWebSocketTransport {
         if (mClosed.get() || mUserClosed.get()) return;
         mTikTokRoomId = tikTokRoomId != null ? tikTokRoomId.trim() : null;
         mTikTokHeartbeatSequence.set(1L);
+        synchronized (mPingLock) {
+            mLastIncomingFrameMs = 0L;
+            mLastKeepaliveWasTikTokDirect = sendTikTokHeartbeat;
+        }
         mActiveListener = listener;
 
         Thread connectThread = new Thread(() -> {
@@ -649,8 +655,14 @@ public final class TikTokWebSocketTransport {
         byte[] pingPayloadToSend = null;
 
         synchronized (mPingLock) {
+            mLastKeepaliveWasTikTokDirect = sendTikTokHeartbeat;
             if (mPendingPingPayload != null) {
-                if (mPendingPingDeadlineMs > 0L && nowMs >= mPendingPingDeadlineMs) {
+                if (sendTikTokHeartbeat && mLastIncomingFrameMs > mPendingPingSentMs) {
+                    // Direct TikTok WebSocket responds with application/heartbeat PushFrames rather
+                    // than RFC 6455 Pong control frames. Active incoming frames prove liveness.
+                    mPendingPingSentMs = mLastIncomingFrameMs;
+                    mPendingPingDeadlineMs = mLastIncomingFrameMs + mPongTimeoutMs;
+                } else if (mPendingPingDeadlineMs > 0L && nowMs >= mPendingPingDeadlineMs) {
                     pingTimedOut = true;
                 }
                 // Ping sebelumnya masih menunggu Pong: jangan kirim Ping baru.
@@ -732,6 +744,10 @@ public final class TikTokWebSocketTransport {
                     || mPendingPingDeadlineMs <= 0L) {
                 return;
             }
+            if (mLastKeepaliveWasTikTokDirect && mLastIncomingFrameMs > mPendingPingSentMs) {
+                mPendingPingSentMs = mLastIncomingFrameMs;
+                mPendingPingDeadlineMs = mLastIncomingFrameMs + mPongTimeoutMs;
+            }
             remainingMs = mPendingPingDeadlineMs - nowMs;
         }
         if (remainingMs <= 0L) {
@@ -799,6 +815,8 @@ public final class TikTokWebSocketTransport {
             mPendingPingPayload = null;
             mPendingPingSentMs = 0L;
             mPendingPingDeadlineMs = 0L;
+            mLastIncomingFrameMs = 0L;
+            mLastKeepaliveWasTikTokDirect = false;
             if (mPendingPongTimeoutFuture != null) {
                 mPendingPongTimeoutFuture.cancel(false);
                 mPendingPongTimeoutFuture = null;
@@ -986,11 +1004,13 @@ public final class TikTokWebSocketTransport {
                 notifyClosedOnce(listener, code, reason, true);
                 return;
             } else if (opcode == 0x9) { // Ping -> Pong
+                noteIncomingFrameActivity();
                 if (!writeFrame(0xA, payload)) {
                     return;
                 }
                 continue;
             } else if (opcode == 0xA) { // Pong
+                noteIncomingFrameActivity();
                 handleIncomingPong(payload, mTimeSource.nowMs());
                 continue;
             }
@@ -1020,7 +1040,15 @@ public final class TikTokWebSocketTransport {
         }
     }
 
+    private void noteIncomingFrameActivity() {
+        long nowMs = mTimeSource.nowMs();
+        synchronized (mPingLock) {
+            mLastIncomingFrameMs = nowMs;
+        }
+    }
+
     private void dispatchDataFrame(int opcode, @NonNull byte[] payload, @NonNull Listener listener) {
+        noteIncomingFrameActivity();
         if (opcode == 0x2) {
             listener.onBinaryFrame(payload);
         } else if (opcode == 0x1) {

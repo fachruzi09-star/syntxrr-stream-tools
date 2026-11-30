@@ -9,7 +9,9 @@ import androidx.annotation.Nullable;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -520,6 +522,8 @@ public final class TikTokLiveConnector {
     private String mMessage = "Belum terhubung ke TikTok LIVE.";
     @NonNull
     private String mErrorCode = "";
+    private static final int MAX_SESSION_DEDUP_KEYS = 512;
+    private final LinkedHashSet<String> mSessionDedupKeys = new LinkedHashSet<>();
     private final ReconnectPolicy mReconnectPolicy = new ReconnectPolicy();
     private final NetworkCoordinator mNetworkCoordinator = new NetworkCoordinator();
 
@@ -750,6 +754,40 @@ public final class TikTokLiveConnector {
                 && suppliedAllowFallback == currentAllowFallback
                 && normalizeSecret(suppliedApiKey).equals(normalizeSecret(currentApiKey))
                 && normalizeSecret(suppliedJwtKey).equals(normalizeSecret(currentJwtKey));
+    }
+
+    public boolean willKeepSameActiveSession(
+            @Nullable String rawUsername,
+            @Nullable String eulerApiKey,
+            @Nullable String eulerJwtKey,
+            boolean allowEulerFallback,
+            @Nullable String rawConnectionMethod
+    ) {
+        String normalized = TikTokRoomResolver.normalizeUsername(rawUsername);
+        String method = "euler".equalsIgnoreCase(rawConnectionMethod != null ? rawConnectionMethod.trim() : "")
+                ? "euler"
+                : "direct";
+        String suppliedApiKey = normalizeSecret(eulerApiKey);
+        String suppliedJwtKey = normalizeSecret(eulerJwtKey);
+        if (validateEulerCredentialErrorCode(method, suppliedApiKey, suppliedJwtKey) != null || normalized.isEmpty()) {
+            return false;
+        }
+        synchronized (mLock) {
+            return hasSameSessionConfiguration(
+                    isSessionActive(),
+                    mState,
+                    mUsername,
+                    normalized,
+                    mConnectionMethod,
+                    method,
+                    mAllowEulerFallback,
+                    allowEulerFallback,
+                    mEulerApiKey,
+                    suppliedApiKey,
+                    mEulerJwtKey,
+                    suppliedJwtKey
+            );
+        }
     }
 
     @Nullable
@@ -1065,6 +1103,7 @@ public final class TikTokLiveConnector {
             mSessionCookies.clear();
             mViewerCount = 0L;
             mTotalLikeCount = 0L;
+            mSessionDedupKeys.clear();
             mReconnectPolicy.resetAll();
             mTransportMode = "none";
             mErrorCode = "";
@@ -1108,6 +1147,7 @@ public final class TikTokLiveConnector {
             mRouteParams.clear();
             mCursor = "";
             mInternalExt = "";
+            mSessionDedupKeys.clear();
             mReconnectPolicy.resetAll();
             if ("disconnected".equals(terminalState)) {
                 mRoomStatus = "unknown";
@@ -2438,8 +2478,11 @@ public final class TikTokLiveConnector {
                 }
             }
 
+            final boolean duplicateEvent;
             synchronized (mLock) {
-                if (!isStaleGeneration(gen)) {
+                if (isStaleGeneration(gen)) return true;
+                duplicateEvent = recordSessionEventDedupLocked(method, evt);
+                if (!duplicateEvent) {
                     mDiagDecodedEventCount++;
                     if (!method.isEmpty()) {
                         mDiagLastDecodedEventMethod = method;
@@ -2451,6 +2494,10 @@ public final class TikTokLiveConnector {
                     }
                     dispatchedCount++;
                 }
+            }
+
+            if (duplicateEvent) {
+                continue;
             }
 
             if (listener != null) {
@@ -2726,6 +2773,7 @@ public final class TikTokLiveConnector {
             mLastImFetchRttMs = 0L;
             mLastWebSocketRttMs = 0L;
             mRouteParams.clear();
+            mSessionDedupKeys.clear();
             mReconnectPolicy.resetAll();
             mErrorCode = errorCode;
             setStateLocked(state, "none", message);
@@ -2827,5 +2875,43 @@ public final class TikTokLiveConnector {
             mActiveWs.close();
             mActiveWs = null;
         }
+    }
+
+    private boolean recordSessionEventDedupLocked(@NonNull String method, @NonNull JSONObject evt) {
+        if ("WebcastControlMessage".equals(method) || "WebcastRoomUserSeqMessage".equals(method)) {
+            return false;
+        }
+        String msgId = evt.optString("msgId", "").trim();
+        if (msgId.isEmpty()) {
+            return false;
+        }
+        String key;
+        if ("WebcastGiftMessage".equals(method)) {
+            String giftId = evt.optString("giftId", "").trim();
+            long repeatCount = evt.optLong("repeatCount", 1L);
+            Object repeatEndRaw = evt.opt("repeatEnd");
+            boolean repeatEnd = repeatEndRaw instanceof Boolean
+                    ? (Boolean) repeatEndRaw
+                    : ("true".equalsIgnoreCase(String.valueOf(repeatEndRaw)) || evt.optLong("repeatEnd", 0L) != 0L);
+            key = method + ":" + msgId + ":" + giftId + ":" + repeatCount + ":" + (repeatEnd ? 1 : 0);
+        } else if ("WebcastLikeMessage".equals(method)) {
+            key = method + ":" + msgId + ":" + evt.optLong("likeCount", 0L) + ":" + evt.optLong("totalLikeCount", 0L);
+        } else {
+            key = method + ":" + msgId;
+        }
+        if (mSessionDedupKeys.contains(key)) {
+            return true;
+        }
+        mSessionDedupKeys.add(key);
+        while (mSessionDedupKeys.size() > MAX_SESSION_DEDUP_KEYS) {
+            Iterator<String> it = mSessionDedupKeys.iterator();
+            if (it.hasNext()) {
+                it.next();
+                it.remove();
+            } else {
+                break;
+            }
+        }
+        return false;
     }
 }

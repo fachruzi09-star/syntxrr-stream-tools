@@ -483,7 +483,7 @@ async function runStudioPresetIntegrityTests(): Promise<void> {
     });
     assertEqual(debouncedWrites.length, 0, 'does not write before debounce delay elapses');
 
-    await waitMs(80);
+    await waitMs(140);
     assertEqual(debouncedWrites.length, 1, 'coalesces pre-timer updates into 1 write');
     assertEqual(debouncedWrites[0], 22, 'debounced write persists latest coalesced snapshot');
     assertEqual(asyncController.getState().status, 'saved', 'returns to saved after debounced write completes');

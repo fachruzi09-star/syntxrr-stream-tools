@@ -205,6 +205,8 @@ export interface NativeTikTokRawEventPayload {
   /** True bila native sudah menjalankan side effect event ini (TTS/SFX). */
   nativeSideEffectApplied?: boolean;
   nativeRuntimeGeneration?: number;
+  /** Timestamp lokal Android (System.currentTimeMillis) saat frame diterima native. */
+  nativeReceivedAtMs?: number;
   msgId?: string;
   createTime?: number;
   userId?: string;

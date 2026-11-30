@@ -153,6 +153,22 @@ public class FloatingHudManager {
     private TextView mMixerReasonView = null;
     private int mMixerLastBarColor = 0;
 
+    // In-place references for active Chat panel (never reused across panels)
+    @Nullable
+    private GradientDrawable mChatStatusDotDrawable = null;
+    @Nullable
+    private TextView mChatStatusText = null;
+    private final java.util.LinkedHashMap<String, TextView> mChatTabViews = new java.util.LinkedHashMap<>();
+    @Nullable
+    private ScrollView mChatScrollView = null;
+    @Nullable
+    private LinearLayout mChatListContainer = null;
+    @Nullable
+    private TextView mChatEmptyView = null;
+    @Nullable
+    private String mChatRenderedActiveTab = null;
+    private boolean mChatRefreshPending = false;
+
     private static final int NATIVE_CHAT_BUFFER_LIMIT = 60;
     private static final int NATIVE_DEDUP_LIMIT = 256;
 
@@ -865,8 +881,10 @@ public class FloatingHudManager {
 
     /** Tutup toolbar/panel tanpa menyembunyikan bubble. */
     public synchronized void collapseContent() {
+        mChatRefreshPending = false;
         resetRenderedCache();
         clearMixerViewRefs();
+        clearChatViewRefs();
         mNativeMicHasState = false;
         if (mContent == null) {
             mActivePanel = null;
@@ -940,8 +958,10 @@ public class FloatingHudManager {
     private synchronized void openPanel(@NonNull String panelId) {
         mActivePanel = panelId;
         mToolbarVisible = false;
+        mChatRefreshPending = false;
         resetRenderedCache();
         clearMixerViewRefs();
+        clearChatViewRefs();
         if (!"mixer".equals(panelId)) {
             mNativeMicHasState = false;
         }
@@ -973,8 +993,10 @@ public class FloatingHudManager {
     private synchronized void showToolbar() {
         mActivePanel = null;
         mToolbarVisible = true;
+        mChatRefreshPending = false;
         resetRenderedCache();
         clearMixerViewRefs();
+        clearChatViewRefs();
         mNativeMicHasState = false;
 
         if (mPanelContainer != null) {
@@ -1155,7 +1177,7 @@ public class FloatingHudManager {
         }
 
         if (shouldRefresh) {
-            runOnUiThreadSafe(() -> renderLastKnownModel(false));
+            scheduleNativeChatRefresh();
         }
     }
 
@@ -1264,7 +1286,7 @@ public class FloatingHudManager {
         }
 
         if (shouldRefresh) {
-            runOnUiThreadSafe(() -> renderLastKnownModel(false));
+            scheduleNativeChatRefresh();
         }
     }
 
@@ -1446,6 +1468,35 @@ public class FloatingHudManager {
         mMixerLastBarColor = 0;
     }
 
+    private void clearChatViewRefs() {
+        mChatStatusDotDrawable = null;
+        mChatStatusText = null;
+        mChatTabViews.clear();
+        mChatScrollView = null;
+        mChatListContainer = null;
+        mChatEmptyView = null;
+        mChatRenderedActiveTab = null;
+    }
+
+    private boolean hasValidChatViewRefs() {
+        return mChatScrollView != null && mChatListContainer != null && mChatEmptyView != null;
+    }
+
+    private void scheduleNativeChatRefresh() {
+        synchronized (this) {
+            if (mChatRefreshPending || !mIsAttached || !"chat".equals(mActivePanel)) {
+                return;
+            }
+            mChatRefreshPending = true;
+        }
+        runOnUiThreadSafe(() -> {
+            synchronized (FloatingHudManager.this) {
+                mChatRefreshPending = false;
+            }
+            renderLastKnownModel(false);
+        });
+    }
+
     private void canonicalizeMixerModelForNative(@NonNull JSONObject mixerModel) {
         try {
             JSONObject status = new JSONObject();
@@ -1574,6 +1625,7 @@ public class FloatingHudManager {
         }
         resetRenderedCache();
         clearMixerViewRefs();
+        clearChatViewRefs();
         mPanelContainer.removeAllViews();
         // Placeholder jujur: tanpa status palsu dan tanpa keadaan "memuat" tanpa akhir.
         // Bila model terakhir masih tersedia, renderLastKnownModel() langsung menggantikannya.
@@ -1615,6 +1667,14 @@ public class FloatingHudManager {
                     if (!activePanel.equals(cached.optString("panel"))) {
                         return; // cache milik panel lain
                     }
+                    if ("chat".equals(activePanel)
+                            && activePanel.equals(mLastRenderedPanelId)
+                            && hasValidChatViewRefs()) {
+                        updateChatPanelInPlaceLocked(cached, markStale);
+                        mLastRenderedModelJson = cachedJson;
+                        mLastRenderedStale = markStale;
+                        return;
+                    }
                     renderModel(cached, markStale);
                     mLastRenderedPanelId = activePanel;
                     mLastRenderedModelJson = cachedJson;
@@ -1630,6 +1690,62 @@ public class FloatingHudManager {
         });
     }
 
+    private void updateChatPanelInPlaceLocked(@NonNull JSONObject model, boolean stale) {
+        JSONObject status = model.optJSONObject("status");
+        String statusText = status != null ? status.optString("text", "") : "";
+        String tone = status != null ? status.optString("tone", "off") : "off";
+        if (mNativeTikTokHasState) {
+            if (stale && !mNativeTikTokActive) {
+                statusText = "Status terakhir";
+                tone = "warn";
+            } else {
+                statusText = mNativeTikTokStatusText;
+                tone = mNativeTikTokStatusTone;
+            }
+        } else if (stale) {
+            statusText = "Status terakhir";
+            tone = "warn";
+        }
+        if (mChatStatusDotDrawable != null) {
+            mChatStatusDotDrawable.setColor(toneColor(tone));
+        }
+        if (mChatStatusText != null) {
+            mChatStatusText.setText(statusText);
+        }
+
+        String activeTab = model.optString("activeTab", "chat");
+        for (java.util.Map.Entry<String, TextView> entry : mChatTabViews.entrySet()) {
+            boolean active = entry.getKey().equals(activeTab);
+            TextView chip = entry.getValue();
+            chip.setTextColor(active ? C_TEXT : C_TEXT_DIM);
+            chip.setTypeface(Typeface.DEFAULT, active ? Typeface.BOLD : Typeface.NORMAL);
+            chip.setBackground(rounded(dp(10), active ? 0xFF2563EB : C_SURFACE_SOFT, 0, Color.TRANSPARENT));
+        }
+
+        JSONArray rows = model.optJSONArray("rows");
+        int rowCount = rows != null ? rows.length() : 0;
+        if (mChatListContainer != null) {
+            mChatListContainer.removeAllViews();
+            for (int i = 0; i < rowCount; i++) {
+                JSONObject row = rows.optJSONObject(i);
+                if (row != null) {
+                    mChatListContainer.addView(buildRow(row));
+                }
+            }
+        }
+        if (mChatScrollView != null) {
+            mChatScrollView.setVisibility(rowCount > 0 ? View.VISIBLE : View.GONE);
+            if (!activeTab.equals(mChatRenderedActiveTab)) {
+                mChatRenderedActiveTab = activeTab;
+                mChatScrollView.scrollTo(0, 0);
+            }
+        }
+        if (mChatEmptyView != null) {
+            mChatEmptyView.setText(model.optString("emptyText", "Belum ada data."));
+            mChatEmptyView.setVisibility(rowCount > 0 ? View.GONE : View.VISIBLE);
+        }
+    }
+
     private void renderModel(@NonNull JSONObject model, boolean stale) {
         if (mPanelContainer == null) {
             return;
@@ -1638,10 +1754,12 @@ public class FloatingHudManager {
         mBindingModel = true;
         try {
             clearMixerViewRefs();
+            clearChatViewRefs();
             mPanelContainer.removeAllViews();
 
             final String panelId = model.optString("panel", "");
             final boolean isMixerPanel = "mixer".equals(panelId);
+            final boolean isChatPanel = "chat".equals(panelId);
 
             String title = model.optString("title", "SYNTXRR");
             JSONObject status = model.optJSONObject("status");
@@ -1650,7 +1768,7 @@ public class FloatingHudManager {
             if (isMixerPanel && mNativeMicHasState) {
                 statusText = mNativeMicStatusText;
                 tone = mNativeMicStatusTone;
-            } else if ("chat".equals(panelId) && mNativeTikTokHasState) {
+            } else if (isChatPanel && mNativeTikTokHasState) {
                 if (stale && !mNativeTikTokActive) {
                     statusText = "Status terakhir";
                     tone = "warn";
@@ -1658,17 +1776,21 @@ public class FloatingHudManager {
                     statusText = mNativeTikTokStatusText;
                     tone = mNativeTikTokStatusTone;
                 }
-            } else if (stale && "chat".equals(panelId)) {
+            } else if (stale && isChatPanel) {
                 // Data dari cache saat WebView dijeda dan tidak ada koneksi native aktif:
                 // jangan mengklaim "Terhubung" atau nilai yang mungkin sudah kedaluwarsa.
                 statusText = "Status terakhir";
                 tone = "warn";
             }
-            mPanelContainer.addView(buildHeader(title, statusText, tone, isMixerPanel));
+            mPanelContainer.addView(buildHeader(title, statusText, tone, isMixerPanel, isChatPanel));
 
             JSONArray tabs = model.optJSONArray("tabs");
+            String activeTab = model.optString("activeTab", "");
             if (tabs != null && tabs.length() > 0) {
-                mPanelContainer.addView(buildTabs(tabs, model.optString("activeTab", "")));
+                mPanelContainer.addView(buildTabs(tabs, activeTab, isChatPanel));
+            }
+            if (isChatPanel) {
+                mChatRenderedActiveTab = activeTab;
             }
 
             boolean hasBody = false;
@@ -1707,7 +1829,7 @@ public class FloatingHudManager {
 
             JSONArray rows = (isMixerPanel && mNativeMicHasState) ? null : model.optJSONArray("rows");
             int rowCount = rows != null ? rows.length() : 0;
-            if (rowCount > 0) {
+            if (isChatPanel || rowCount > 0) {
                 LinearLayout list = new LinearLayout(mContext);
                 list.setOrientation(LinearLayout.VERTICAL);
                 for (int i = 0; i < rowCount; i++) {
@@ -1724,12 +1846,29 @@ public class FloatingHudManager {
                         FrameLayout.LayoutParams.MATCH_PARENT,
                         FrameLayout.LayoutParams.WRAP_CONTENT));
 
-                int listHeightDp = model.optInt("listHeightDp", 0);
+                int listHeightDp = model.optInt("listHeightDp", isChatPanel ? 164 : 0);
                 LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
                         listHeightDp > 0 ? dp(listHeightDp) : LinearLayout.LayoutParams.WRAP_CONTENT);
                 scrollParams.topMargin = dp(3);
+                scroll.setVisibility(rowCount > 0 ? View.VISIBLE : View.GONE);
                 mPanelContainer.addView(scroll, scrollParams);
+
+                if (isChatPanel) {
+                    mChatScrollView = scroll;
+                    mChatListContainer = list;
+
+                    TextView emptyView = buildEmpty(model.optString("emptyText", "Belum ada data."));
+                    emptyView.setMinimumHeight(dp(listHeightDp > 0 ? listHeightDp : 164));
+                    emptyView.setGravity(Gravity.CENTER);
+                    emptyView.setVisibility(rowCount > 0 ? View.GONE : View.VISIBLE);
+                    LinearLayout.LayoutParams emptyParams = new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            dp(listHeightDp > 0 ? listHeightDp : 164));
+                    emptyParams.topMargin = dp(3);
+                    mPanelContainer.addView(emptyView, emptyParams);
+                    mChatEmptyView = emptyView;
+                }
                 hasBody = true;
             }
 
@@ -1762,10 +1901,10 @@ public class FloatingHudManager {
     }
 
     private View buildHeader(String title, String statusText, String tone) {
-        return buildHeader(title, statusText, tone, false);
+        return buildHeader(title, statusText, tone, false, false);
     }
 
-    private View buildHeader(String title, String statusText, String tone, boolean captureMixerRefs) {
+    private View buildHeader(String title, String statusText, String tone, boolean captureMixerRefs, boolean captureChatRefs) {
         LinearLayout header = new LinearLayout(mContext);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
@@ -1788,9 +1927,11 @@ public class FloatingHudManager {
 
         if (captureMixerRefs) {
             mMixerStatusDotDrawable = dotDrawable;
+        } else if (captureChatRefs) {
+            mChatStatusDotDrawable = dotDrawable;
         }
 
-        if (!statusText.isEmpty() || captureMixerRefs) {
+        if (!statusText.isEmpty() || captureMixerRefs || captureChatRefs) {
             TextView statusView = text(statusText, 9.5f, C_TEXT_DIM, false);
             statusView.setSingleLine(true);
             statusView.setEllipsize(TextUtils.TruncateAt.END);
@@ -1801,12 +1942,17 @@ public class FloatingHudManager {
             header.addView(statusView, statusParams);
             if (captureMixerRefs) {
                 mMixerStatusText = statusView;
+            } else if (captureChatRefs) {
+                mChatStatusText = statusView;
             }
         }
         return header;
     }
 
-    private View buildTabs(JSONArray tabs, String activeTab) {
+    private View buildTabs(JSONArray tabs, String activeTab, boolean captureChatRefs) {
+        if (captureChatRefs) {
+            mChatTabViews.clear();
+        }
         int count = tabs.length();
         LinearLayout row = new LinearLayout(mContext);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -1833,6 +1979,10 @@ public class FloatingHudManager {
             chip.setClickable(true);
             chip.setFocusable(true);
             chip.setOnClickListener(v -> emitCommand("chat.tab", id, 0));
+
+            if (captureChatRefs && !id.isEmpty()) {
+                mChatTabViews.put(id, chip);
+            }
 
             LinearLayout.LayoutParams chipParams;
             if (fitEqually) {
@@ -2144,7 +2294,7 @@ public class FloatingHudManager {
         return wrap;
     }
 
-    private View buildEmpty(String message) {
+    private TextView buildEmpty(String message) {
         TextView empty = text(message, 10.5f, C_TEXT_DIM, false);
         empty.setGravity(Gravity.CENTER);
         empty.setPadding(dp(6), dp(14), dp(6), dp(14));
@@ -2592,12 +2742,14 @@ public class FloatingHudManager {
 
     public synchronized void destroy() {
         mWantedVisible = false;
+        mChatRefreshPending = false;
         mMainHandler.removeCallbacksAndMessages(null);
         mPendingChatTab = null;
         mPendingChatTabAtMs = 0L;
         clearNativeTikTokSession(false);
         resetRenderedCache();
         clearMixerViewRefs();
+        clearChatViewRefs();
         mNativeMicHasState = false;
         unregisterScreenReceiver();
         hideHud();

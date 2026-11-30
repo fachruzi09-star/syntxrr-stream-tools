@@ -2390,6 +2390,26 @@ async function runBatch3bReplayAndIsolationTests(): Promise<void> {
       assertEqual(ttsCalls.length, 1, 'Case 16: live gift triggers TTS once');
       assertEqual(sfxCalls.length, 1, 'Case 16: live gift triggers SFX once');
       assertEqual(streamEventBus.getHistory().length, 3, 'Case 16: history now contains 3 items');
+
+      // Case 17: Live IPC delivery delayed >12s according to nativeReceivedAtMs becomes displayOnly (no TTS/SFX)
+      eventCb!({
+        method: 'WebcastChatMessage',
+        msgId: 'stale_chat_5',
+        username: 'delayed_viewer',
+        content: 'Pesan tertunda dari WebView pause',
+        nativeSessionId: 50,
+        nativeSequence: 5,
+        nativeDeliveryMode: 'live',
+        nativeSideEffectApplied: false,
+        nativeReceivedAtMs: Date.now() - 20_000,
+      });
+      assertEqual(normalSubscriberEvents.length, 2, 'Case 17: delayed chat still reaches bus for UI display');
+      assertEqual(normalSubscriberEvents[1]?.displayOnly, true, 'Case 17: delayed chat marked displayOnly');
+      assertEqual(normalSubscriberEvents[1]?.ttsAllowed, false, 'Case 17: delayed chat blocks TTS');
+      assertEqual(normalSubscriberEvents[1]?.sfxAllowed, false, 'Case 17: delayed chat blocks SFX');
+      assertEqual(ttsCalls.length, 1, 'Case 17: stale IPC delivery does NOT trigger TTS');
+      assertEqual(sfxCalls.length, 1, 'Case 17: stale IPC delivery does NOT trigger SFX');
+      assertEqual(streamEventBus.getHistory().length, 4, 'Case 17: delayed chat added once to history');
     } finally {
       unsubNormal();
       unsubReplay();

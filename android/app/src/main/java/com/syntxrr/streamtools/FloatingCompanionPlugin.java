@@ -123,15 +123,17 @@ public class FloatingCompanionPlugin extends Plugin {
      */
     @Nullable
     private static volatile NativeLiveSideEffectBridge sSharedLiveRuntime;
-
-    /** TTS native khusus side effect background. Dibuat di main thread. */
     @Nullable
-    private NativeTtsManager mBackgroundTts;
+    private static volatile NativeTtsManager sSharedBackgroundTts;
+    @Nullable
+    private static volatile NativeSoundPoolManager sSharedSoundPoolManager;
+    @Nullable
+    private static volatile Context sSharedAppContext;
 
     private float mLastNonZeroMusicVolume = 1.0f;
 
     @NonNull
-    private NativeLiveSideEffectBridge obtainLiveRuntime() {
+    private static NativeLiveSideEffectBridge obtainLiveRuntime() {
         NativeLiveSideEffectBridge runtime = sSharedLiveRuntime;
         if (runtime != null) {
             return runtime;
@@ -146,22 +148,33 @@ public class FloatingCompanionPlugin extends Plugin {
 
     /**
      * Dipanggil dari main thread: memasang executor native (TTS + SoundPool) ke runtime.
-     * Tanpa executor, keputusan ownership tetap berjalan namun side effect dilewati.
+     * Executor bersifat process-scoped sehingga tetap aktif ketika MainActivity dihancurkan
+     * selama CompanionService masih berjalan.
      */
     @NonNull
-    private NativeLiveSideEffectBridge ensureLiveRuntime() {
+    private static NativeLiveSideEffectBridge ensureLiveRuntime(@NonNull Context context) {
+        Context appContext = context.getApplicationContext();
+        sSharedAppContext = appContext;
         NativeLiveSideEffectBridge runtime = obtainLiveRuntime();
-        synchronized (this) {
-            if (mBackgroundTts == null) {
+        NativeTtsManager tts;
+        NativeSoundPoolManager soundPool = getSharedSoundPoolManager(appContext);
+        synchronized (sSharedLock) {
+            if (sSharedBackgroundTts == null) {
                 try {
-                    mBackgroundTts = new NativeTtsManager(getContext().getApplicationContext());
+                    sSharedBackgroundTts = new NativeTtsManager(appContext);
                 } catch (Exception err) {
                     Log.w(RUNTIME_TAG, "TTS native background tidak tersedia: " + err.getMessage());
                 }
             }
-            runtime.attachExecutors(mBackgroundTts, getSoundPoolManager());
+            tts = sSharedBackgroundTts;
         }
+        runtime.attachExecutors(tts, soundPool);
         return runtime;
+    }
+
+    @NonNull
+    private NativeLiveSideEffectBridge ensureLiveRuntime() {
+        return ensureLiveRuntime(getContext().getApplicationContext());
     }
 
     private boolean mMusicMuted = false;
@@ -229,6 +242,10 @@ public class FloatingCompanionPlugin extends Plugin {
                 public void onEventDecoded(@NonNull JSONObject eventJson) {
                     // 1. Rekam event ke bounded replay buffer native sebelum notifikasi JS.
                     JSONObject sequencedEvent = sEventBuffer.record(eventJson);
+                    try {
+                        sequencedEvent.put("nativeReceivedAtMs", System.currentTimeMillis());
+                    } catch (JSONException ignored) {
+                    }
 
                     // 2. Pertahankan alur Native Floating HUD menggunakan payload asli.
                     FloatingHudManager hud = getSharedHudManagerIfCreated();
@@ -236,13 +253,14 @@ public class FloatingCompanionPlugin extends Plugin {
                         hud.pushNativeTikTokEvent(eventJson);
                     }
 
-                    // 3. Klasifikasikan ownership SEKALI di native. Bila WebView tidak
-                    //    interaktif, side effect LIVE dijalankan di sini; JS hanya menampilkan.
+                    // 3. Klasifikasikan ownership SEKALI di native bahkan ketika MainActivity
+                    //    sedang dihancurkan, agar TTS/SFX background berjalan dan replay JS
+                    //    tidak mengulang side effect ketika WebView kembali aktif.
+                    JSONObject ownedEvent = obtainLiveRuntime().stampLiveEvent(sequencedEvent);
                     FloatingCompanionPlugin plugin = getActivePlugin();
                     if (plugin == null) {
                         return;
                     }
-                    JSONObject ownedEvent = plugin.obtainLiveRuntime().stampLiveEvent(sequencedEvent);
                     plugin.enqueueTikTokEventForBatch(ownedEvent);
                 }
             };
@@ -284,6 +302,8 @@ public class FloatingCompanionPlugin extends Plugin {
 
         final FloatingHudManager hud;
         final boolean shouldDestroyHud;
+        final NativeTtsManager ttsToShutdown;
+        final NativeSoundPoolManager soundPoolToRelease;
         synchronized (sSharedLock) {
             sTikTokListenerAttached = false;
             hud = sSharedHudManager;
@@ -291,6 +311,27 @@ public class FloatingCompanionPlugin extends Plugin {
             if (shouldDestroyHud) {
                 sSharedHudManager = null;
             }
+            if (getActivePlugin() == null) {
+                ttsToShutdown = sSharedBackgroundTts;
+                sSharedBackgroundTts = null;
+                soundPoolToRelease = sSharedSoundPoolManager;
+                sSharedSoundPoolManager = null;
+            } else {
+                ttsToShutdown = null;
+                soundPoolToRelease = null;
+                if (sSharedBackgroundTts != null) {
+                    sSharedBackgroundTts.stop();
+                }
+            }
+        }
+        if (sharedRuntime != null && (ttsToShutdown != null || soundPoolToRelease != null)) {
+            sharedRuntime.detachExecutors();
+        }
+        if (ttsToShutdown != null) {
+            ttsToShutdown.shutdown();
+        }
+        if (soundPoolToRelease != null) {
+            soundPoolToRelease.release();
         }
         if (hud != null) {
             hud.clearNativeTikTokSession(true);
@@ -316,6 +357,7 @@ public class FloatingCompanionPlugin extends Plugin {
             sActivePluginRef = new WeakReference<>(this);
         }
         CompanionService.setLifecycleListener(mServiceLifecycleListener);
+        ensureLiveRuntime();
         getHudManager();
         attachTikTokConnectorListener();
     }
@@ -573,8 +615,6 @@ public class FloatingCompanionPlugin extends Plugin {
     // =========================================================================
 
     @Nullable
-    private NativeSoundPoolManager mSoundPoolManager;
-    @Nullable
     private NativeMicMonitor mMicMonitor;
     private boolean mMicMuted = false;
     private int mMixerPromoRetryIndex = 0;
@@ -637,40 +677,49 @@ public class FloatingCompanionPlugin extends Plugin {
         mMainHandler.removeCallbacks(mDeferredMixerStartTask);
     }
 
-    private synchronized NativeSoundPoolManager getSoundPoolManager() {
-        if (mSoundPoolManager == null) {
-            Context appContext = getContext().getApplicationContext();
-            mSoundPoolManager = new NativeSoundPoolManager(appContext);
-            mSoundPoolManager.setPlaybackListener(new NativeSoundPoolManager.OnSoundPlaybackListener() {
-                @Override
-                public void onSoundStarted(final String soundId) {
-                    runOnUi(() -> {
-                        FloatingHudManager hud = getSharedHudManagerIfCreated();
-                        if (hud != null) {
-                            hud.setSoundboardPlayingState(soundId, true);
-                        }
-                    });
-                }
+    @NonNull
+    private static NativeSoundPoolManager getSharedSoundPoolManager(@NonNull Context context) {
+        Context appContext = context.getApplicationContext();
+        synchronized (sSharedLock) {
+            if (sSharedSoundPoolManager == null) {
+                sSharedSoundPoolManager = new NativeSoundPoolManager(appContext);
+                final android.os.Handler mainHandler =
+                        new android.os.Handler(android.os.Looper.getMainLooper());
+                sSharedSoundPoolManager.setPlaybackListener(new NativeSoundPoolManager.OnSoundPlaybackListener() {
+                    @Override
+                    public void onSoundStarted(final String soundId) {
+                        mainHandler.post(() -> {
+                            FloatingHudManager hud = getSharedHudManagerIfCreated();
+                            if (hud != null) {
+                                hud.setSoundboardPlayingState(soundId, true);
+                            }
+                        });
+                    }
 
-                @Override
-                public void onSoundCompleted(final String soundId) {
-                    runOnUi(() -> {
-                        FloatingHudManager hud = getSharedHudManagerIfCreated();
-                        if (hud != null) {
-                            hud.setSoundboardPlayingState(soundId, false);
-                        }
-                    });
-                }
-            });
+                    @Override
+                    public void onSoundCompleted(final String soundId) {
+                        mainHandler.post(() -> {
+                            FloatingHudManager hud = getSharedHudManagerIfCreated();
+                            if (hud != null) {
+                                hud.setSoundboardPlayingState(soundId, false);
+                            }
+                        });
+                    }
+                });
+            }
+            return sSharedSoundPoolManager;
         }
-        return mSoundPoolManager;
+    }
+
+    private NativeSoundPoolManager getSoundPoolManager() {
+        return getSharedSoundPoolManager(getContext().getApplicationContext());
     }
 
     private FloatingHudManager getHudManager() {
+        final Context appContext = getContext().getApplicationContext();
         final FloatingHudManager hud;
         synchronized (sSharedLock) {
             if (sSharedHudManager == null) {
-                Context appContext = getContext().getApplicationContext();
                 sSharedHudManager = new FloatingHudManager(appContext);
             }
             hud = sSharedHudManager;
@@ -697,10 +746,8 @@ public class FloatingCompanionPlugin extends Plugin {
                 FloatingHudManager currentHud = getSharedHudManagerIfCreated();
 
                 if ("soundboard.play".equals(action)) {
-                    if (plugin != null) {
-                        String soundId = (id != null && !id.isEmpty()) ? id : "horn";
-                        plugin.getSoundPoolManager().playSynthSound(soundId, 1.0f);
-                    }
+                    String soundId = (id != null && !id.isEmpty()) ? id : "horn";
+                    getSharedSoundPoolManager(appContext).playSynthSound(soundId, 1.0f);
                 } else if ("music.toggle".equals(action)) {
                     applyNativeMusicCommand(currentHud, "music.toggle", value);
                 } else if ("music.next".equals(action)) {
@@ -714,9 +761,7 @@ public class FloatingCompanionPlugin extends Plugin {
                 } else if ("music.volume".equals(action)) {
                     applyNativeMusicCommand(currentHud, "music.volume", value);
                 } else if ("mixer.sfx".equals(action)) {
-                    if (plugin != null) {
-                        plugin.getSoundPoolManager().setMasterVolume(value / 100.0f);
-                    }
+                    getSharedSoundPoolManager(appContext).setMasterVolume(value / 100.0f);
                 } else if ("chat.tab".equals(action)) {
                     if (currentHud == null || !currentHud.selectChatTab(id)) {
                         return;
@@ -1172,12 +1217,16 @@ public class FloatingCompanionPlugin extends Plugin {
     @Override
     protected void handleOnResume() {
         super.handleOnResume();
-        // WebView kembali interaktif: side effect berikutnya milik JS, backlog background
-        // tetap display-only sehingga chat lama tidak dibacakan ulang.
-        NativeLiveSideEffectBridge runtime = ensureLiveRuntime();
+        // WebView kembali interaktif: hentikan antrean TTS background yang tertinggal agar
+        // chat lama tidak dibacakan saat user kembali ke aplikasi.
+        NativeTtsManager bgTts = sSharedBackgroundTts;
+        if (bgTts != null) {
+            bgTts.stop();
+        }
         // Resume TIDAK memulai sesi baru. Generation dan ledger dedup dipertahankan agar
         // event yang sama tidak diulang dan event LIVE baru tidak hilang. Episode background
         // yang nyata tetap tercatat sampai catch-up dikonfirmasi selesai.
+        NativeLiveSideEffectBridge runtime = ensureLiveRuntime();
         runtime.adoptSession(sEventBuffer.getCurrentSessionId());
         runtime.setInteractive(true);
         mCatchUpAttempts = 0;
@@ -1474,14 +1523,29 @@ public class FloatingCompanionPlugin extends Plugin {
             }
         }
 
-        attachTikTokConnectorListener();
+        ensureLiveRuntime();
         TikTokLiveConnector connector = getTikTokConnector();
+        boolean keepingSameSession = connector.willKeepSameActiveSession(
+                username, eulerApiKey, eulerJwtKey, allowEulerFallback, connectionMethod);
+        if (!keepingSameSession) {
+            NativeTtsManager bgTts = sSharedBackgroundTts;
+            if (bgTts != null) {
+                bgTts.stop();
+            }
+            clearPendingTikTokEventBatch();
+            sEventBuffer.beginSession();
+            // Koneksi LIVE baru: sesi runtime dimulai eksplisit SEBELUM connector.connect()
+            // agar event pertama sesi baru tidak memakai generation lama atau terhapus.
+            obtainLiveRuntime().beginSession(sEventBuffer.getCurrentSessionId());
+            FloatingHudManager hud = getSharedHudManagerIfCreated();
+            if (hud != null) {
+                hud.clearNativeTikTokSession(false);
+            }
+        }
+
+        attachTikTokConnectorListener();
         connector.connect(username, eulerApiKey, eulerJwtKey, allowEulerFallback, connectionMethod);
 
-        clearPendingTikTokEventBatch();
-        sEventBuffer.beginSession();
-        // Koneksi LIVE baru: sesi runtime dimulai eksplisit di sini (bukan saat resume).
-        obtainLiveRuntime().beginSession(sEventBuffer.getCurrentSessionId());
         JSObject ret = new JSObject();
         ret.put("accepted", true);
         ret.put("status", toJsObject(connector.getStateSnapshot()));
@@ -1490,6 +1554,10 @@ public class FloatingCompanionPlugin extends Plugin {
 
     @PluginMethod
     public void disconnectTikTokLive(PluginCall call) {
+        NativeTtsManager bgTts = sSharedBackgroundTts;
+        if (bgTts != null) {
+            bgTts.stop();
+        }
         TikTokLiveConnector connector = getTikTokConnector();
         connector.disconnect("Diputuskan oleh pengguna.");
         connector.setListener(null);
@@ -1626,12 +1694,27 @@ public class FloatingCompanionPlugin extends Plugin {
                 connector.disconnect("Plugin dihancurkan tanpa CompanionService.");
             }
             sEventBuffer.beginSession();
-            obtainLiveRuntime().beginSession(sEventBuffer.getCurrentSessionId());
+            NativeLiveSideEffectBridge runtime = obtainLiveRuntime();
+            runtime.beginSession(sEventBuffer.getCurrentSessionId());
+            runtime.detachExecutors();
+
             final FloatingHudManager hudToDestroy;
+            final NativeTtsManager ttsToShutdown;
+            final NativeSoundPoolManager soundPoolToRelease;
             synchronized (sSharedLock) {
                 sTikTokListenerAttached = false;
                 hudToDestroy = sSharedHudManager;
                 sSharedHudManager = null;
+                ttsToShutdown = sSharedBackgroundTts;
+                sSharedBackgroundTts = null;
+                soundPoolToRelease = sSharedSoundPoolManager;
+                sSharedSoundPoolManager = null;
+            }
+            if (ttsToShutdown != null) {
+                ttsToShutdown.shutdown();
+            }
+            if (soundPoolToRelease != null) {
+                soundPoolToRelease.release();
             }
             if (hudToDestroy != null) {
                 hudToDestroy.destroy();
@@ -1648,24 +1731,6 @@ public class FloatingCompanionPlugin extends Plugin {
         }
         if (monitor != null) {
             monitor.release();
-        }
-        if (mSoundPoolManager != null) {
-            mSoundPoolManager.release();
-            mSoundPoolManager = null;
-        }
-        synchronized (this) {
-            if (mBackgroundTts != null) {
-                mBackgroundTts.shutdown();
-                mBackgroundTts = null;
-            }
-            // Runtime dimiliki proses: JANGAN di-null agar generation dan ledger dedup
-            // bertahan saat Activity/renderer dibuat ulang. Executor dilepas karena milik
-            // instance plugin ini; event yang tiba sebelum executor dipasang ulang akan
-            // jatuh ke NATIVE_FALLBACK_JS sehingga JS memegang kewajiban side effect.
-            NativeLiveSideEffectBridge sharedRuntime = sSharedLiveRuntime;
-            if (sharedRuntime != null) {
-                sharedRuntime.detachExecutors();
-            }
         }
         super.handleOnDestroy();
     }
