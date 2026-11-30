@@ -150,6 +150,13 @@ final class NativeLiveRuntime {
     private boolean mCatchUpPending = false;
     /** Sequence tertinggi yang pernah diklasifikasikan pada sesi berjalan. */
     private long mLastClassifiedSequence = 0L;
+    /**
+     * Sequence tertinggi yang sudah DISERAHKAN ke konsumen tampilan (live maupun replay).
+     * Berbeda dari mLastClassifiedSequence: replay tidak pernah menaikkan klasifikasi,
+     * sehingga pemulihan berbasis replay tidak akan pernah dianggap selesai bila hanya
+     * memakai klasifikasi. Dipakai sebagai bukti backlog benar-benar terkirim.
+     */
+    private long mDeliveredThrough = 0L;
 
     private long mNativeExecutedCount = 0L;
     private long mReplayOnlyCount = 0L;
@@ -182,6 +189,7 @@ final class NativeLiveRuntime {
             mCatchUpPending = false;
             mBackgroundEpisode = false;
             mLastClassifiedSequence = 0L;
+            mDeliveredThrough = 0L;
             mNativeExecutedCount = 0L;
             mReplayOnlyCount = 0L;
             mLiveJsCount = 0L;
@@ -236,6 +244,13 @@ final class NativeLiveRuntime {
         }
     }
 
+    /** Sequence tertinggi yang sudah diserahkan ke konsumen tampilan. */
+    long getDeliveredThrough() {
+        synchronized (mLock) {
+            return mDeliveredThrough;
+        }
+    }
+
     /**
      * Menandai apakah WebView sedang interaktif (Activity resumed).
      * Transisi background -> foreground menyalakan penanda catch-up, tetapi TIDAK
@@ -267,9 +282,13 @@ final class NativeLiveRuntime {
     }
 
     /**
-     * Menutup catch-up HANYA bila buffer tidak lagi memiliki event yang belum
-     * diklasifikasikan. Dipakai jaring pengaman timer: timer tidak boleh memindahkan
-     * ownership selagi backlog masih dipulihkan.
+     * Menutup catch-up HANYA bila seluruh backlog sudah benar-benar diserahkan ke
+     * konsumen tampilan (live atau replay). Dipakai jaring pengaman timer: timer tidak
+     * boleh memindahkan ownership selagi backlog masih dipulihkan.
+     *
+     * Syarat memakai mDeliveredThrough, bukan mLastClassifiedSequence: replay tidak
+     * menaikkan klasifikasi, sehingga pemulihan lewat replay akan selalu terlihat
+     * "belum selesai" bila hanya klasifikasi yang diperiksa.
      *
      * @param latestBufferedSequence sequence terakhir di buffer native.
      * @return true bila catch-up ditutup.
@@ -279,8 +298,11 @@ final class NativeLiveRuntime {
             if (!mCatchUpPending) {
                 return false;
             }
-            if (latestBufferedSequence > mLastClassifiedSequence) {
-                // Masih ada event yang belum diklasifikasikan: jangan tutup.
+            if (latestBufferedSequence <= 0L) {
+                return false;
+            }
+            if (latestBufferedSequence > mDeliveredThrough) {
+                // Masih ada event yang belum diserahkan ke konsumen: jangan tutup.
                 return false;
             }
             mCatchUpPending = false;
@@ -330,6 +352,10 @@ final class NativeLiveRuntime {
 
             if (sequence > mLastClassifiedSequence) {
                 mLastClassifiedSequence = sequence;
+            }
+            // Event ini sedang diserahkan ke konsumen: catat progres pengiriman nyata.
+            if (sequence > mDeliveredThrough) {
+                mDeliveredThrough = sequence;
             }
 
             String key = key(sessionId, sequence);
@@ -451,6 +477,10 @@ final class NativeLiveRuntime {
     Decision classifyReplay(long sessionId, long sequence) {
         synchronized (mLock) {
             mReplayOnlyCount++;
+            // Replay tetap dihitung sebagai backlog yang sudah dipulihkan untuk tampilan.
+            if (sequence > mDeliveredThrough) {
+                mDeliveredThrough = sequence;
+            }
             return new Decision(
                     DeliveryMode.REPLAY_ONLY,
                     mSessionGeneration,
@@ -485,6 +515,7 @@ final class NativeLiveRuntime {
                     + ",\"interactive\":" + mInteractive
                     + ",\"catchUpPending\":" + mCatchUpPending
                     + ",\"lastClassifiedSequence\":" + mLastClassifiedSequence
+                    + ",\"deliveredThrough\":" + mDeliveredThrough
                     + ",\"nativeExecuted\":" + mNativeExecutedCount
                     + ",\"suppressed\":" + mSuppressedCount
                     + ",\"jsFallback\":" + mJsFallbackCount
