@@ -15,6 +15,7 @@ const testDir = join(repoRoot, 'src/services/__tests__');
 
 // Prefiks suite yang menyentuh ownership event, Mode B, Studio, dan Song Request.
 const PREFIXES = [
+  'liveEvent',
   'modeB',
   'songRequest',
   'youtubeMusicSongRequest',

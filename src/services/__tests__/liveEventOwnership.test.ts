@@ -111,13 +111,25 @@ function runCatchUpTests(): void {
 
   assert(ownership.isCatchUpPending(), 'catch-up pending after returning to foreground');
 
-  const backlog = ownership.classifyLive(readNativeDeliveryStamp({ nativeSessionId: 7, nativeSequence: 21 }));
+  // Revisi 26: backlog datang lewat channel replay (display-only), bukan lewat channel LIVE.
+  const backlog = ownership.classifyReplay(
+    readNativeDeliveryStamp({ nativeSessionId: 7, nativeSequence: 21, nativeDeliveryMode: 'replay' })
+  );
   assert(!backlog.runSideEffects, 'catch-up backlog does not run side effects');
-  assertEqual(backlog.reason, 'background-backlog', 'catch-up backlog reason');
+  assertEqual(backlog.reason, 'replay-display-only', 'catch-up backlog reason');
 
-  ownership.finishCatchUp();
-  const fresh = ownership.classifyLive(readNativeDeliveryStamp({ nativeSessionId: 7, nativeSequence: 22 }));
+  // Event LIVE baru tetap diproses walau catch-up masih pending.
+  const liveDuringCatchUp = ownership.classifyLive(
+    readNativeDeliveryStamp({ nativeSessionId: 7, nativeSequence: 22 })
+  );
+  assert(liveDuringCatchUp.runSideEffects, 'fresh live event during catch-up still owned by JS');
+  assertEqual(liveDuringCatchUp.reason, 'live-during-catch-up', 'live during catch-up reason');
+
+  ownership.noteDelivered(7, 21);
+  assert(ownership.finishCatchUpIfDelivered(21), 'catch-up closes once backlog delivered');
+  const fresh = ownership.classifyLive(readNativeDeliveryStamp({ nativeSessionId: 7, nativeSequence: 23 }));
   assert(fresh.runSideEffects, 'fresh live event after catch-up owned by JS');
+  assertEqual(fresh.reason, 'live-foreground', 'post catch-up reason');
 }
 
 function runReplayTests(): void {
