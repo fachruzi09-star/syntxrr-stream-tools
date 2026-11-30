@@ -94,12 +94,17 @@ public final class NativeLiveRuntimeSelfTest {
         runtime.setInteractive(true);
         check(runtime.isCatchUpPending(), "catch-up pending after returning to foreground");
 
-        NativeLiveRuntime.Decision backlog = runtime.classifyLive(7L, 22L);
-        check(!backlog.sideEffectsAllowedInJs, "catch-up backlog must not run side effects");
-        check("background-backlog".equals(backlog.reason), "catch-up backlog reason");
+        // Revisi 26: event LIVE baru tetap diproses walau catch-up masih pending.
+        NativeLiveRuntime.Decision liveDuringCatchUp = runtime.classifyLive(7L, 22L);
+        check(liveDuringCatchUp.sideEffectsAllowedInJs, "LIVE during catch-up runs side effects");
+        check("live-during-catch-up".equals(liveDuringCatchUp.reason), "LIVE during catch-up reason");
 
-        runtime.finishCatchUp();
-        check(!runtime.isCatchUpPending(), "catch-up cleared explicitly");
+        // Backlog yang sudah diklaim native tetap display-only.
+        check(!runtime.classifyLive(7L, 20L).sideEffectsAllowedInJs, "backlog claim stays display-only");
+        check(!runtime.classifyLive(7L, 21L).sideEffectsAllowedInJs, "backlog claim stays display-only");
+
+        check(runtime.finishCatchUpIfBacklogDrained(22L), "catch-up closes on real delivered cursor");
+        check(!runtime.isCatchUpPending(), "catch-up cleared after drain");
 
         NativeLiveRuntime.Decision fresh = runtime.classifyLive(7L, 23L);
         check(fresh.sideEffectsAllowedInJs, "fresh live event after catch-up owned by JS");
@@ -260,10 +265,13 @@ public final class NativeLiveRuntimeSelfTest {
         check(runtime.isCatchUpPending(), "delayed catch-up: pending after resume");
         check(!runtime.finishCatchUpIfBacklogDrained(40L), "delayed catch-up: not closed while backlog remains");
         check(runtime.isCatchUpPending(), "delayed catch-up: still pending after failed attempt");
-        check(runtime.classifyLive(7L, 32L).isDisplayOnly(), "delayed catch-up: backlog stays display-only");
+
+        // Revisi 26: event LIVE baru tetap diproses walau catch-up pending.
+        NativeLiveRuntime.Decision liveDuring = runtime.classifyLive(7L, 32L);
+        check(liveDuring.sideEffectsAllowedInJs, "delayed catch-up: new LIVE still processed");
         check(!runtime.classifyLive(7L, 30L).sideEffectsAllowedInJs, "delayed catch-up: background claim retained");
 
-        check(runtime.finishCatchUpIfBacklogDrained(32L), "delayed catch-up: closed once backlog drained");
+        check(runtime.finishCatchUpIfBacklogDrained(32L), "delayed catch-up: closed once backlog delivered");
         check(!runtime.isCatchUpPending(), "delayed catch-up: cleared after drain");
         check(runtime.classifyLive(7L, 33L).sideEffectsAllowedInJs, "delayed catch-up: fresh event owned by JS");
     }
