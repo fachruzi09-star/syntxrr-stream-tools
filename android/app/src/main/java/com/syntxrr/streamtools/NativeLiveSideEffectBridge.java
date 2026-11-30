@@ -209,11 +209,32 @@ final class NativeLiveSideEffectBridge {
         NativeSideEffectPolicy.EffectStatus sfxStatus = null;
 
         if (decision.awaitingNativeExecution) {
-            ExecutorOutcome outcome = executeNativeSideEffects(sequencedEvent);
-            decision = mRuntime.resolveExecution(decision, outcome.outcome, outcome.reason);
-            sideEffectApplied = outcome.outcome == NativeLiveRuntime.ExecutionOutcome.EXECUTED;
-            ttsStatus = outcome.ttsStatus;
-            sfxStatus = outcome.sfxStatus;
+            ExecutorOutcome outcome = null;
+            try {
+                outcome = executeNativeSideEffects(sequencedEvent);
+            } catch (RuntimeException err) {
+                // Executor melempar: klaim WAJIB diselesaikan, jika tidak ledger tertahan di
+                // PENDING_NATIVE dan efek hilang permanen (pengiriman ulang akan dianggap
+                // duplikat). Exception hanya bisa lolos sebelum efek apa pun berjalan karena
+                // speak() dan SoundPool sudah dijaga sendiri, sehingga fallback JS aman.
+                Log.w(TAG, "Eksekusi side effect native gagal: " + err.getMessage());
+            }
+            if (outcome == null) {
+                decision = mRuntime.resolveExecution(
+                        decision,
+                        NativeLiveRuntime.ExecutionOutcome.FAILED,
+                        "executor-exception"
+                );
+                ttsStatus = NativeSideEffectPolicy.EffectStatus.FAILED;
+                sfxStatus = NativeSideEffectPolicy.EffectStatus.FAILED;
+            } else {
+                decision = mRuntime.resolveExecution(decision, outcome.outcome, outcome.reason);
+                // Efek hanya dianggap dijalankan native bila keputusan akhir memang NATIVE_EXECUTED.
+                sideEffectApplied = outcome.outcome == NativeLiveRuntime.ExecutionOutcome.EXECUTED
+                        && decision.mode == NativeLiveRuntime.DeliveryMode.NATIVE_EXECUTED;
+                ttsStatus = outcome.ttsStatus;
+                sfxStatus = outcome.sfxStatus;
+            }
         }
 
         return stamped(sequencedEvent, decision, sideEffectApplied, ttsStatus, sfxStatus);

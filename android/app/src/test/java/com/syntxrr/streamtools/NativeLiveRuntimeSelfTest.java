@@ -30,7 +30,40 @@ public final class NativeLiveRuntimeSelfTest {
         runRendererRecreationPreservesLedger();
         runDelayedCatchUpKeepsNativeEpisode();
         runExecutionFailureTransfersOwnershipOnce();
+        runSessionChangeDuringPendingExecutionIsDisplayOnly();
         System.out.println("ALL_NATIVE_LIVE_RUNTIME_TESTS_PASSED assertions=" + sAssertions);
+    }
+
+    /**
+     * Sesi berganti di tengah eksekusi: klaim PENDING_NATIVE milik sesi lama hilang.
+     * Laporan eksekusi yang datang terlambat tidak boleh berubah menjadi NATIVE_EXECUTED
+     * (efek tidak terbukti berjalan) dan tidak boleh membuka side effect JS.
+     */
+    private static void runSessionChangeDuringPendingExecutionIsDisplayOnly() {
+        NativeLiveRuntime runtime = new NativeLiveRuntime();
+        runtime.beginSession(7L);
+        runtime.setInteractive(false);
+
+        NativeLiveRuntime.Decision claimed = runtime.classifyLive(7L, 60L);
+        check(claimed.awaitingNativeExecution, "superseded: background event awaits native execution");
+
+        runtime.beginSession(8L); // sesi LIVE baru dimulai saat eksekusi masih berjalan
+        NativeLiveRuntime.Decision resolved = runtime.resolveExecution(
+                claimed,
+                NativeLiveRuntime.ExecutionOutcome.EXECUTED,
+                "late-report"
+        );
+        check(resolved.mode == NativeLiveRuntime.DeliveryMode.REPLAY_ONLY,
+                "superseded: late report must not claim NATIVE_EXECUTED");
+        check(!resolved.sideEffectsAllowedInJs,
+                "superseded: stale event must not run JS side effects");
+        check(resolved.isDisplayOnly(), "superseded: stale event is display-only");
+        check(resolved.reason != null && resolved.reason.endsWith("/superseded"),
+                "superseded: reason marks the superseded claim");
+
+        NativeLiveRuntime.Decision liveInNewSession = runtime.classifyLive(8L, 61L);
+        check(liveInNewSession.awaitingNativeExecution || !liveInNewSession.sideEffectsAllowedInJs,
+                "superseded: new session keeps its own ownership");
     }
 
     /** Foreground: JS memiliki side effect. */
