@@ -1,36 +1,98 @@
 package com.syntxrr.streamtools;
 
+import java.util.Locale;
+
 /**
- * NativeSideEffectPolicy
+ * NativeSideEffectPolicy (revisi 26)
  *
  * Logika murni (tanpa dependensi Android) yang memutuskan APA yang harus dijalankan
- * native untuk satu event LIVE, dan apakah ketiadaan eksekusi berarti:
- *  - sengaja dibisukan (aturan pengguna / tipe event diabaikan), atau
- *  - gagal karena executor tidak tersedia.
+ * native untuk satu event LIVE, dipisahkan PER EFEK (TTS dan SFX).
  *
- * Pemisahan ini penting: kegagalan tidak boleh dipalsukan menjadi "sudah dijalankan
- * native" (side effect hilang), dan pembisuan yang disengaja tidak boleh dianggap
- * kegagalan yang memicu eksekusi ulang di JS.
+ * Mengapa per efek: satu event gift dapat memiliki TTS dan SFX sekaligus. Keberhasilan
+ * salah satunya tidak boleh menutupi kegagalan yang lain, dan kegagalan satu efek tidak
+ * boleh membuat seluruh event dijalankan ulang oleh JS (itu menggandakan efek yang sudah
+ * berhasil). Karena itu rencana eksekusi dan status hasilnya selalu per efek.
+ *
+ * Status yang dilaporkan ke konsumen:
+ *  - EXECUTED       : efek benar-benar dijalankan native.
+ *  - FAILED         : executor tersedia tetapi gagal/melempar error.
+ *  - NOT_CONFIGURED : efek memang tidak dikonfigurasi/dimatikan pengguna -> bukan kegagalan.
+ *  - UNSUPPORTED    : executor tidak tersedia pada perangkat/runtime ini.
+ *  - UNKNOWN        : status tidak diketahui (payload lama/tidak dilaporkan) -> tidak boleh
+ *                     memicu fallback yang berisiko menggandakan efek.
  */
 final class NativeSideEffectPolicy {
 
-    /** Rencana eksekusi untuk satu event. */
+    private NativeSideEffectPolicy() {
+    }
+
+    /** Aksi agregat tingkat event; dipertahankan untuk kompatibilitas pemanggil lama. */
     enum Action {
-        /** TTS + SFX gift. */
         SPEAK_AND_SFX,
-        /** Hanya TTS. */
         SPEAK_ONLY,
-        /** Hanya SFX gift. */
         SFX_ONLY,
-        /** Aturan pengguna mematikan side effect native. */
         SUPPRESSED_DISABLED,
-        /** Tipe event tidak ditangani native atau kontennya kosong. */
         SUPPRESSED_IGNORED,
-        /** Tidak ada executor yang siap: JS harus mengambil alih. */
         NO_EXECUTOR
     }
 
-    /** Masukan kebijakan; seluruhnya nilai polos agar mudah diuji. */
+    /** Status satu efek. Wire name: lowercase, mis. "not_configured". */
+    enum EffectStatus {
+        EXECUTED,
+        FAILED,
+        NOT_CONFIGURED,
+        UNSUPPORTED,
+        UNKNOWN;
+
+        String wireName() {
+            return name().toLowerCase(Locale.ROOT);
+        }
+    }
+
+    /** Niat runtime untuk satu efek pada event ini. */
+    enum EffectIntent {
+        RUN,
+        NOT_CONFIGURED,
+        UNSUPPORTED
+    }
+
+    /** Rencana eksekusi per efek untuk satu event. */
+    static final class Plan {
+        final boolean handled;
+        final boolean suppressed;
+        final EffectIntent ttsIntent;
+        final EffectIntent sfxIntent;
+        final Action legacyAction;
+
+        Plan(
+                boolean handled,
+                boolean suppressed,
+                EffectIntent ttsIntent,
+                EffectIntent sfxIntent,
+                Action legacyAction
+        ) {
+            this.handled = handled;
+            this.suppressed = suppressed;
+            this.ttsIntent = ttsIntent;
+            this.sfxIntent = sfxIntent;
+            this.legacyAction = legacyAction;
+        }
+
+        boolean wantsTts() {
+            return ttsIntent == EffectIntent.RUN;
+        }
+
+        boolean wantsSfx() {
+            return sfxIntent == EffectIntent.RUN;
+        }
+
+        /** True bila minimal satu efek dapat dijalankan native. */
+        boolean hasRunnableEffect() {
+            return wantsTts() || wantsSfx();
+        }
+    }
+
+    /** Input kebijakan: fakta tentang event dan kesiapan executor. */
     static final class Input {
         String method = "";
         boolean rulesEnabled = true;
@@ -82,45 +144,76 @@ final class NativeSideEffectPolicy {
         }
     }
 
-    private NativeSideEffectPolicy() {
-    }
-
-    static Action evaluate(Input input) {
+    /**
+     * Menyusun rencana per efek. Efek yang dimatikan pengguna atau tidak dikonfigurasi
+     * menghasilkan NOT_CONFIGURED (bukan FAILED), dan executor yang tidak ada menghasilkan
+     * UNSUPPORTED (bukan "sudah dijalankan").
+     */
+    static Plan plan(Input input) {
         if (input == null) {
-            return Action.SUPPRESSED_IGNORED;
+            return suppressed(Action.SUPPRESSED_IGNORED);
         }
         if (!input.rulesEnabled) {
-            // Pengguna mematikan side effect native: bukan kegagalan, bukan alasan retry.
-            return Action.SUPPRESSED_DISABLED;
+            return suppressed(Action.SUPPRESSED_DISABLED);
         }
 
-        String method = input.method == null ? "" : input.method;
-        if ("WebcastChatMessage".equals(method)) {
+        if ("WebcastChatMessage".equals(input.method)) {
             if (!input.readChat || !input.hasContent) {
-                return Action.SUPPRESSED_IGNORED;
+                return suppressed(Action.SUPPRESSED_IGNORED);
             }
-            return input.ttsAvailable ? Action.SPEAK_ONLY : Action.NO_EXECUTOR;
+            EffectIntent tts = input.ttsAvailable ? EffectIntent.RUN : EffectIntent.UNSUPPORTED;
+            return new Plan(
+                    true,
+                    false,
+                    tts,
+                    EffectIntent.NOT_CONFIGURED,
+                    tts == EffectIntent.RUN ? Action.SPEAK_ONLY : Action.NO_EXECUTOR
+            );
         }
 
-        if ("WebcastGiftMessage".equals(method)) {
+        if ("WebcastGiftMessage".equals(input.method)) {
             if (!input.readGift) {
-                return Action.SUPPRESSED_IGNORED;
+                return suppressed(Action.SUPPRESSED_IGNORED);
             }
-            boolean canSpeak = input.ttsAvailable;
-            boolean canPlaySfx = input.sfxConfigured && input.soundPoolAvailable;
-            if (canSpeak && canPlaySfx) {
-                return Action.SPEAK_AND_SFX;
+            EffectIntent tts = input.ttsAvailable ? EffectIntent.RUN : EffectIntent.UNSUPPORTED;
+            EffectIntent sfx;
+            if (!input.sfxConfigured) {
+                sfx = EffectIntent.NOT_CONFIGURED;
+            } else if (!input.soundPoolAvailable) {
+                sfx = EffectIntent.UNSUPPORTED;
+            } else {
+                sfx = EffectIntent.RUN;
             }
-            if (canSpeak) {
-                return Action.SPEAK_ONLY;
+
+            Action legacy;
+            if (tts == EffectIntent.RUN && sfx == EffectIntent.RUN) {
+                legacy = Action.SPEAK_AND_SFX;
+            } else if (tts == EffectIntent.RUN) {
+                legacy = Action.SPEAK_ONLY;
+            } else if (sfx == EffectIntent.RUN) {
+                legacy = Action.SFX_ONLY;
+            } else {
+                legacy = Action.NO_EXECUTOR;
             }
-            if (canPlaySfx) {
-                return Action.SFX_ONLY;
-            }
-            return Action.NO_EXECUTOR;
+            return new Plan(true, false, tts, sfx, legacy);
         }
 
-        // Tipe event lain (like, follow, member, viewer count) tidak punya executor native.
-        return Action.SUPPRESSED_IGNORED;
+        // Tipe event tanpa executor native tidak dianggap gagal.
+        return suppressed(Action.SUPPRESSED_IGNORED);
+    }
+
+    /** Kompatibilitas: aksi agregat dari rencana per efek. */
+    static Action evaluate(Input input) {
+        return plan(input).legacyAction;
+    }
+
+    private static Plan suppressed(Action action) {
+        return new Plan(
+                false,
+                true,
+                EffectIntent.NOT_CONFIGURED,
+                EffectIntent.NOT_CONFIGURED,
+                action
+        );
     }
 }
