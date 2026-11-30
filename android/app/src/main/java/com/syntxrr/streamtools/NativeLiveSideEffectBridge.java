@@ -283,7 +283,11 @@ final class NativeLiveSideEffectBridge {
             copy = new JSONObject(source.toString());
         } catch (Exception err) {
             copy = new JSONObject();
-            copy.put("method", source.optString("method", ""));
+            try {
+                copy.put("method", source.optString("method", ""));
+            } catch (org.json.JSONException putErr) {
+                Log.w(TAG, "Gagal menyalin method event: " + putErr.getMessage());
+            }
         }
         try {
             copy.put(FIELD_DELIVERY_MODE, deliveryModeOf(decision.mode));

@@ -1482,6 +1482,8 @@ public class FloatingCompanionPlugin extends Plugin {
         sEventBuffer.beginSession();
         // Koneksi LIVE baru: sesi runtime dimulai eksplisit di sini (bukan saat resume).
         obtainLiveRuntime().beginSession(sEventBuffer.getCurrentSessionId());
+        JSObject ret = new JSObject();
+        ret.put("accepted", true);
         ret.put("status", toJsObject(connector.getStateSnapshot()));
         call.resolve(ret);
     }
@@ -1498,6 +1500,7 @@ public class FloatingCompanionPlugin extends Plugin {
         sEventBuffer.beginSession();
         // Disconnect menutup sesi runtime: generation naik dan ledger dedup dibersihkan.
         obtainLiveRuntime().beginSession(sEventBuffer.getCurrentSessionId());
+        FloatingHudManager hud = getSharedHudManagerIfCreated();
         if (hud != null) {
             hud.clearNativeTikTokSession(true);
         }
@@ -1624,6 +1627,7 @@ public class FloatingCompanionPlugin extends Plugin {
             }
             sEventBuffer.beginSession();
             obtainLiveRuntime().beginSession(sEventBuffer.getCurrentSessionId());
+            final FloatingHudManager hudToDestroy;
             synchronized (sSharedLock) {
                 sTikTokListenerAttached = false;
                 hudToDestroy = sSharedHudManager;

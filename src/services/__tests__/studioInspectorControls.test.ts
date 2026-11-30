@@ -2048,6 +2048,27 @@ async function runStudioInspectorControlsTests(): Promise<void> {
     'lyrics canvas renderer binds to buildLyricsRenderModel, respects align and autoFetchLyrics, shows LRCLIB attribution, and skips/cancels network fetches when disabled or hidden',
   );
 
+  // 25. StudioView streamEventBus alert chime replay/display-only audio guard
+  const studioEventListenerSection = extractBetween(
+    studioSource,
+    '// EVENT-TO-ELEMENT ENGINE: Single clean subscription to streamEventBus',
+    '// Periodic expiration cleaner for active reactions',
+    'StudioView streamEventBus listener',
+  );
+  const chimeCallCount = (studioEventListenerSection.match(/soundSynth\.playAlertChime\(/g) || []).length;
+  assert(
+    chimeCallCount === 4 &&
+      studioEventListenerSection.includes(
+        'const allowAlertAudio = event.displayOnly !== true && event.sfxAllowed !== false;',
+      ) &&
+      studioEventListenerSection.includes('if (allowAlertAudio && shouldPlayEventAlertSound(elem.properties))') &&
+      (studioEventListenerSection.match(/if \(allowAlertAudio\)\s*\{\s*soundSynth\.playAlertChime\(/g) || [])
+        .length === 3 &&
+      studioEventListenerSection.includes('setStudioEventHistory(') &&
+      studioEventListenerSection.includes('setActiveReactions('),
+    'StudioView guards all 4 soundSynth.playAlertChime calls against displayOnly=true and sfxAllowed=false without blocking visual event updates',
+  );
+
   console.log(`studioInspectorControls.test.ts: PASS (${assertionCount} assertions)`);
 }
 

@@ -1242,6 +1242,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
   useEffect(() => {
     const unsubscribe = streamEventBus.subscribe((event: StreamEvent) => {
       const now = Date.now();
+      const allowAlertAudio = event.displayOnly !== true && event.sfxAllowed !== false;
       setStudioEventHistory((prev) => appendUniqueStreamEvent(prev, event, 50));
 
       if (event.type === 'viewer') {
@@ -1271,7 +1272,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
           if (isMatch) {
             action = 'bounce';
             textOverride = `${event.username}: ${event.detail}`;
-            if (shouldPlayEventAlertSound(elem.properties)) {
+            if (allowAlertAudio && shouldPlayEventAlertSound(elem.properties)) {
               soundSynth.playAlertChime(event.type === 'gift' ? 'gift' : 'follower');
             }
           }
@@ -1279,19 +1280,25 @@ export const StudioView: React.FC<StudioViewProps> = ({
           if (event.type === 'gift' || event.type === 'like') {
             isMatch = true;
             action = 'pulse';
-            soundSynth.playAlertChime('gift');
+            if (allowAlertAudio) {
+              soundSynth.playAlertChime('gift');
+            }
           }
         } else if (elem.type === 'chat_message') {
           if (event.type === 'chat') {
             isMatch = true;
             action = 'text_update';
-            soundSynth.playAlertChime('chat_event');
+            if (allowAlertAudio) {
+              soundSynth.playAlertChime('chat_event');
+            }
           }
         } else if (elem.type === 'counter') {
           if (event.type === 'like') {
             isMatch = true;
             action = 'pulse';
-            soundSynth.playAlertChime('like');
+            if (allowAlertAudio) {
+              soundSynth.playAlertChime('like');
+            }
           }
         } else if (elem.type === 'live_viewer_counter') {
           if (event.type === 'viewer' && extractViewerCountFromEvent(event) !== null) {
