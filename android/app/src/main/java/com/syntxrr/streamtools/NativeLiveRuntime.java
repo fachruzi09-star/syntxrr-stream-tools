@@ -80,6 +80,12 @@ final class NativeLiveRuntime {
          * belum final dan {@link #resolveExecution} wajib dipanggil.
          */
         final boolean awaitingNativeExecution;
+        /**
+         * Sesi yang mengklaim event ini. Dipakai {@link #resolveExecution} agar laporan
+         * eksekusi selalu mengenai klaim milik sesi yang sama, bukan sesi yang kebetulan
+         * sedang aktif ketika laporan datang.
+         */
+        long sessionId;
 
         Decision(
                 DeliveryMode mode,
@@ -384,7 +390,7 @@ final class NativeLiveRuntime {
             if (!mInteractive) {
                 // Native mengklaim event ini; status final menunggu laporan eksekusi.
                 mClaimed.put(key, ClaimState.PENDING_NATIVE);
-                return new Decision(
+                Decision pendingDecision = new Decision(
                         DeliveryMode.NATIVE_EXECUTED,
                         mSessionGeneration,
                         sequence,
@@ -392,6 +398,8 @@ final class NativeLiveRuntime {
                         "webview-not-interactive",
                         true
                 );
+                pendingDecision.sessionId = sessionId;
+                return pendingDecision;
             }
 
             mClaimed.put(key, ClaimState.JS_OWNED);
@@ -425,10 +433,20 @@ final class NativeLiveRuntime {
             if (pending == null || !pending.awaitingNativeExecution) {
                 return pending;
             }
-            String key = key(mSessionId, pending.sequence);
+            String key = key(pending.sessionId, pending.sequence);
             if (mClaimed.get(key) != ClaimState.PENDING_NATIVE) {
-                // Sudah diselesaikan pihak lain: jangan ubah ownership lagi.
-                return pending;
+                // Klaim sesi ini sudah tidak ada: sesi diganti/diputus di tengah eksekusi,
+                // atau keputusan sudah diselesaikan pihak lain. Jangan pernah melaporkan
+                // NATIVE_EXECUTED untuk efek yang tidak terbukti berjalan; event milik
+                // sesi lama hanya boleh memperbarui tampilan.
+                mReplayOnlyCount++;
+                return new Decision(
+                        DeliveryMode.REPLAY_ONLY,
+                        pending.sessionGeneration,
+                        pending.sequence,
+                        false,
+                        pending.reason + "/superseded"
+                );
             }
             String reason = (detailReason == null || detailReason.length() == 0)
                     ? pending.reason
