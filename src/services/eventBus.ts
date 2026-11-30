@@ -44,25 +44,39 @@ class StreamEventBus {
       this.history.pop();
     }
 
-    // Trigger TTS jika diizinkan
-    const ttsConfig = ttsService.getConfig();
-    if (ttsConfig.enabled) {
-      if (event.type === 'donation' && ttsConfig.readDonations) {
-        ttsService.speak(`Donasi dari ${event.username}, ${event.detail}`);
-      } else if (event.type === 'gift' && ttsConfig.readGifts) {
-        ttsService.speak(`Hadiah dari ${event.username}, ${event.detail}`);
-      } else if (event.type === 'chat' && ttsConfig.readComments) {
-        ttsService.speak(`${event.username} berkata, ${event.detail}`);
+    // Event replay/catch-up/sudah-dieksekusi-native hanya boleh mengubah tampilan.
+    // Revisi 26: keputusan dipisah per efek. Keberhasilan TTS native tidak boleh membuka
+    // kembali SFX yang sudah dijalankan native, dan sebaliknya.
+    const displayOnly = event.displayOnly === true;
+    const hasPerEffectDecision = event.ttsAllowed !== undefined || event.sfxAllowed !== undefined;
+    // Kompatibilitas payload lama: event tanpa field per efek memakai flag agregat.
+    const legacyAllowed = !displayOnly && !hasPerEffectDecision && event.sideEffectsAllowed !== false;
+    const runTts = !displayOnly && (legacyAllowed || event.ttsAllowed === true);
+    const runSfx = !displayOnly && (legacyAllowed || event.sfxAllowed === true);
+
+    if (runTts) {
+      // Trigger TTS jika diizinkan
+      const ttsConfig = ttsService.getConfig();
+      if (ttsConfig.enabled) {
+        if (event.type === 'donation' && ttsConfig.readDonations) {
+          ttsService.speak(`Donasi dari ${event.username}, ${event.detail}`);
+        } else if (event.type === 'gift' && ttsConfig.readGifts) {
+          ttsService.speak(`Hadiah dari ${event.username}, ${event.detail}`);
+        } else if (event.type === 'chat' && ttsConfig.readComments) {
+          ttsService.speak(`${event.username} berkata, ${event.detail}`);
+        }
       }
     }
 
-    // Trigger audio cue
-    if (event.type === 'donation') {
-      soundboardEngine.playSynthesizedSFX('tada');
-    } else if (event.type === 'gift') {
-      soundboardEngine.playSynthesizedSFX('level_up');
-    } else if (event.type === 'follow') {
-      soundboardEngine.playSynthesizedSFX('bell');
+    if (runSfx) {
+      // Trigger audio cue
+      if (event.type === 'donation') {
+        soundboardEngine.playSynthesizedSFX('tada');
+      } else if (event.type === 'gift') {
+        soundboardEngine.playSynthesizedSFX('level_up');
+      } else if (event.type === 'follow') {
+        soundboardEngine.playSynthesizedSFX('bell');
+      }
     }
 
     this.listeners.forEach((listener) => {

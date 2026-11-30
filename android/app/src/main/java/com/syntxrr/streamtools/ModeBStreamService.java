@@ -342,6 +342,23 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         if (!ACTION_START.equals(intent.getAction())) return START_NOT_STICKY;
 
         try {
+            final ModeBStartRequestPolicy.Decision startDecision = ModeBStartRequestPolicy.decide(
+                    hasActiveSession(),
+                    stopRequested.get(),
+                    READINESS_TRACKER.canStartNewSession(),
+                    cleanedUp.get() && assetCleanupCompleted && streamTeardownApiCompleted);
+            if (startDecision == ModeBStartRequestPolicy.Decision.IGNORE_DUPLICATE_ACTIVE_SESSION) {
+                // A duplicate start request (double tap, or a retry that raced the first request)
+                // must not overwrite the status of a session that is still starting or LIVE. The
+                // encoder keeps running, so publishing an error here would make Studio stop
+                // forwarding overlay events to a healthy RTMP session.
+                republishCurrentSnapshot();
+                return START_NOT_STICKY;
+            }
+            if (startDecision == ModeBStartRequestPolicy.Decision.REJECT_NOT_CLEANED) {
+                publish("error", "Sesi siaran sebelumnya belum selesai dibersihkan. Coba hentikan lalu mulai lagi.", false, 0);
+                return START_NOT_STICKY;
+            }
             if (!resetAfterCompletedSession()) {
                 publish("error", "Sesi siaran sebelumnya belum selesai dibersihkan. Coba hentikan lalu mulai lagi.", false, 0);
                 return START_NOT_STICKY;
@@ -2461,6 +2478,20 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
     }
 
     /** Allows a stopped service instance to begin a fresh consent-backed projection session. */
+    /** True when this service still owns a starting or LIVE encoder session. */
+    private boolean hasActiveSession() {
+        return !stopRequested.get() && (stream != null || mediaProjection != null);
+    }
+
+    /** Re-emits the current snapshot so a duplicate request cannot rewrite the real status. */
+    private void republishCurrentSnapshot() {
+        final ModeBStreamStatusSnapshot snapshot = SNAPSHOT_HOLDER.get();
+        Listener listener = listenerRef.get();
+        if (snapshot != null && listener != null) {
+            MAIN.post(() -> listener.onModeBStreamState(snapshot));
+        }
+    }
+
     private boolean resetAfterCompletedSession() {
         if (!READINESS_TRACKER.canStartNewSession()) return false;
         if (!stopRequested.get()) return stream == null && mediaProjection == null;

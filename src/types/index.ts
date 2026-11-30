@@ -433,7 +433,35 @@ export interface StreamEvent {
   viewerCount?: number;
   timestamp: number;
   isSimulation?: boolean;
+  /**
+   * Keputusan ownership dari native runtime. Event dengan sideEffectsAllowed=false
+   * hanya boleh mengubah tampilan/histori (replay, catch-up, atau sudah dieksekusi native).
+   */
+  sideEffectsAllowed?: boolean;
+  displayOnly?: boolean;
+  nativeDeliveryMode?:
+    | 'live'
+    | 'native_executed'
+    | 'native_suppressed'
+    | 'native_fallback_js'
+    | 'replay';
+  /**
+   * Status nyata TTS/SFX dari native runtime (revisi 26). Fallback JS hanya dilakukan
+   * untuk efek yang tidak menghasilkan apa pun di native.
+   */
+  nativeTtsStatus?: NativeEffectStatusValue;
+  nativeSfxStatus?: NativeEffectStatusValue;
+  /** Keputusan per efek: true hanya bila JS masih owner efek tersebut. */
+  ttsAllowed?: boolean;
+  sfxAllowed?: boolean;
 }
+
+export type NativeEffectStatusValue =
+  | 'executed'
+  | 'failed'
+  | 'not_configured'
+  | 'unsupported'
+  | 'unknown';
 
 export interface StreamEventMetadataUpdate {
   id: string;

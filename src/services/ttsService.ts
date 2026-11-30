@@ -4,6 +4,7 @@
 // The service never reports 'ready' unless the engine state is confirmed.
 
 import { TTSConfig } from '../types';
+import { applyBackgroundRuntimeSettings } from './nativeCompanionBridge';
 import {
   isNativeAndroid,
   speak as nativeSpeak,
@@ -240,6 +241,9 @@ class TTSService {
 
   updateConfig(newConfig: Partial<TTSConfig>) {
     this.config = { ...this.config, ...newConfig };
+    // Segarkan aturan runtime native agar TTS/SFX background mengikuti pengaturan
+    // terbaru. Kegagalan bridge tidak boleh mengubah perilaku foreground.
+    void applyBackgroundRuntimeSettings({ tts: this.config }).catch(() => undefined);
   }
 
   getConfig(): TTSConfig {

@@ -1,0 +1,551 @@
+package com.syntxrr.streamtools;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/**
+ * NativeLiveRuntime
+ *
+ * OWNER TUNGGAL keputusan "siapa yang menjalankan side effect" untuk setiap event LIVE.
+ *
+ * Prinsip desain (revisi 25):
+ *  - Ownership ditentukan oleh SUMBER event, bukan oleh jendela waktu:
+ *      * event yang baru diterima dari transport = LIVE,
+ *      * event yang dikirim ulang dari buffer = REPLAY (display-only),
+ *      * event yang sudah diklaim sebelumnya = duplikat (display-only).
+ *    Jendela catch-up 4 detik TIDAK pernah memindahkan ownership; ia hanya menandai
+ *    bahwa pemulihan tampilan belum dikonfirmasi.
+ *  - Sesi runtime hanya dimulai ulang secara EKSPLISIT saat koneksi LIVE baru dimulai
+ *    atau saat transport melaporkan session id yang lebih baru. Resume Activity tidak
+ *    pernah menaikkan generation dan tidak pernah membersihkan ledger dedup.
+ *  - Keputusan klaim terjadi TEPAT SEKALI per (sessionId, sequence). Eksekusi native
+ *    dilaporkan kembali lewat {@link #resolveExecution} sehingga status akhir tidak
+ *    pernah mengklaim "native_executed" bila tidak ada efek yang benar-benar berjalan.
+ *  - Replay selalu display-only dan tidak pernah mengklaim side effect.
+ *
+ * Kelas ini bebas dependensi Android (hanya java.util) agar lifecycle, ownership,
+ * replay isolation dan kegagalan eksekusi dapat diuji deterministik tanpa emulator.
+ */
+final class NativeLiveRuntime {
+
+    /** Mode pengiriman event ke konsumen JS. */
+    enum DeliveryMode {
+        /** Event baru saat WebView interaktif: JS boleh menjalankan side effect. */
+        LIVE_JS,
+        /** Native sudah menjalankan side effect: JS hanya menampilkan. */
+        NATIVE_EXECUTED,
+        /** Native sengaja tidak menjalankan side effect (aturan pengguna / tipe diabaikan). */
+        NATIVE_SUPPRESSED,
+        /** Native gagal / executor tidak tersedia: JS memegang kewajiban menjalankannya. */
+        NATIVE_FALLBACK_JS,
+        /** Histori/replay: hanya untuk tampilan dan histori, tidak boleh memicu side effect. */
+        REPLAY_ONLY
+    }
+
+    /** Hasil nyata eksekusi side effect native. */
+    enum ExecutionOutcome {
+        /** Minimal satu efek benar-benar dijalankan. */
+        EXECUTED,
+        /** Sengaja tidak dijalankan karena aturan pengguna atau tipe event diabaikan. */
+        SUPPRESSED,
+        /** Tidak ada executor (TTS/SoundPool belum siap). */
+        NO_EXECUTOR,
+        /** Executor tersedia tetapi melempar error. */
+        FAILED
+    }
+
+    /** Status ledger per event. */
+    private enum ClaimState {
+        PENDING_NATIVE,
+        NATIVE_EXECUTED,
+        NATIVE_SUPPRESSED,
+        /** JS memegang kewajiban side effect (native gagal/tidak tersedia). */
+        JS_OWED,
+        /** JS sudah menjadi owner event ini. */
+        JS_OWNED
+    }
+
+    /** Kapasitas ledger idempotensi (bounded, in-memory). */
+    static final int LEDGER_CAPACITY = 1024;
+
+    /** Hasil klasifikasi satu event. */
+    static final class Decision {
+        final DeliveryMode mode;
+        final long sessionGeneration;
+        final long sequence;
+        final boolean sideEffectsAllowedInJs;
+        final String reason;
+        /**
+         * True bila event menunggu laporan eksekusi native. Selama true, keputusan
+         * belum final dan {@link #resolveExecution} wajib dipanggil.
+         */
+        final boolean awaitingNativeExecution;
+        /**
+         * Sesi yang mengklaim event ini. Dipakai {@link #resolveExecution} agar laporan
+         * eksekusi selalu mengenai klaim milik sesi yang sama, bukan sesi yang kebetulan
+         * sedang aktif ketika laporan datang.
+         */
+        long sessionId;
+
+        Decision(
+                DeliveryMode mode,
+                long sessionGeneration,
+                long sequence,
+                boolean sideEffectsAllowedInJs,
+                String reason
+        ) {
+            this(mode, sessionGeneration, sequence, sideEffectsAllowedInJs, reason, false);
+        }
+
+        Decision(
+                DeliveryMode mode,
+                long sessionGeneration,
+                long sequence,
+                boolean sideEffectsAllowedInJs,
+                String reason,
+                boolean awaitingNativeExecution
+        ) {
+            this.mode = mode;
+            this.sessionGeneration = sessionGeneration;
+            this.sequence = sequence;
+            this.sideEffectsAllowedInJs = sideEffectsAllowedInJs;
+            this.reason = reason;
+            this.awaitingNativeExecution = awaitingNativeExecution;
+        }
+
+        boolean isDisplayOnly() {
+            return !sideEffectsAllowedInJs;
+        }
+
+        @Override
+        public String toString() {
+            return "Decision{mode=" + mode
+                    + ", generation=" + sessionGeneration
+                    + ", sequence=" + sequence
+                    + ", sideEffectsAllowedInJs=" + sideEffectsAllowedInJs
+                    + ", awaitingNativeExecution=" + awaitingNativeExecution
+                    + ", reason='" + reason + "'}";
+        }
+    }
+
+    private final Object mLock = new Object();
+    /** Ledger idempotensi: kunci "sessionId:sequence" -> status kepemilikan. */
+    private final LinkedHashMap<String, ClaimState> mClaimed =
+            new LinkedHashMap<String, ClaimState>(64, 0.75f, false) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, ClaimState> eldest) {
+                    return size() > LEDGER_CAPACITY;
+                }
+            };
+
+    private long mSessionGeneration = 1L;
+    /** Session id milik NativeTikTokEventBuffer yang sedang diikuti (0 = belum diketahui). */
+    private long mSessionId = 0L;
+    private boolean mInteractive = false;
+    /**
+     * True bila runtime pernah benar-benar melewati satu episode background.
+     * Catch-up hanya relevan setelah episode itu; resume pertama saat startup tidak
+     * boleh membuat event LIVE baru dianggap backlog.
+     */
+    private boolean mBackgroundEpisode = false;
+    /**
+     * True setelah transisi background -> foreground sampai JS mengonfirmasi bahwa
+     * tampilan/histori backlog sudah dipulihkan. Ini penanda diagnostik dan gerbang
+     * pemulihan, BUKAN pemindah ownership: event baru tetap LIVE.
+     */
+    private boolean mCatchUpPending = false;
+    /** Sequence tertinggi yang pernah diklasifikasikan pada sesi berjalan. */
+    private long mLastClassifiedSequence = 0L;
+    /**
+     * Sequence tertinggi yang sudah DISERAHKAN ke konsumen tampilan (live maupun replay).
+     * Berbeda dari mLastClassifiedSequence: replay tidak pernah menaikkan klasifikasi,
+     * sehingga pemulihan berbasis replay tidak akan pernah dianggap selesai bila hanya
+     * memakai klasifikasi. Dipakai sebagai bukti backlog benar-benar terkirim.
+     */
+    private long mDeliveredThrough = 0L;
+
+    private long mNativeExecutedCount = 0L;
+    private long mReplayOnlyCount = 0L;
+    private long mLiveJsCount = 0L;
+    private long mSuppressedCount = 0L;
+    private long mJsFallbackCount = 0L;
+    private long mStaleCount = 0L;
+    private long mDuplicateCount = 0L;
+
+    NativeLiveRuntime() {
+    }
+
+    /** Memulai sesi runtime baru: menaikkan generation dan membersihkan ledger. */
+    long beginSession() {
+        return beginSession(0L);
+    }
+
+    /**
+     * Memulai sesi runtime baru untuk session id buffer tertentu.
+     * HANYA dipanggil saat koneksi LIVE baru benar-benar dimulai (connect/disconnect),
+     * atau saat transport melaporkan session id yang lebih baru.
+     */
+    long beginSession(long sessionId) {
+        synchronized (mLock) {
+            mSessionGeneration++;
+            if (sessionId > 0L) {
+                mSessionId = sessionId;
+            }
+            mClaimed.clear();
+            mCatchUpPending = false;
+            mBackgroundEpisode = false;
+            mLastClassifiedSequence = 0L;
+            mDeliveredThrough = 0L;
+            mNativeExecutedCount = 0L;
+            mReplayOnlyCount = 0L;
+            mLiveJsCount = 0L;
+            mSuppressedCount = 0L;
+            mJsFallbackCount = 0L;
+            mStaleCount = 0L;
+            mDuplicateCount = 0L;
+            return mSessionGeneration;
+        }
+    }
+
+    /**
+     * Mengadopsi session id buffer tanpa memulai sesi baru.
+     * Dipakai saat konfigurasi disegarkan atau runtime dipasang ulang: generation dan
+     * ledger dedup dipertahankan sehingga tidak ada event yang diulang.
+     */
+    void adoptSession(long sessionId) {
+        synchronized (mLock) {
+            if (sessionId > 0L && (mSessionId == 0L || sessionId > mSessionId)) {
+                mSessionId = sessionId;
+            }
+        }
+    }
+
+    long getSessionGeneration() {
+        synchronized (mLock) {
+            return mSessionGeneration;
+        }
+    }
+
+    long getSessionId() {
+        synchronized (mLock) {
+            return mSessionId;
+        }
+    }
+
+    boolean isInteractive() {
+        synchronized (mLock) {
+            return mInteractive;
+        }
+    }
+
+    boolean isCatchUpPending() {
+        synchronized (mLock) {
+            return mCatchUpPending;
+        }
+    }
+
+    long getLastClassifiedSequence() {
+        synchronized (mLock) {
+            return mLastClassifiedSequence;
+        }
+    }
+
+    /** Sequence tertinggi yang sudah diserahkan ke konsumen tampilan. */
+    long getDeliveredThrough() {
+        synchronized (mLock) {
+            return mDeliveredThrough;
+        }
+    }
+
+    /**
+     * Menandai apakah WebView sedang interaktif (Activity resumed).
+     * Transisi background -> foreground menyalakan penanda catch-up, tetapi TIDAK
+     * mengubah ownership event mana pun.
+     */
+    void setInteractive(boolean interactive) {
+        synchronized (mLock) {
+            if (mInteractive == interactive) {
+                return;
+            }
+            mInteractive = interactive;
+            if (!interactive) {
+                // Episode background nyata dimulai: event berikutnya milik native.
+                mBackgroundEpisode = true;
+            } else if (mBackgroundEpisode) {
+                mBackgroundEpisode = false;
+                mCatchUpPending = true;
+            }
+        }
+    }
+
+    /**
+     * Menandai backlog catch-up sudah selesai diklasifikasikan (konfirmasi JS).
+     */
+    void finishCatchUp() {
+        synchronized (mLock) {
+            mCatchUpPending = false;
+        }
+    }
+
+    /**
+     * Menutup catch-up HANYA bila seluruh backlog sudah benar-benar diserahkan ke
+     * konsumen tampilan (live atau replay). Dipakai jaring pengaman timer: timer tidak
+     * boleh memindahkan ownership selagi backlog masih dipulihkan.
+     *
+     * Syarat memakai mDeliveredThrough, bukan mLastClassifiedSequence: replay tidak
+     * menaikkan klasifikasi, sehingga pemulihan lewat replay akan selalu terlihat
+     * "belum selesai" bila hanya klasifikasi yang diperiksa.
+     *
+     * @param latestBufferedSequence sequence terakhir di buffer native.
+     * @return true bila catch-up ditutup.
+     */
+    boolean finishCatchUpIfBacklogDrained(long latestBufferedSequence) {
+        synchronized (mLock) {
+            if (!mCatchUpPending) {
+                return false;
+            }
+            if (latestBufferedSequence <= 0L) {
+                return false;
+            }
+            if (latestBufferedSequence > mDeliveredThrough) {
+                // Masih ada event yang belum diserahkan ke konsumen: jangan tutup.
+                return false;
+            }
+            mCatchUpPending = false;
+            return true;
+        }
+    }
+
+    /**
+     * Klasifikasi event LIVE yang baru diterima dari transport.
+     * Keputusan diambil tepat sekali per (sessionId, sequence).
+     *
+     * Ownership ditentukan oleh sumber (penerimaan baru), bukan oleh jendela catch-up:
+     * event baru saat WebView interaktif selalu LIVE_JS walaupun backlog belum selesai,
+     * sehingga tidak ada event LIVE yang hilang setelah resume.
+     */
+    Decision classifyLive(long sessionId, long sequence) {
+        synchronized (mLock) {
+            if (sequence <= 0L) {
+                return new Decision(
+                        DeliveryMode.REPLAY_ONLY,
+                        mSessionGeneration,
+                        sequence,
+                        false,
+                        "invalid-sequence"
+                );
+            }
+            // Sesi native (bukan generation) yang menentukan kesegaran event.
+            if (mSessionId == 0L) {
+                mSessionId = sessionId;
+            } else if (sessionId < mSessionId) {
+                mStaleCount++;
+                return new Decision(
+                        DeliveryMode.REPLAY_ONLY,
+                        mSessionGeneration,
+                        sequence,
+                        false,
+                        "stale-session"
+                );
+            } else if (sessionId > mSessionId) {
+                // Sesi LIVE baru: ledger lama tidak relevan.
+                mSessionGeneration++;
+                mSessionId = sessionId;
+                mClaimed.clear();
+                mCatchUpPending = false;
+                mLastClassifiedSequence = 0L;
+            }
+
+            if (sequence > mLastClassifiedSequence) {
+                mLastClassifiedSequence = sequence;
+            }
+            // Event ini sedang diserahkan ke konsumen: catat progres pengiriman nyata.
+            if (sequence > mDeliveredThrough) {
+                mDeliveredThrough = sequence;
+            }
+
+            String key = key(sessionId, sequence);
+            ClaimState state = mClaimed.get(key);
+            if (state != null) {
+                mDuplicateCount++;
+                if (state == ClaimState.JS_OWED) {
+                    // Kewajiban JS belum dijalankan: tetap fallback, bukan duplikat mati.
+                    return new Decision(
+                            DeliveryMode.NATIVE_FALLBACK_JS,
+                            mSessionGeneration,
+                            sequence,
+                            true,
+                            "duplicate-pending-js"
+                    );
+                }
+                return new Decision(
+                        DeliveryMode.REPLAY_ONLY,
+                        mSessionGeneration,
+                        sequence,
+                        false,
+                        "duplicate"
+                );
+            }
+
+            if (!mInteractive) {
+                // Native mengklaim event ini; status final menunggu laporan eksekusi.
+                mClaimed.put(key, ClaimState.PENDING_NATIVE);
+                Decision pendingDecision = new Decision(
+                        DeliveryMode.NATIVE_EXECUTED,
+                        mSessionGeneration,
+                        sequence,
+                        false,
+                        "webview-not-interactive",
+                        true
+                );
+                pendingDecision.sessionId = sessionId;
+                return pendingDecision;
+            }
+
+            mClaimed.put(key, ClaimState.JS_OWNED);
+            mLiveJsCount++;
+            return new Decision(
+                    DeliveryMode.LIVE_JS,
+                    mSessionGeneration,
+                    sequence,
+                    true,
+                    "live-foreground"
+            );
+        }
+    }
+
+    /**
+     * Menyelesaikan keputusan yang menunggu eksekusi native.
+     *
+     * Kebijakan kegagalan (tidak dapat menghasilkan duplikasi):
+     *  - EXECUTED   -> NATIVE_EXECUTED; ownership native final, JS tidak pernah menjalankan.
+     *  - SUPPRESSED -> NATIVE_SUPPRESSED; sengaja dibisukan aturan pengguna, bukan kegagalan.
+     *  - NO_EXECUTOR/FAILED -> NATIVE_FALLBACK_JS; ownership pindah ke JS HANYA karena
+     *    nol efek yang berhasil dijalankan, sehingga tidak ada efek yang bisa terduplikasi.
+     *    Setelah JS menjalankannya, ledger JS mencegah pengulangan.
+     */
+    Decision resolveExecution(
+            Decision pending,
+            ExecutionOutcome outcome,
+            String detailReason
+    ) {
+        synchronized (mLock) {
+            if (pending == null || !pending.awaitingNativeExecution) {
+                return pending;
+            }
+            String key = key(pending.sessionId, pending.sequence);
+            if (mClaimed.get(key) != ClaimState.PENDING_NATIVE) {
+                // Klaim sesi ini sudah tidak ada: sesi diganti/diputus di tengah eksekusi,
+                // atau keputusan sudah diselesaikan pihak lain. Jangan pernah melaporkan
+                // NATIVE_EXECUTED untuk efek yang tidak terbukti berjalan; event milik
+                // sesi lama hanya boleh memperbarui tampilan.
+                mReplayOnlyCount++;
+                return new Decision(
+                        DeliveryMode.REPLAY_ONLY,
+                        pending.sessionGeneration,
+                        pending.sequence,
+                        false,
+                        pending.reason + "/superseded"
+                );
+            }
+            String reason = (detailReason == null || detailReason.length() == 0)
+                    ? pending.reason
+                    : pending.reason + "/" + detailReason;
+            switch (outcome) {
+                case EXECUTED:
+                    mClaimed.put(key, ClaimState.NATIVE_EXECUTED);
+                    mNativeExecutedCount++;
+                    return new Decision(
+                            DeliveryMode.NATIVE_EXECUTED,
+                            pending.sessionGeneration,
+                            pending.sequence,
+                            false,
+                            reason
+                    );
+                case SUPPRESSED:
+                    mClaimed.put(key, ClaimState.NATIVE_SUPPRESSED);
+                    mSuppressedCount++;
+                    return new Decision(
+                            DeliveryMode.NATIVE_SUPPRESSED,
+                            pending.sessionGeneration,
+                            pending.sequence,
+                            false,
+                            reason
+                    );
+                case NO_EXECUTOR:
+                case FAILED:
+                default:
+                    mClaimed.put(key, ClaimState.JS_OWED);
+                    mJsFallbackCount++;
+                    return new Decision(
+                            DeliveryMode.NATIVE_FALLBACK_JS,
+                            pending.sessionGeneration,
+                            pending.sequence,
+                            true,
+                            reason
+                    );
+            }
+        }
+    }
+
+    /**
+     * Klasifikasi event replay/histori. SELALU display-only dan tidak pernah
+     * mengklaim side effect, sehingga replay tidak dapat memicu TTS/SFX/aksi Studio.
+     */
+    Decision classifyReplay(long sessionId, long sequence) {
+        synchronized (mLock) {
+            mReplayOnlyCount++;
+            // Replay tetap dihitung sebagai backlog yang sudah dipulihkan untuk tampilan.
+            if (sequence > mDeliveredThrough) {
+                mDeliveredThrough = sequence;
+            }
+            return new Decision(
+                    DeliveryMode.REPLAY_ONLY,
+                    mSessionGeneration,
+                    sequence,
+                    false,
+                    (mSessionId != 0L && sessionId < mSessionId)
+                            ? "replay-stale-session"
+                            : "replay-display-only"
+            );
+        }
+    }
+
+    /** True jika event ini sudah memiliki owner side effect (dalam status apa pun). */
+    boolean isClaimed(long sessionId, long sequence) {
+        synchronized (mLock) {
+            return mClaimed.containsKey(key(sessionId, sequence));
+        }
+    }
+
+    /** True bila JS masih berutang side effect untuk event ini. */
+    boolean isJsOwed(long sessionId, long sequence) {
+        synchronized (mLock) {
+            return mClaimed.get(key(sessionId, sequence)) == ClaimState.JS_OWED;
+        }
+    }
+
+    /** Statistik diagnostik (bukan status playback palsu, murni penghitung internal). */
+    String statsJson() {
+        synchronized (mLock) {
+            return "{\"generation\":" + mSessionGeneration
+                    + ",\"sessionId\":" + mSessionId
+                    + ",\"interactive\":" + mInteractive
+                    + ",\"catchUpPending\":" + mCatchUpPending
+                    + ",\"lastClassifiedSequence\":" + mLastClassifiedSequence
+                    + ",\"deliveredThrough\":" + mDeliveredThrough
+                    + ",\"nativeExecuted\":" + mNativeExecutedCount
+                    + ",\"suppressed\":" + mSuppressedCount
+                    + ",\"jsFallback\":" + mJsFallbackCount
+                    + ",\"replayOnly\":" + mReplayOnlyCount
+                    + ",\"liveJs\":" + mLiveJsCount
+                    + ",\"duplicate\":" + mDuplicateCount
+                    + ",\"stale\":" + mStaleCount
+                    + ",\"ledgerSize\":" + mClaimed.size() + "}";
+        }
+    }
+
+    private static String key(long sessionId, long sequence) {
+        return sessionId + ":" + sequence;
+    }
+}

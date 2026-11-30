@@ -46,6 +46,20 @@ dependencies {
     implementation 'com.github.pedroSG94.RootEncoder:library:2.8.1'
 }
 
+// Security: com.github.pedroSG94.RootEncoder:library:2.8.1 pulls the WHIP module, which
+// brings Bouncy Castle 1.84 transitively. That version is affected by GHSA-9pwp-9qqc-pr26
+// (critical, name-constraints bypass) and GHSA-qp49-qgx5-5m26 (high, ASN.1 nesting guard).
+// Force the patched 1.85 line so the vulnerable classes are not packaged into the APK.
+// 1.85 is the first fixed release for all three artifacts and is binary compatible with
+// the 1.8x API used by the WHIP transport.
+configurations.all {
+    resolutionStrategy {
+        force 'org.bouncycastle:bcprov-jdk15to18:1.85',
+              'org.bouncycastle:bctls-jdk15to18:1.85',
+              'org.bouncycastle:bcpkix-jdk15to18:1.85'
+    }
+}
+
 apply from: 'capacitor.build.gradle'
 
 try {

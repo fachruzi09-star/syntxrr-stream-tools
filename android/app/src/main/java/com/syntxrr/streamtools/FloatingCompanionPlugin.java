@@ -7,6 +7,7 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
+import android.util.Log;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -72,6 +73,144 @@ public class FloatingCompanionPlugin extends Plugin {
     private static volatile WeakReference<FloatingCompanionPlugin> sActivePluginRef;
     private static volatile boolean sTikTokListenerAttached = false;
 
+    private static final String RUNTIME_TAG = "SyntxrrLiveRuntime";
+
+    /**
+     * Jaring pengaman: bila WebView tidak pernah mengonfirmasi catch-up (mis. renderer
+     * macet), event LIVE baru tetap kembali dimiliki JS setelah jendela ini.
+     */
+    private static final long CATCH_UP_GRACE_MS = 4000L;
+
+    private final android.os.Handler mCatchUpHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+
+    /**
+     * Batas percobaan timer catch-up. Timer TIDAK pernah memindahkan ownership: ia hanya
+     * menutup penanda pemulihan, dan itu pun hanya bila backlog sudah selesai
+     * diklasifikasikan. Bila backlog masih berjalan, timer berhenti tanpa mengubah status.
+     */
+    private static final int CATCH_UP_MAX_ATTEMPTS = 30;
+
+    private int mCatchUpAttempts = 0;
+
+    private final Runnable mCatchUpFinish = new Runnable() {
+        @Override
+        public void run() {
+            NativeLiveSideEffectBridge runtime = obtainLiveRuntime();
+            long latestBuffered = sEventBuffer.getLatestSequence();
+            if (runtime.finishCatchUpIfBacklogDrained(latestBuffered)) {
+                Log.i(RUNTIME_TAG, "catch-up backlog drained; recovery window closed");
+                return;
+            }
+            if (mCatchUpAttempts >= CATCH_UP_MAX_ATTEMPTS) {
+                Log.w(RUNTIME_TAG,
+                        "catch-up backlog still incomplete; ownership left unchanged");
+                return;
+            }
+            mCatchUpAttempts++;
+            mCatchUpHandler.postDelayed(this, CATCH_UP_GRACE_MS);
+        }
+    };
+
+    /**
+     * Pemilik tunggal klasifikasi event LIVE (live vs replay vs sudah dieksekusi native).
+     * WebView tidak lagi menjadi penentu apakah sebuah side effect boleh berjalan.
+     */
+    /**
+     * Runtime dimiliki proses (bukan instance plugin) agar rekreasi Activity/renderer
+     * tidak menaikkan generation dan tidak membersihkan ledger dedup. Sesi baru hanya
+     * dimulai secara eksplisit oleh koneksi LIVE baru.
+     */
+    @Nullable
+    private static volatile NativeLiveSideEffectBridge sSharedLiveRuntime;
+
+    /** TTS native khusus side effect background. Dibuat di main thread. */
+    @Nullable
+    private NativeTtsManager mBackgroundTts;
+
+    private float mLastNonZeroMusicVolume = 1.0f;
+
+    @NonNull
+    private NativeLiveSideEffectBridge obtainLiveRuntime() {
+        NativeLiveSideEffectBridge runtime = sSharedLiveRuntime;
+        if (runtime != null) {
+            return runtime;
+        }
+        synchronized (FloatingCompanionPlugin.class) {
+            if (sSharedLiveRuntime == null) {
+                sSharedLiveRuntime = new NativeLiveSideEffectBridge();
+            }
+            return sSharedLiveRuntime;
+        }
+    }
+
+    /**
+     * Dipanggil dari main thread: memasang executor native (TTS + SoundPool) ke runtime.
+     * Tanpa executor, keputusan ownership tetap berjalan namun side effect dilewati.
+     */
+    @NonNull
+    private NativeLiveSideEffectBridge ensureLiveRuntime() {
+        NativeLiveSideEffectBridge runtime = obtainLiveRuntime();
+        synchronized (this) {
+            if (mBackgroundTts == null) {
+                try {
+                    mBackgroundTts = new NativeTtsManager(getContext().getApplicationContext());
+                } catch (Exception err) {
+                    Log.w(RUNTIME_TAG, "TTS native background tidak tersedia: " + err.getMessage());
+                }
+            }
+            runtime.attachExecutors(mBackgroundTts, getSoundPoolManager());
+        }
+        return runtime;
+    }
+
+    private boolean mMusicMuted = false;
+
+    /**
+     * Menjalankan perintah musik HUD langsung pada pemutar native (MediaPlayer),
+     * sehingga kontrol tetap bekerja ketika WebView tidak merespons. Status panel
+     * HUD hanya diperbarui dari snapshot nyata, bukan tebakan optimistis.
+     */
+    private void applyNativeMusicCommand(@Nullable FloatingHudManager hud, @NonNull String action, int value) {
+        NativeMusicPlayer player;
+        try {
+            player = NativeMusicPlayer.getInstance(getContext().getApplicationContext());
+        } catch (Exception err) {
+            Log.w(RUNTIME_TAG, "NativeMusicPlayer tidak tersedia: " + err.getMessage());
+            return;
+        }
+        NativeMusicPlayer.MusicSnapshot before = player.getStatus();
+        switch (action) {
+            case "music.toggle":
+                if (before != null && before.isPlaying) {
+                    player.pause();
+                } else if (before != null && before.trackId != null && before.trackId.length() > 0) {
+                    player.resume();
+                }
+                break;
+            case "music.mute":
+                mMusicMuted = !mMusicMuted;
+                player.setVolume(mMusicMuted ? 0f : mLastNonZeroMusicVolume);
+                break;
+            case "music.volume": {
+                float volume = Math.max(0, Math.min(100, value)) / 100f;
+                if (volume > 0f) {
+                    mLastNonZeroMusicVolume = volume;
+                    mMusicMuted = false;
+                } else {
+                    mMusicMuted = true;
+                }
+                player.setVolume(volume);
+                break;
+            }
+            default:
+                break;
+        }
+        if (hud != null) {
+            hud.applyNativeMusicSnapshot(player.getStatus());
+        }
+    }
+
     private static final TikTokLiveConnector.Listener sSharedTikTokListener =
             new TikTokLiveConnector.Listener() {
                 @Override
@@ -97,11 +236,14 @@ public class FloatingCompanionPlugin extends Plugin {
                         hud.pushNativeTikTokEvent(eventJson);
                     }
 
-                    // 3. Antrekan salinan berurutan ke batch queue plugin aktif (jika ada).
+                    // 3. Klasifikasikan ownership SEKALI di native. Bila WebView tidak
+                    //    interaktif, side effect LIVE dijalankan di sini; JS hanya menampilkan.
                     FloatingCompanionPlugin plugin = getActivePlugin();
-                    if (plugin != null) {
-                        plugin.enqueueTikTokEventForBatch(sequencedEvent);
+                    if (plugin == null) {
+                        return;
                     }
+                    JSONObject ownedEvent = plugin.obtainLiveRuntime().stampLiveEvent(sequencedEvent);
+                    plugin.enqueueTikTokEventForBatch(ownedEvent);
                 }
             };
 
@@ -134,6 +276,11 @@ public class FloatingCompanionPlugin extends Plugin {
             activePlugin.clearPendingTikTokEventBatch();
         }
         sEventBuffer.beginSession();
+        // Koneksi benar-benar berakhir: ini titik eksplisit untuk memulai sesi runtime baru.
+        NativeLiveSideEffectBridge sharedRuntime = sSharedLiveRuntime;
+        if (sharedRuntime != null) {
+            sharedRuntime.beginSession(sEventBuffer.getCurrentSessionId());
+        }
 
         final FloatingHudManager hud;
         final boolean shouldDestroyHud;
@@ -555,21 +702,17 @@ public class FloatingCompanionPlugin extends Plugin {
                         plugin.getSoundPoolManager().playSynthSound(soundId, 1.0f);
                     }
                 } else if ("music.toggle".equals(action)) {
-                    if (currentHud != null) {
-                        currentHud.toggleMusicState();
-                    }
+                    applyNativeMusicCommand(currentHud, "music.toggle", value);
                 } else if ("music.next".equals(action)) {
+                    // Antrean lagu dimiliki JS; HUD hanya boleh menampilkan status menunggu,
+                    // tidak pernah mengklaim pemutaran sebelum konfirmasi native/JS.
                     if (currentHud != null) {
                         currentHud.advanceMusicQueue();
                     }
                 } else if ("music.mute".equals(action)) {
-                    if (currentHud != null) {
-                        currentHud.toggleMusicMute();
-                    }
+                    applyNativeMusicCommand(currentHud, "music.mute", value);
                 } else if ("music.volume".equals(action)) {
-                    if (currentHud != null) {
-                        currentHud.setMusicVolume(value);
-                    }
+                    applyNativeMusicCommand(currentHud, "music.volume", value);
                 } else if ("mixer.sfx".equals(action)) {
                     if (plugin != null) {
                         plugin.getSoundPoolManager().setMasterVolume(value / 100.0f);
@@ -1029,6 +1172,17 @@ public class FloatingCompanionPlugin extends Plugin {
     @Override
     protected void handleOnResume() {
         super.handleOnResume();
+        // WebView kembali interaktif: side effect berikutnya milik JS, backlog background
+        // tetap display-only sehingga chat lama tidak dibacakan ulang.
+        NativeLiveSideEffectBridge runtime = ensureLiveRuntime();
+        // Resume TIDAK memulai sesi baru. Generation dan ledger dedup dipertahankan agar
+        // event yang sama tidak diulang dan event LIVE baru tidak hilang. Episode background
+        // yang nyata tetap tercatat sampai catch-up dikonfirmasi selesai.
+        runtime.adoptSession(sEventBuffer.getCurrentSessionId());
+        runtime.setInteractive(true);
+        mCatchUpAttempts = 0;
+        mCatchUpHandler.removeCallbacks(mCatchUpFinish);
+        mCatchUpHandler.postDelayed(mCatchUpFinish, CATCH_UP_GRACE_MS);
         TikTokLiveConnector connector = getTikTokConnector();
         boolean liveActive = connector.isSessionActive();
         if (!liveActive) {
@@ -1057,6 +1211,9 @@ public class FloatingCompanionPlugin extends Plugin {
     @Override
     protected void handleOnPause() {
         super.handleOnPause();
+        // WebView bisa dibekukan kapan saja setelah ini: native mengambil alih side effect.
+        mCatchUpHandler.removeCallbacks(mCatchUpFinish);
+        obtainLiveRuntime().setInteractive(false);
         TikTokLiveConnector connector = getTikTokConnector();
         boolean liveActive = connector.isSessionActive();
         // Jangan ubah status ke "Status terakhir" hanya karena onPause jika koneksi
@@ -1068,6 +1225,8 @@ public class FloatingCompanionPlugin extends Plugin {
         FloatingHudManager hud = getSharedHudManagerIfCreated();
         if (hud != null) {
             hud.renderLastKnownModel(!liveActive);
+            hud.applyNativeMusicSnapshot(
+                    NativeMusicPlayer.getInstance(getContext().getApplicationContext()).getStatus());
         }
     }
 
@@ -1321,9 +1480,8 @@ public class FloatingCompanionPlugin extends Plugin {
 
         clearPendingTikTokEventBatch();
         sEventBuffer.beginSession();
-
-        JSObject ret = new JSObject();
-        ret.put("accepted", true);
+        // Koneksi LIVE baru: sesi runtime dimulai eksplisit di sini (bukan saat resume).
+        obtainLiveRuntime().beginSession(sEventBuffer.getCurrentSessionId());
         ret.put("status", toJsObject(connector.getStateSnapshot()));
         call.resolve(ret);
     }
@@ -1338,8 +1496,8 @@ public class FloatingCompanionPlugin extends Plugin {
         }
         clearPendingTikTokEventBatch();
         sEventBuffer.beginSession();
-
-        FloatingHudManager hud = getSharedHudManagerIfCreated();
+        // Disconnect menutup sesi runtime: generation naik dan ledger dedup dibersihkan.
+        obtainLiveRuntime().beginSession(sEventBuffer.getCurrentSessionId());
         if (hud != null) {
             hud.clearNativeTikTokSession(true);
         }
@@ -1367,6 +1525,84 @@ public class FloatingCompanionPlugin extends Plugin {
         call.resolve(toJsObject(snapshot.toJsonObject()));
     }
 
+    // =========================================================================
+    // BACKGROUND RUNTIME OWNERSHIP
+    // =========================================================================
+
+    /**
+     * Mengatur side effect native yang harus tetap berjalan ketika WebView beku.
+     */
+    @PluginMethod
+    public void configureBackgroundRuntime(PluginCall call) {
+        NativeLiveSideEffectBridge runtime = ensureLiveRuntime();
+        JSONObject rules = call.getObject("rules");
+        if (rules != null) {
+            runtime.setRules(rules);
+        }
+        // Konfigurasi ulang BUKAN sesi baru: generation dan ledger dedup dipertahankan.
+        runtime.adoptSession(sEventBuffer.getCurrentSessionId());
+        JSObject ret = new JSObject();
+        ret.put("applied", true);
+        ret.put("sessionGeneration", runtime.getSessionGeneration());
+        call.resolve(ret);
+    }
+
+    /**
+     * Diagnostik ownership runtime: generation, mode, dan jumlah side effect native.
+     */
+    /**
+     * Konfirmasi dari JS bahwa tampilan/histori backlog sudah dipulihkan. Setelah ini
+     * event LIVE baru kembali dijalankan JS; backlog tidak pernah diulang.
+     */
+    @PluginMethod
+    public void finishBackgroundCatchUp(PluginCall call) {
+        NativeLiveSideEffectBridge runtime = obtainLiveRuntime();
+        // Konfirmasi JS hanya menutup catch-up bila seluruh backlog benar-benar sudah
+        // diserahkan (live atau replay). Konfirmasi basi tidak boleh menutup backlog yang
+        // masih tertahan, dan timer tidak dipakai sebagai bukti backlog selesai.
+        long latestBuffered = sEventBuffer.getLatestSequence();
+        // Cursor yang dilaporkan JS diutamakan bila lebih maju: konfirmasi hanya sah untuk
+        // backlog yang benar-benar sudah diserahkan ke tampilan.
+        Integer reported = call.getInt("latestBufferedSequence");
+        if (reported != null && reported > 0 && reported > latestBuffered) {
+            latestBuffered = reported;
+        }
+        boolean closed = runtime.finishCatchUpIfBacklogDrained(latestBuffered);
+        if (closed) {
+            mCatchUpHandler.removeCallbacks(mCatchUpFinish);
+        }
+        JSObject ret = new JSObject();
+        ret.put("closed", closed);
+        ret.put("catchUpPending", runtime.isCatchUpPending());
+        ret.put("deliveredThrough", runtime.getDeliveredThrough());
+        ret.put("latestBufferedSequence", latestBuffered);
+        ret.put("generation", runtime.getSessionGeneration());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getBackgroundRuntimeStats(PluginCall call) {
+        NativeLiveSideEffectBridge runtime = obtainLiveRuntime();
+        JSObject ret = new JSObject();
+        ret.put("interactive", runtime.isInteractive());
+        ret.put("sessionGeneration", runtime.getSessionGeneration());
+        ret.put("stats", toJsObject(runtimeStatsObject(runtime)));
+        call.resolve(ret);
+    }
+
+    /**
+     * runtimeStatsJson() mengembalikan String agar runtime bebas dependensi JSON;
+     * plugin mengubahnya menjadi objek sebelum dikirim ke JS.
+     */
+    @NonNull
+    private static JSONObject runtimeStatsObject(@NonNull NativeLiveSideEffectBridge runtime) {
+        try {
+            return new JSONObject(runtime.runtimeStatsJson());
+        } catch (JSONException err) {
+            return new JSONObject();
+        }
+    }
+
     @Override
     protected void handleOnDestroy() {
         clearPendingTikTokEventBatch();
@@ -1387,7 +1623,7 @@ public class FloatingCompanionPlugin extends Plugin {
                 connector.disconnect("Plugin dihancurkan tanpa CompanionService.");
             }
             sEventBuffer.beginSession();
-            final FloatingHudManager hudToDestroy;
+            obtainLiveRuntime().beginSession(sEventBuffer.getCurrentSessionId());
             synchronized (sSharedLock) {
                 sTikTokListenerAttached = false;
                 hudToDestroy = sSharedHudManager;
@@ -1412,6 +1648,20 @@ public class FloatingCompanionPlugin extends Plugin {
         if (mSoundPoolManager != null) {
             mSoundPoolManager.release();
             mSoundPoolManager = null;
+        }
+        synchronized (this) {
+            if (mBackgroundTts != null) {
+                mBackgroundTts.shutdown();
+                mBackgroundTts = null;
+            }
+            // Runtime dimiliki proses: JANGAN di-null agar generation dan ledger dedup
+            // bertahan saat Activity/renderer dibuat ulang. Executor dilepas karena milik
+            // instance plugin ini; event yang tiba sebelum executor dipasang ulang akan
+            // jatuh ke NATIVE_FALLBACK_JS sehingga JS memegang kewajiban side effect.
+            NativeLiveSideEffectBridge sharedRuntime = sSharedLiveRuntime;
+            if (sharedRuntime != null) {
+                sharedRuntime.detachExecutors();
+            }
         }
         super.handleOnDestroy();
     }

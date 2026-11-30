@@ -7,6 +7,11 @@ melengkapinya. Jangan pernah menyebut hasil ini sebagai "scan bersih" atau "depe
 
 Diperbarui pada branch `appjet` pada commit `7011f45` (setelah perbaikan kontinuitas data Floating HUD).
 
+Bagian 7 menambahkan bukti revisi 25 di branch `appjet-v2`: pemindaian npm terbaru dan verifikasi
+advisory langsung terhadap koordinat Maven yang di-pin. Bagian 7.8 menambahkan bukti revisi 26
+(pemindaian npm ulang tanpa perubahan file dependency) dan menyatakan ulang celah cakupan Maven
+beserta kapabilitas yang tidak tersedia.
+
 ## 1. Yang sudah diperiksa (npm / JavaScript)
 
 | Item | Nilai |
@@ -136,3 +141,195 @@ tidak boleh mengutip angka advisory Maven seolah-olah baru diverifikasi.
   diverifikasi oleh scanner.
 - Scan hanya mencakup paket yang dilaporkan dan snapshot advisory pada saat pemindaian; itu bukan
   bukti keamanan seluruh aplikasi.
+
+## 7. Revisi 25 (`appjet-v2`) — bukti pin Bouncy Castle dan celah yang tersisa
+
+### 7.1 Hasil pemindaian npm terbaru
+
+| Item | Nilai |
+|---|---|
+| Scanner | OSV-Scanner 2.7.0 (policy `workspace-dependencies-v1`) |
+| Paket diperiksa | 357 |
+| Temuan | 0 (0 blocking, 0 high/critical) |
+| Status | `incomplete` |
+| Bukti | job `71782835d8cb3958fcd636f129a40794`, revisi 19, `package.json`/`bun.lock` tidak berubah |
+
+Status tetap `incomplete` karena satu-satunya penyebabnya adalah cakupan Maven/Gradle, bukan temuan
+npm. Mengulang perintah yang sama tidak akan mengubah status.
+
+### 7.2 Kemampuan yang benar-benar tidak tersedia (bukan sekadar belum dicoba)
+
+Diperiksa langsung di workspace pada revisi 25:
+
+1. `ANDROID_HOME` dan `ANDROID_SDK_ROOT` kosong, dan tidak ada direktori Android SDK.
+2. Tidak ada binary `gradle` di PATH dan tidak ada cache `~/.gradle`.
+3. `android/gradlew` + `android/gradle/wrapper/gradle-wrapper.properties` ada, tetapi menjalankan
+   `:app` tetap memerlukan Android SDK untuk mengonfigurasi `com.android.application`.
+4. Scanner layanan hanya membaca file dependency ter-resolve; `android/build.gradle` dan
+   `android/app/build.gradle` bukan file ter-resolve, sehingga keduanya dilaporkan sebagai
+   "No resolved dependency file".
+5. Menambahkan lockfile Gradle berarti mengubah konfigurasi build, yang dilarang oleh brief revisi
+   ini, jadi tidak dilakukan.
+
+Konsekuensi: graf Maven transitif penuh (termasuk transitive `com.github.pedroSG94.RootEncoder`,
+AndroidX/Capacitor, dan `androidTestUtil`) **tidak diverifikasi oleh scanner** pada revisi ini.
+
+### 7.3 Verifikasi advisory langsung pada koordinat yang di-pin
+
+Satu permintaan `POST https://api.osv.dev/v1/querybatch` (Maven, snapshot saat query) untuk
+koordinat yang benar-benar di-force/dipakai build:
+
+| Koordinat | Versi | Advisory |
+|---|---|---|
+| `org.bouncycastle:bcprov-jdk15to18` | 1.85 | 0 |
+| `org.bouncycastle:bctls-jdk15to18` | 1.85 | 0 |
+| `org.bouncycastle:bcpkix-jdk15to18` | 1.85 | 0 |
+| `org.bouncycastle:bcprov-jdk18on` | 1.85 | 0 |
+| `org.bouncycastle:bcpkix-jdk18on` | 1.85 | 0 |
+| `org.bouncycastle:bcutil-jdk18on` | 1.85 | 0 |
+| `org.jdom:jdom2` | 2.0.6.1 | 0 |
+| `io.netty:netty-handler` | 4.1.137.Final | 0 |
+| `org.bouncycastle:bcprov-jdk18on` (pembanding, versi lama) | 1.79 | 5: `GHSA-574f-3g2m-x479`, `GHSA-9pwp-9qqc-pr26`, `GHSA-c3fc-8qff-9hwx`, `GHSA-p93r-85wp-75v3`, `GHSA-qp49-qgx5-5m26` |
+
+Kesimpulan yang boleh diklaim: pin 1.85 **terjustifikasi** — versi yang ditarik transitif (1.79)
+tercatat memiliki 5 advisory pada snapshot OSV, sedangkan seluruh artefak 1.85 yang di-force tidak
+memiliki advisory pada snapshot yang sama. `android/app/build.gradle` juga mencatat dua advisory
+(`GHSA-9pwp-9qqc-pr26`, `GHSA-qp49-qgx5-5m26`) yang cocok dengan hasil ini.
+
+Batas bukti ini — jangan dilebih-lebihkan:
+
+- Ini bukti **tingkat versi** untuk koordinat yang di-query, bukan hasil resolusi graf Gradle.
+- Snapshot OSV bersifat point-in-time; advisory baru setelah query tidak tercakup.
+- Ini tidak membuktikan alert Dependabot sudah tertutup; penutupan hanya terbukti setelah GitHub
+  memindai ulang dependency graph.
+- Artifact `com.github.pedroSG94.RootEncoder:library` tidak di-query ulang pada revisi ini; versi
+  `2.8.1` tetap seperti yang dideklarasikan, dan transitifnya termasuk yang belum terverifikasi.
+
+### 7.4 Dependency langsung yang dideklarasikan (bukti tingkat versi, revisi 21)
+
+Satu `POST https://api.osv.dev/v1/querybatch` (Maven) untuk seluruh koordinat yang benar-benar
+dideklarasikan di `android/app/build.gradle`, `android/variables.gradle`, dan `android/build.gradle`:
+
+| Koordinat | Versi | Advisory |
+|---|---|---|
+| `androidx.appcompat:appcompat` | 1.7.1 | 0 |
+| `androidx.coordinatorlayout:coordinatorlayout` | 1.3.0 | 0 |
+| `androidx.core:core-splashscreen` | 1.2.0 | 0 |
+| `androidx.core:core` | 1.17.0 | 0 |
+| `androidx.activity:activity` | 1.11.0 | 0 |
+| `androidx.fragment:fragment` | 1.8.9 | 0 |
+| `androidx.webkit:webkit` | 1.14.0 | 0 |
+| `com.github.pedroSG94.RootEncoder:library` | 2.8.1 | 0 |
+| `junit:junit` | 4.13.2 | 0 |
+| `org.json:json` | 20240303 | **1: `GHSA-ghc9-756g-vrcv`** |
+| `androidx.test.ext:junit` | 1.3.0 | 0 |
+| `androidx.test.espresso:espresso-core` | 3.7.0 | 0 |
+| `com.android.tools.build:gradle` | 8.13.0 | 0 |
+| `com.google.gms:google-services` | 4.4.4 | 0 |
+| `org.apache.cordova:framework` | 14.0.1 | 0 |
+
+### 7.5 Temuan terbuka: `org.json:json` 20240303
+
+- Advisory `GHSA-ghc9-756g-vrcv` / `CVE-2026-59171` — "JSONTokener Has Unbounded Numeric String
+  Resource-Exhaustion DoS", `CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:H` (dampak ketersediaan tinggi).
+- Versi fixed menurut OSV: `20260719`.
+- Deklarasi di `android/app/build.gradle`: `testImplementation 'org.json:json:20240303'` — **scope test
+  saja**, tidak dipaketkan ke APK; kode runtime memakai `org.json` dari framework Android.
+- **Tidak diubah pada revisi ini.** Alasan: brief melarang perubahan dependency kecuali benar-benar
+  diperlukan, dan versi baru tidak dapat diverifikasi di sini karena kompilasi/tes Android tidak
+  tersedia. Rekomendasi konkret: naikkan ke `20260719` pada perubahan berikutnya yang dapat
+  diverifikasi di CI.
+
+### 7.6 Kemampuan eksternal yang tetap tidak tersedia (diperiksa langsung, revisi 21)
+
+1. Tidak ada Android SDK (`ANDROID_HOME`/`ANDROID_SDK_ROOT` kosong), tidak ada binary/distribusi
+   `gradle`, dan tidak ada cache `~/.gradle` → graf Gradle tidak dapat di-resolve di sandbox.
+2. Tidak ada jalur terautentikasi ke GitHub: `gh auth status` melaporkan belum login, dan
+   `GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_PAT`, `DEPENDENCY_GRAPH_TOKEN` tidak ada di environment.
+   Toolset GitHub platform hanya menyediakan operasi branch/PR/refresh token, bukan endpoint
+   Dependency Graph/SBOM.
+3. Rekonstruksi graf lewat Maven di `/tmp` dicoba dan gagal: `androidx.test.ext:junit`,
+   `espresso-core`, dan `androidx.lifecycle:*` hanya tersedia sebagai AAR/version-range yang tidak
+   diterima resolusi Maven, dan `RootEncoder` dari JitPack tidak terambil. Hasilnya **tidak dipakai
+   sebagai bukti**.
+
+Konsekuensi yang harus dinyatakan apa adanya: graf transitif penuh (termasuk transitif RootEncoder,
+Capacitor/AndroidX, dan `androidTestUtil`) dan status alert Dependabot **belum terbukti**. Status
+keseluruhan tetap `incomplete`, bukan "aman".
+
+### 7.8 Revisi 26 (`appjet-v2`) — bukti pemindaian terbaru dan celah yang tetap terbuka
+
+| Item | Nilai |
+|---|---|
+| Scanner | OSV-Scanner 2.7.0 (policy `workspace-dependencies-v1`) |
+| Paket diperiksa | 357 (ekosistem npm) |
+| Temuan | 0 (0 blocking, 0 high/critical) |
+| Status | `incomplete` |
+| Bukti | check `b711a6fc`, revisi 17, `package.json`/`bun.lock` tidak berubah sejak revisi 19 |
+
+Peringatan yang dilaporkan scanner, apa adanya:
+
+- `No resolved dependency file for android/app/build.gradle.`
+- `No resolved dependency file for android/build.gradle.`
+
+Artinya: nol temuan di atas hanya berlaku untuk 357 paket npm. Graf Maven/Gradle **tidak diperiksa**
+pada revisi 26, sehingga status `incomplete` tetap benar dan hasil ini tidak boleh disebut "scan bersih".
+
+Kapabilitas yang hilang (dinyatakan eksplisit, bukan sekadar belum dicoba):
+
+1. **Resolusi graf Gradle.** Tidak ada Android SDK (`ANDROID_HOME`/`ANDROID_SDK_ROOT` kosong), tidak ada
+   binary/distribusi `gradle`, dan tidak ada cache `~/.gradle`, sehingga `com.android.application`
+   tidak dapat dikonfigurasi dan scanner tidak pernah menerima graph Maven ter-resolve.
+2. **Pembacaan hasil Dependency Graph/Dependabot.** Tidak ada jalur terautentikasi GitHub di workspace
+   (`gh auth status` belum login; tidak ada token dependency graph), sehingga status alert Maven tidak
+   dapat dikutip dari sini. Pencarian kredensial tidak diizinkan.
+3. **Rekonstruksi graf lewat Maven.** Sudah dicoba dan gagal (AAR/version-range AndroidX, `RootEncoder`
+   dari JitPack); hasilnya tidak dipakai sebagai bukti.
+
+Yang **boleh** diklaim dari revisi 26: 357 paket npm diperiksa dengan 0 temuan, dan seluruh 15
+koordinat Maven yang dideklarasikan pernah diverifikasi tingkat versi (7.4), dengan satu temuan
+terbuka `org.json:json` 20240303 (`GHSA-ghc9-756g-vrcv`, fixed `20260719`, scope `testImplementation`).
+
+Prasyarat eksternal untuk menutup celah ini: jalankan job `dependency-submission` (sudah ada di
+`.github/workflows/android.yml`) di lingkungan ber-SDK, lalu teruskan hasil scan/alert Maven ke sini.
+Mengubah workflow atau menambah lockfile Gradle tidak dilakukan karena dilarang oleh brief revisi ini.
+
+### 7.7 Prasyarat untuk melengkapi
+
+1. Build/resolusi Gradle di lingkungan dengan Android SDK, lalu submit graph Maven (job
+   `dependency-submission` di `.github/workflows/android.yml` sudah ada) agar scanner/Dependabot
+   memindai graf nyata.
+2. Akses baca ke Dependabot alerts (token GitHub) untuk mengutip status alert Maven secara langsung.
+3. Setelah kedua hal di atas, ulangi pemindaian dan ganti status `incomplete` hanya bila cakupan
+   Maven benar-benar terbaca.
+4. Naikkan `org.json:json` ke `20260719` bersamaan dengan itu, agar temuan 7.5 tertutup dengan
+   verifikasi CI yang nyata.
+
+### 7.9 Mode B engine finalization (`appjet-v2`) — bukti scan terbaru dan status celah
+
+| Item | Nilai |
+|---|---|
+| Scanner | OSV-Scanner 2.7.0 (policy `workspace-dependencies-v1`) |
+| Paket diperiksa | 357 (ekosistem npm) |
+| Temuan | 0 (0 blocking, 0 high/critical) |
+| Status | `incomplete` |
+| Bukti | job `4c3ab2074cb30d8f03223637def60206`, revisi 3 |
+
+Peringatan yang dilaporkan scanner, apa adanya:
+
+- `No resolved dependency file for android/app/build.gradle.`
+- `No resolved dependency file for android/build.gradle.`
+
+Revisi Mode B hanya menyentuh Java native (`ModeBStartRequestPolicy.java`, `ModeBStreamService.java`)
+dan satu tes Java. Tidak ada `package.json`, lockfile, `build.gradle`, atau workflow yang berubah,
+sehingga cakupan scan tidak berubah dan pemindaian **tidak** diulang. Analisis kapabilitas yang
+hilang tidak berubah dari 7.6 dan prasyarat penutupnya tidak berubah dari 7.7.
+
+Satu bukti tambahan yang baru diverifikasi: `maven-metadata.xml` resmi `org/json/json` di
+`repo1.maven.org` mencantumkan versi `20260719` **dan** `20260814`. Artinya versi fixed untuk
+`GHSA-ghc9-756g-vrcv` (7.5) benar-benar sudah dipublikasikan dan dapat diambil build, sehingga
+langkah 4 di atas bersifat konkret dan dapat dijalankan. Batas bukti: ini bukti **ketersediaan
+artefak**, bukan bukti kompatibilitas build maupun bukti bahwa alert Dependabot sudah tertutup.
+
+Status keseluruhan dokumen ini tetap **INCOMPLETE**. Hasil npm di atas tidak boleh disebut
+"scan bersih".

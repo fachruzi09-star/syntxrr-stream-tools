@@ -18,6 +18,12 @@ import type {
   TikTokRoomStatus,
   TikTokTransportMode,
 } from '../types';
+import type { NativeDeliveryMode } from './liveEventOwnership';
+import {
+  buildBackgroundRuntimeRules,
+  type BackgroundRuntimeConfigInput,
+  type BackgroundRuntimeRules,
+} from './backgroundRuntimeConfig';
 
 export interface OverlayPermissionResult {
   granted: boolean;
@@ -194,6 +200,11 @@ export interface NativeTikTokRawEventPayload {
   method: string;
   nativeSequence?: number;
   nativeSessionId?: number;
+  /** Keputusan ownership dari native runtime: live | native_executed | replay. */
+  nativeDeliveryMode?: NativeDeliveryMode;
+  /** True bila native sudah menjalankan side effect event ini (TTS/SFX). */
+  nativeSideEffectApplied?: boolean;
+  nativeRuntimeGeneration?: number;
   msgId?: string;
   createTime?: number;
   userId?: string;
@@ -917,6 +928,166 @@ function isValidNativeTikTokRawEvent(value: unknown): value is NativeTikTokRawEv
   return true;
 }
 
+export interface BackgroundCatchUpResult {
+  /** True bila konfirmasi benar-benar dikirim ke native. */
+  requested: boolean;
+  /** True bila catch-up ditutup oleh konfirmasi ini (backlog benar-benar selesai). */
+  closed: boolean;
+  catchUpPending: boolean;
+  deliveredThrough: number;
+  latestBufferedSequence: number | null;
+  generation: number | null;
+}
+
+/**
+ * Mengonfirmasi ke native bahwa backlog tampilan sudah selesai diproses.
+ *
+ * Revisi 26: konfirmasi membawa cursor pengiriman, dan native hanya menutup catch-up bila
+ * cursor tersebut sudah mencapai sequence terakhir di buffer. Timer/grace tidak dipakai
+ * sebagai bukti backlog selesai.
+ */
+export async function finishBackgroundCatchUp(
+  latestBufferedSequence?: number
+): Promise<BackgroundCatchUpResult> {
+  const requestedSequence =
+    typeof latestBufferedSequence === 'number' && Number.isFinite(latestBufferedSequence)
+      ? Math.max(0, Math.trunc(latestBufferedSequence))
+      : null;
+  const skipped: BackgroundCatchUpResult = {
+    requested: false,
+    closed: false,
+    catchUpPending: false,
+    deliveredThrough: 0,
+    latestBufferedSequence: requestedSequence,
+    generation: null,
+  };
+  if (!isNativeAndroid()) {
+    return skipped;
+  }
+  try {
+    const plugin = FloatingCompanion as unknown as {
+      finishBackgroundCatchUp?: (options?: {
+        latestBufferedSequence?: number;
+      }) => Promise<unknown>;
+    };
+    if (typeof plugin.finishBackgroundCatchUp !== 'function') {
+      return skipped;
+    }
+    const raw = await plugin.finishBackgroundCatchUp(
+      requestedSequence === null ? undefined : { latestBufferedSequence: requestedSequence }
+    );
+    const result = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+    return {
+      requested: true,
+      closed: result.closed === true,
+      catchUpPending: result.catchUpPending === true,
+      deliveredThrough:
+        typeof result.deliveredThrough === 'number' && Number.isFinite(result.deliveredThrough)
+          ? Math.max(0, Math.trunc(result.deliveredThrough))
+          : 0,
+      latestBufferedSequence:
+        typeof result.latestBufferedSequence === 'number' && Number.isFinite(result.latestBufferedSequence)
+          ? Math.max(0, Math.trunc(result.latestBufferedSequence))
+          : requestedSequence,
+      generation:
+        typeof result.generation === 'number' && Number.isFinite(result.generation)
+          ? Math.trunc(result.generation)
+          : null,
+    };
+  } catch (error: any) {
+    console.warn('Gagal mengonfirmasi catch-up background ke native:', error);
+    return skipped;
+  }
+}
+
+export interface BackgroundRuntimeConfigResult {
+  applied: boolean;
+  sessionGeneration: number;
+}
+
+export interface BackgroundRuntimeStatsResult {
+  interactive: boolean;
+  sessionGeneration: number;
+  stats: Record<string, unknown>;
+}
+
+/**
+ * Mengirim aturan native (TTS/SFX) ke runtime background.
+ *
+ * Konfigurasi ulang BUKAN sesi baru: plugin memakai adoptSession sehingga
+ * generation dan ledger dedup tetap dipertahankan.
+ */
+export async function configureBackgroundRuntime(
+  rules: BackgroundRuntimeRules
+): Promise<BackgroundRuntimeConfigResult | null> {
+  if (!isNativeAndroid()) {
+    return null;
+  }
+  try {
+    const plugin = FloatingCompanion as unknown as {
+      configureBackgroundRuntime?: (options: { rules: BackgroundRuntimeRules }) => Promise<unknown>;
+    };
+    if (typeof plugin.configureBackgroundRuntime !== 'function') {
+      return null;
+    }
+    const raw = (await plugin.configureBackgroundRuntime({ rules })) as Record<string, unknown> | null;
+    if (!raw || typeof raw !== 'object') {
+      return null;
+    }
+    return {
+      applied: raw.applied === true,
+      sessionGeneration:
+        typeof raw.sessionGeneration === 'number' && Number.isFinite(raw.sessionGeneration)
+          ? raw.sessionGeneration
+          : 0,
+    };
+  } catch (error: any) {
+    console.warn('Gagal mengirim konfigurasi background runtime ke native:', error);
+    return null;
+  }
+}
+
+/** Diagnostik ownership runtime native; null bila bukan Android atau plugin gagal. */
+export async function getBackgroundRuntimeStats(): Promise<BackgroundRuntimeStatsResult | null> {
+  if (!isNativeAndroid()) {
+    return null;
+  }
+  try {
+    const plugin = FloatingCompanion as unknown as {
+      getBackgroundRuntimeStats?: () => Promise<unknown>;
+    };
+    if (typeof plugin.getBackgroundRuntimeStats !== 'function') {
+      return null;
+    }
+    const raw = (await plugin.getBackgroundRuntimeStats()) as Record<string, unknown> | null;
+    if (!raw || typeof raw !== 'object') {
+      return null;
+    }
+    const stats = raw.stats;
+    return {
+      interactive: raw.interactive === true,
+      sessionGeneration:
+        typeof raw.sessionGeneration === 'number' && Number.isFinite(raw.sessionGeneration)
+          ? raw.sessionGeneration
+          : 0,
+      stats:
+        stats && typeof stats === 'object' && !Array.isArray(stats)
+          ? (stats as Record<string, unknown>)
+          : {},
+    };
+  } catch (error: any) {
+    console.warn('Gagal membaca statistik background runtime:', error);
+    return null;
+  }
+}
+
+/** Memetakan pengaturan aplikasi nyata lalu menerapkannya ke runtime native. */
+export async function applyBackgroundRuntimeSettings(
+  input: BackgroundRuntimeConfigInput
+): Promise<BackgroundRuntimeConfigResult | null> {
+  return configureBackgroundRuntime(buildBackgroundRuntimeRules(input));
+}
+
 export async function getTikTokLiveEventsSinceNative(options?: {
   sessionId?: number;
   afterSequence?: number;
@@ -937,7 +1108,7 @@ export async function getTikTokLiveEventsSinceNative(options?: {
     }
     const rawEvents = Array.isArray(raw.events) ? raw.events : [];
     const validEvents = rawEvents.filter(isValidNativeTikTokRawEvent);
-    return {
+    const snapshot: NativeTikTokReplaySnapshot = {
       sessionId: typeof raw.sessionId === 'number' && Number.isFinite(raw.sessionId) ? raw.sessionId : 0,
       events: validEvents,
       oldestSequence:
@@ -950,6 +1121,13 @@ export async function getTikTokLiveEventsSinceNative(options?: {
       hasMore: !!raw.hasMore,
       sessionChanged: !!raw.sessionChanged,
     };
+    if (!snapshot.hasMore) {
+      // Replay habis: tampilan/histori backlog sudah dipulihkan. Konfirmasi membawa
+      // cursor sequence terakhir sehingga native hanya menutup catch-up bila backlog
+      // benar-benar sudah diserahkan (bukan karena timer).
+      void finishBackgroundCatchUp(snapshot.latestSequence);
+    }
+    return snapshot;
   } catch (error: any) {
     console.warn('Gagal mengambil replay buffer tiktokLiveEventsSince:', error);
     return null;
