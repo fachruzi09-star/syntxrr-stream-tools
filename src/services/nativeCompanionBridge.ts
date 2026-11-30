@@ -928,22 +928,75 @@ function isValidNativeTikTokRawEvent(value: unknown): value is NativeTikTokRawEv
   return true;
 }
 
-export async function finishBackgroundCatchUp(): Promise<boolean> {
+export interface BackgroundCatchUpResult {
+  /** True bila konfirmasi benar-benar dikirim ke native. */
+  requested: boolean;
+  /** True bila catch-up ditutup oleh konfirmasi ini (backlog benar-benar selesai). */
+  closed: boolean;
+  catchUpPending: boolean;
+  deliveredThrough: number;
+  latestBufferedSequence: number | null;
+  generation: number | null;
+}
+
+/**
+ * Mengonfirmasi ke native bahwa backlog tampilan sudah selesai diproses.
+ *
+ * Revisi 26: konfirmasi membawa cursor pengiriman, dan native hanya menutup catch-up bila
+ * cursor tersebut sudah mencapai sequence terakhir di buffer. Timer/grace tidak dipakai
+ * sebagai bukti backlog selesai.
+ */
+export async function finishBackgroundCatchUp(
+  latestBufferedSequence?: number
+): Promise<BackgroundCatchUpResult> {
+  const requestedSequence =
+    typeof latestBufferedSequence === 'number' && Number.isFinite(latestBufferedSequence)
+      ? Math.max(0, Math.trunc(latestBufferedSequence))
+      : null;
+  const skipped: BackgroundCatchUpResult = {
+    requested: false,
+    closed: false,
+    catchUpPending: false,
+    deliveredThrough: 0,
+    latestBufferedSequence: requestedSequence,
+    generation: null,
+  };
   if (!isNativeAndroid()) {
-    return false;
+    return skipped;
   }
   try {
     const plugin = FloatingCompanion as unknown as {
-      finishBackgroundCatchUp?: () => Promise<unknown>;
+      finishBackgroundCatchUp?: (options?: {
+        latestBufferedSequence?: number;
+      }) => Promise<unknown>;
     };
     if (typeof plugin.finishBackgroundCatchUp !== 'function') {
-      return false;
+      return skipped;
     }
-    await plugin.finishBackgroundCatchUp();
-    return true;
+    const raw = await plugin.finishBackgroundCatchUp(
+      requestedSequence === null ? undefined : { latestBufferedSequence: requestedSequence }
+    );
+    const result = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+    return {
+      requested: true,
+      closed: result.closed === true,
+      catchUpPending: result.catchUpPending === true,
+      deliveredThrough:
+        typeof result.deliveredThrough === 'number' && Number.isFinite(result.deliveredThrough)
+          ? Math.max(0, Math.trunc(result.deliveredThrough))
+          : 0,
+      latestBufferedSequence:
+        typeof result.latestBufferedSequence === 'number' && Number.isFinite(result.latestBufferedSequence)
+          ? Math.max(0, Math.trunc(result.latestBufferedSequence))
+          : requestedSequence,
+      generation:
+        typeof result.generation === 'number' && Number.isFinite(result.generation)
+          ? Math.trunc(result.generation)
+          : null,
+    };
   } catch (error: any) {
     console.warn('Gagal mengonfirmasi catch-up background ke native:', error);
-    return false;
+    return skipped;
   }
 }
 
@@ -1069,9 +1122,10 @@ export async function getTikTokLiveEventsSinceNative(options?: {
       sessionChanged: !!raw.sessionChanged,
     };
     if (!snapshot.hasMore) {
-      // Replay habis: tampilan/histori backlog sudah dipulihkan, jadi event LIVE baru
-      // kembali dimiliki JS. Backlog yang sudah lewat tidak pernah diulang sebagai side effect.
-      void finishBackgroundCatchUp();
+      // Replay habis: tampilan/histori backlog sudah dipulihkan. Konfirmasi membawa
+      // cursor sequence terakhir sehingga native hanya menutup catch-up bila backlog
+      // benar-benar sudah diserahkan (bukan karena timer).
+      void finishBackgroundCatchUp(snapshot.latestSequence);
     }
     return snapshot;
   } catch (error: any) {

@@ -1416,7 +1416,11 @@ export class TikTokLiveConnector {
       return false;
     }
     try {
-      const ownership = this.liveOwnership.classifyLive(readNativeDeliveryStamp(raw));
+      const stamp = readNativeDeliveryStamp(raw);
+      const ownership = this.liveOwnership.classifyLive(stamp);
+      // Event ini sudah diproses (termasuk bila side effect dimiliki native): catat progres
+      // pengiriman agar catch-up hanya ditutup setelah backlog benar-benar diserahkan.
+      this.liveOwnership.noteDelivered(stamp.sessionId, stamp.sequence);
       const outcome = this.normalizer.normalize(raw);
       if (outcome.ignoredReason === 'invalid_payload' || outcome.ignoredReason === 'missing_method') {
         return false;
@@ -1455,6 +1459,10 @@ export class TikTokLiveConnector {
           ...outcome.event,
           sideEffectsAllowed: ownership.runSideEffects,
           displayOnly: ownership.displayOnly,
+          ttsAllowed: ownership.ttsAllowed,
+          sfxAllowed: ownership.sfxAllowed,
+          nativeTtsStatus: stamp.ttsStatus,
+          nativeSfxStatus: stamp.sfxStatus,
           nativeDeliveryMode: ownership.mode,
         });
       }
@@ -1473,16 +1481,22 @@ export class TikTokLiveConnector {
       return false;
     }
     try {
+      const stamp = readNativeDeliveryStamp(raw);
+      // Backlog dicatat sebagai terkirim SEBELUM normalisasi: replay yang gagal diproses
+      // tidak boleh menahan event LIVE berikutnya (catch-up tidak menunggu replay rusak).
+      this.liveOwnership.noteDelivered(stamp.sessionId, stamp.sequence);
       const outcome = this.replayNormalizer.normalize(raw);
       if (outcome.ignoredReason === 'invalid_payload' || outcome.ignoredReason === 'missing_method') {
         return false;
       }
       if (outcome.event) {
-        const replayOwnership = this.liveOwnership.classifyReplay(readNativeDeliveryStamp(raw));
+        const replayOwnership = this.liveOwnership.classifyReplay(stamp);
         this.replayToBus({
           ...outcome.event,
           sideEffectsAllowed: false,
           displayOnly: true,
+          ttsAllowed: false,
+          sfxAllowed: false,
           nativeDeliveryMode: replayOwnership.mode,
         });
         this.replayDiagnostics.replayedEventCount++;
