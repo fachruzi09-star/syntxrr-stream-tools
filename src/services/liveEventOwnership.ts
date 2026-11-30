@@ -351,6 +351,11 @@ export class LiveEventOwnership {
       this.beginSession(sessionId);
     }
 
+    // Event yang diklasifikasikan LIVE memang diserahkan ke konsumen tampilan, jadi cursor
+    // pengiriman maju di sini — sama seperti NativeLiveRuntime.classifyLive. Tanpa ini,
+    // catch-up tidak akan pernah bisa ditutup oleh cursor yang nyata.
+    this.noteDelivered(sessionId, sequence);
+
     if (this.isClaimed(sessionId, sequence)) {
       this.counters.duplicate += 1;
       return this.decide(stamp, false, false, 'duplicate', 'duplicate');
