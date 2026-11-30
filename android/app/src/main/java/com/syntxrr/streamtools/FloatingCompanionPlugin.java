@@ -1556,11 +1556,20 @@ public class FloatingCompanionPlugin extends Plugin {
      */
     @PluginMethod
     public void finishBackgroundCatchUp(PluginCall call) {
-        mCatchUpHandler.removeCallbacks(mCatchUpFinish);
         NativeLiveSideEffectBridge runtime = obtainLiveRuntime();
-        runtime.finishCatchUp();
+        // Konfirmasi JS hanya menutup catch-up bila seluruh backlog benar-benar sudah
+        // diserahkan (live atau replay). Konfirmasi basi tidak boleh menutup backlog yang
+        // masih tertahan, dan timer tidak dipakai sebagai bukti backlog selesai.
+        long latestBuffered = sEventBuffer.getLatestSequence();
+        boolean closed = runtime.finishCatchUpIfBacklogDrained(latestBuffered);
+        if (closed) {
+            mCatchUpHandler.removeCallbacks(mCatchUpFinish);
+        }
         JSObject ret = new JSObject();
+        ret.put("closed", closed);
         ret.put("catchUpPending", runtime.isCatchUpPending());
+        ret.put("deliveredThrough", runtime.getDeliveredThrough());
+        ret.put("latestBufferedSequence", latestBuffered);
         ret.put("generation", runtime.getSessionGeneration());
         call.resolve(ret);
     }

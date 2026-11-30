@@ -32,6 +32,9 @@ final class NativeLiveSideEffectBridge {
 
     static final String FIELD_DELIVERY_MODE = "nativeDeliveryMode";
     static final String FIELD_SIDE_EFFECT_APPLIED = "nativeSideEffectApplied";
+    /** Status per efek (revisi 26): "executed"|"failed"|"not_configured"|"unsupported". */
+    static final String FIELD_TTS_STATUS = "nativeTtsStatus";
+    static final String FIELD_SFX_STATUS = "nativeSfxStatus";
     static final String FIELD_RUNTIME_GENERATION = "nativeRuntimeGeneration";
     static final String FIELD_OWNERSHIP_REASON = "nativeOwnershipReason";
 
@@ -103,6 +106,10 @@ final class NativeLiveSideEffectBridge {
 
     private long mNativeSideEffectCount = 0L;
     private long mNativeSideEffectFailureCount = 0L;
+    private long mNativeTtsExecutedCount = 0L;
+    private long mNativeSfxExecutedCount = 0L;
+    private long mNativeTtsFailedCount = 0L;
+    private long mNativeSfxFailedCount = 0L;
     private long mNativeSuppressedCount = 0L;
     private long mNativeFallbackCount = 0L;
 
@@ -174,6 +181,11 @@ final class NativeLiveSideEffectBridge {
         return mRuntime.getSessionGeneration();
     }
 
+    /** Sequence tertinggi yang sudah diserahkan ke konsumen tampilan. */
+    long getDeliveredThrough() {
+        return mRuntime.getDeliveredThrough();
+    }
+
     boolean isCatchUpPending() {
         return mRuntime.isCatchUpPending();
     }
@@ -193,14 +205,18 @@ final class NativeLiveSideEffectBridge {
 
         NativeLiveRuntime.Decision decision = mRuntime.classifyLive(sessionId, sequence);
         boolean sideEffectApplied = false;
+        NativeSideEffectPolicy.EffectStatus ttsStatus = null;
+        NativeSideEffectPolicy.EffectStatus sfxStatus = null;
 
         if (decision.awaitingNativeExecution) {
             ExecutorOutcome outcome = executeNativeSideEffects(sequencedEvent);
             decision = mRuntime.resolveExecution(decision, outcome.outcome, outcome.reason);
             sideEffectApplied = outcome.outcome == NativeLiveRuntime.ExecutionOutcome.EXECUTED;
+            ttsStatus = outcome.ttsStatus;
+            sfxStatus = outcome.sfxStatus;
         }
 
-        return stamped(sequencedEvent, decision, sideEffectApplied);
+        return stamped(sequencedEvent, decision, sideEffectApplied, ttsStatus, sfxStatus);
     }
 
     /** Menstempel event replay/histori. Replay tidak pernah memicu side effect. */
@@ -209,24 +225,37 @@ final class NativeLiveSideEffectBridge {
         long sessionId = event.optLong("nativeSessionId", 0L);
         long sequence = event.optLong("nativeSequence", 0L);
         NativeLiveRuntime.Decision decision = mRuntime.classifyReplay(sessionId, sequence);
-        return stamped(event, decision, false);
+        return stamped(event, decision, false, null, null);
     }
 
     /** Hasil eksekusi native beserta alasan diagnostik. */
     static final class ExecutorOutcome {
         final NativeLiveRuntime.ExecutionOutcome outcome;
         final String reason;
+        /** Status nyata TTS pada event ini (null bila native tidak mengeksekusi apa pun). */
+        final NativeSideEffectPolicy.EffectStatus ttsStatus;
+        /** Status nyata SFX pada event ini (null bila native tidak mengeksekusi apa pun). */
+        final NativeSideEffectPolicy.EffectStatus sfxStatus;
 
-        ExecutorOutcome(NativeLiveRuntime.ExecutionOutcome outcome, String reason) {
+        ExecutorOutcome(
+                NativeLiveRuntime.ExecutionOutcome outcome,
+                String reason,
+                NativeSideEffectPolicy.EffectStatus ttsStatus,
+                NativeSideEffectPolicy.EffectStatus sfxStatus
+        ) {
             this.outcome = outcome;
             this.reason = reason;
+            this.ttsStatus = ttsStatus;
+            this.sfxStatus = sfxStatus;
         }
     }
 
     private JSONObject stamped(
             @NonNull JSONObject source,
             @NonNull NativeLiveRuntime.Decision decision,
-            boolean sideEffectApplied
+            boolean sideEffectApplied,
+            NativeSideEffectPolicy.EffectStatus ttsStatus,
+            NativeSideEffectPolicy.EffectStatus sfxStatus
     ) {
         JSONObject copy;
         try {
@@ -240,6 +269,14 @@ final class NativeLiveSideEffectBridge {
             copy.put(FIELD_SIDE_EFFECT_APPLIED, sideEffectApplied);
             copy.put(FIELD_RUNTIME_GENERATION, decision.sessionGeneration);
             copy.put(FIELD_OWNERSHIP_REASON, decision.reason);
+            // Status per efek hanya ditulis bila native benar-benar mengeksekusi/mencoba.
+            // Payload lama tanpa field ini tetap valid: konsumen membacanya sebagai UNKNOWN.
+            if (ttsStatus != null) {
+                copy.put(FIELD_TTS_STATUS, ttsStatus.wireName());
+            }
+            if (sfxStatus != null) {
+                copy.put(FIELD_SFX_STATUS, sfxStatus.wireName());
+            }
         } catch (Exception err) {
             Log.w(TAG, "Gagal memasang stempel ownership: " + err.getMessage());
         }
@@ -308,89 +345,123 @@ final class NativeLiveSideEffectBridge {
                 .sfxConfigured(rules.giftSoundId.length() > 0)
                 .soundPoolAvailable(mSoundPool != null);
 
-        NativeSideEffectPolicy.Action action = NativeSideEffectPolicy.evaluate(input);
-        switch (action) {
-            case SUPPRESSED_DISABLED:
-                mNativeSuppressedCount++;
-                return new ExecutorOutcome(
-                        NativeLiveRuntime.ExecutionOutcome.SUPPRESSED,
-                        "rules-disabled"
-                );
-            case SUPPRESSED_IGNORED:
-                mNativeSuppressedCount++;
-                return new ExecutorOutcome(
-                        NativeLiveRuntime.ExecutionOutcome.SUPPRESSED,
-                        "not-handled-natively"
-                );
-            case NO_EXECUTOR:
-                mNativeFallbackCount++;
-                return new ExecutorOutcome(
-                        NativeLiveRuntime.ExecutionOutcome.NO_EXECUTOR,
-                        "executor-unavailable"
-                );
-            default:
-                break;
+        NativeSideEffectPolicy.Plan plan = NativeSideEffectPolicy.plan(input);
+
+        if (plan.suppressed) {
+            mNativeSuppressedCount++;
+            boolean disabled = plan.legacyAction == NativeSideEffectPolicy.Action.SUPPRESSED_DISABLED;
+            return new ExecutorOutcome(
+                    NativeLiveRuntime.ExecutionOutcome.SUPPRESSED,
+                    disabled ? "rules-disabled" : "not-handled-natively",
+                    NativeSideEffectPolicy.EffectStatus.NOT_CONFIGURED,
+                    NativeSideEffectPolicy.EffectStatus.NOT_CONFIGURED
+            );
         }
 
-        boolean applied = false;
-        boolean attempted = false;
-        boolean failed = false;
+        NativeSideEffectPolicy.EffectStatus ttsStatus = statusForIntent(plan.ttsIntent);
+        NativeSideEffectPolicy.EffectStatus sfxStatus = statusForIntent(plan.sfxIntent);
 
-        boolean wantSpeak = action == NativeSideEffectPolicy.Action.SPEAK_AND_SFX
-                || action == NativeSideEffectPolicy.Action.SPEAK_ONLY;
-        boolean wantSfx = action == NativeSideEffectPolicy.Action.SPEAK_AND_SFX
-                || action == NativeSideEffectPolicy.Action.SFX_ONLY;
-
-        if (wantSpeak) {
+        if (plan.wantsTts()) {
             String text = "WebcastChatMessage".equals(method)
                     ? rules.chatTemplate
                             .replace("{nickname}", nickname)
                             .replace("{content}", chatContent)
                     : giftText;
-            if (text.length() > 0) {
-                attempted = true;
-                if (speak(text, event)) {
-                    applied = true;
-                } else {
-                    failed = true;
-                }
+            if (text.length() == 0) {
+                ttsStatus = NativeSideEffectPolicy.EffectStatus.NOT_CONFIGURED;
+            } else if (speak(text, event)) {
+                ttsStatus = NativeSideEffectPolicy.EffectStatus.EXECUTED;
+            } else {
+                ttsStatus = NativeSideEffectPolicy.EffectStatus.FAILED;
             }
         }
 
-        if (wantSfx && mSoundPool != null) {
-            attempted = true;
+        if (plan.wantsSfx()) {
             try {
-                if (mSoundPool.playSynthSound(rules.giftSoundId, 1.0f)) {
-                    applied = true;
-                }
+                boolean played = mSoundPool.playSynthSound(rules.giftSoundId, 1.0f);
+                sfxStatus = played
+                        ? NativeSideEffectPolicy.EffectStatus.EXECUTED
+                        : NativeSideEffectPolicy.EffectStatus.FAILED;
             } catch (Exception err) {
-                failed = true;
+                sfxStatus = NativeSideEffectPolicy.EffectStatus.FAILED;
                 Log.w(TAG, "SFX gift native gagal: " + err.getMessage());
             }
         }
 
-        if (applied) {
+        boolean ttsExecuted = ttsStatus == NativeSideEffectPolicy.EffectStatus.EXECUTED;
+        boolean sfxExecuted = sfxStatus == NativeSideEffectPolicy.EffectStatus.EXECUTED;
+        boolean ttsFailed = ttsStatus == NativeSideEffectPolicy.EffectStatus.FAILED;
+        boolean sfxFailed = sfxStatus == NativeSideEffectPolicy.EffectStatus.FAILED;
+
+        if (ttsExecuted) {
+            mNativeTtsExecutedCount++;
+        }
+        if (sfxExecuted) {
+            mNativeSfxExecutedCount++;
+        }
+
+        if (ttsExecuted || sfxExecuted) {
             mNativeSideEffectCount++;
+            // Kegagalan satu efek TIDAK membatalkan efek yang sudah berhasil: fallback JS
+            // ditentukan status per efek, bukan status agregat event.
             return new ExecutorOutcome(
                     NativeLiveRuntime.ExecutionOutcome.EXECUTED,
-                    "native-applied"
+                    (ttsFailed || sfxFailed) ? "native-partial" : "native-applied",
+                    ttsStatus,
+                    sfxStatus
             );
         }
 
-        if (failed) {
+        if (ttsFailed || sfxFailed) {
             mNativeSideEffectFailureCount++;
+            if (ttsFailed) {
+                mNativeTtsFailedCount++;
+            }
+            if (sfxFailed) {
+                mNativeSfxFailedCount++;
+            }
             return new ExecutorOutcome(
                     NativeLiveRuntime.ExecutionOutcome.FAILED,
-                    "executor-error"
+                    "executor-error",
+                    ttsStatus,
+                    sfxStatus
             );
         }
 
-        // Tidak ada efek yang berhasil diproduksi (misalnya konten kosong).
+        if (ttsStatus == NativeSideEffectPolicy.EffectStatus.UNSUPPORTED
+                || sfxStatus == NativeSideEffectPolicy.EffectStatus.UNSUPPORTED) {
+            mNativeFallbackCount++;
+            return new ExecutorOutcome(
+                    NativeLiveRuntime.ExecutionOutcome.NO_EXECUTOR,
+                    "executor-unavailable",
+                    ttsStatus,
+                    sfxStatus
+            );
+        }
+
+        // Efek tidak dikonfigurasi/dimatikan: bukan kegagalan playback.
         mNativeSuppressedCount++;
         return new ExecutorOutcome(
                 NativeLiveRuntime.ExecutionOutcome.SUPPRESSED,
-                attempted ? "no-effect-produced" : "empty-content"
+                "not-configured",
+                ttsStatus,
+                sfxStatus
         );
+    }
+
+    /** Niat RUN belum dieksekusi saat status disusun: status awalnya UNKNOWN. */
+    private static NativeSideEffectPolicy.EffectStatus statusForIntent(
+            NativeSideEffectPolicy.EffectIntent intent
+    ) {
+        switch (intent) {
+            case RUN:
+                return NativeSideEffectPolicy.EffectStatus.UNKNOWN;
+            case UNSUPPORTED:
+                return NativeSideEffectPolicy.EffectStatus.UNSUPPORTED;
+            case NOT_CONFIGURED:
+            default:
+                return NativeSideEffectPolicy.EffectStatus.NOT_CONFIGURED;
+        }
     }
 
     private boolean speak(@NonNull String text, @NonNull JSONObject event) {
@@ -433,6 +504,10 @@ final class NativeLiveSideEffectBridge {
         return runtime.substring(0, runtime.length() - 1)
                 + ",\"nativeSideEffects\":" + mNativeSideEffectCount
                 + ",\"nativeSideEffectFailures\":" + mNativeSideEffectFailureCount
+                + ",\"nativeTtsExecuted\":" + mNativeTtsExecutedCount
+                + ",\"nativeSfxExecuted\":" + mNativeSfxExecutedCount
+                + ",\"nativeTtsFailed\":" + mNativeTtsFailedCount
+                + ",\"nativeSfxFailed\":" + mNativeSfxFailedCount
                 + ",\"nativeSuppressed\":" + mNativeSuppressedCount
                 + ",\"nativeFallback\":" + mNativeFallbackCount
                 + ",\"rulesEnabled\":" + getRules().enabled
