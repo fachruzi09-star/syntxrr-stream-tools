@@ -92,7 +92,7 @@ function formatHistoryProviderLabel(provider: SongRequestProvider): string {
     case 'wikimedia_commons':
       return 'Wikimedia CC';
     case 'itunes_preview':
-      return 'iTunes Preview (30s)';
+      return 'iTunes Metadata';
     case 'local_authorized':
       return 'Local Authorized';
     case 'authorized_stream':
@@ -418,7 +418,7 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
                     : p.id === 'wikimedia_commons'
                     ? 'Wikimedia CC'
                     : p.id === 'itunes_preview'
-                    ? 'iTunes 30s'
+                    ? 'iTunes Metadata'
                     : p.id === 'local_authorized'
                     ? 'Local'
                     : p.id === 'youtube_music'
@@ -890,9 +890,9 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
                           </span>
                         </div>
 
-                        {entry.copyrightNotice && (
+                        {(entry.attribution || entry.copyrightNotice) && (
                           <p className="text-[11px] text-[var(--app-text-muted)] truncate">
-                            {entry.copyrightNotice}
+                            {entry.attribution || entry.copyrightNotice}
                           </p>
                         )}
 
@@ -903,17 +903,27 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
-                      {entry.externalUrl && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            window.open(entry.externalUrl, '_blank', 'noopener,noreferrer')
-                          }
+                      {(entry.sourcePageUrl || entry.externalUrl) && (
+                        <a
+                          href={entry.sourcePageUrl || entry.externalUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
                           className="btn-press min-h-[40px] px-2.5 rounded-xl bg-[var(--app-surface)] border border-[var(--app-border)] text-xs font-semibold text-[var(--app-text-secondary)] hover:text-[var(--app-text)] inline-flex items-center gap-1"
                         >
                           <ExternalLink className="w-3.5 h-3.5" />
                           <span>Referensi</span>
-                        </button>
+                        </a>
+                      )}
+                      {entry.licenseUrl && (
+                        <a
+                          href={entry.licenseUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn-press min-h-[40px] px-2.5 rounded-xl bg-[var(--app-surface)] border border-[var(--app-border)] text-xs font-semibold text-[var(--app-text-secondary)] hover:text-[var(--app-text)] inline-flex items-center gap-1"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>Lisensi</span>
+                        </a>
                       )}
                       <button
                         type="button"
@@ -967,7 +977,7 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
                   Pencarian Katalog Musik Multi-Provider
                 </h3>
                 <p className="text-[11px] text-[var(--app-text-secondary)]">
-                  Mencari lintas katalog gratis &amp; terotorisasi (Open CC Archive, Wikimedia Commons, iTunes 30s Preview, Jamendo, Backend, Audio Lokal) serta metadata referensi YouTube/Spotify. Hanya trek dengan stream audio sah yang diputar otomatis.
+                  Pemutaran LIVE otomatis hanya menerima audio full-length berizin (Audio Lokal, Open CC Archive, Wikimedia Commons CC, Jamendo komersial, dan Backend Resmi). Hasil iTunes Search (klip 30 dtk), YouTube, dan Spotify ditampilkan sebagai metadata/referensi saja dan tidak dimasukkan ke antrean playback.
                 </p>
               </div>
               <form onSubmit={(e) => void handleCatalogSearch(e)} className="flex gap-2">
@@ -1012,11 +1022,36 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
                           {track.artist}
                           {track.licenseType ? ` · ${track.licenseType}` : ''}
                           {track.playable
-                            ? track.provider === 'itunes_preview'
-                              ? ' · Playable (30s Preview)'
-                              : ' · Playable'
+                            ? ' · Full-Length Playable'
+                            : track.provider === 'itunes_preview'
+                            ? ' · Metadata Only (Preview 30s Non-Playable)'
                             : ' · Metadata Only'}
                         </p>
+                        {(track.attribution || track.licenseUrl || track.sourcePageUrl || track.externalUrl) && (
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] text-[var(--app-text-muted)] mt-0.5">
+                            {track.attribution && <span className="truncate max-w-full">{track.attribution}</span>}
+                            {(track.sourcePageUrl || track.externalUrl) && (
+                              <a
+                                href={track.sourcePageUrl || track.externalUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="underline hover:text-[var(--app-text)] shrink-0"
+                              >
+                                Sumber
+                              </a>
+                            )}
+                            {track.licenseUrl && (
+                              <a
+                                href={track.licenseUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="underline hover:text-[var(--app-text)] shrink-0"
+                              >
+                                Lisensi
+                              </a>
+                            )}
+                          </div>
+                        )}
                       </div>
                       <button
                         type="button"

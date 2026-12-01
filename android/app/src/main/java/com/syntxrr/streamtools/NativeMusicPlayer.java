@@ -563,6 +563,7 @@ public class NativeMusicPlayer {
     }
 
     private void setErrorLocked(@NonNull String trackId, @NonNull String message) {
+        mSessionGeneration++;
         releaseMediaPlayerOnlyLocked();
         cleanupTempFileLocked();
         mPrepared = false;

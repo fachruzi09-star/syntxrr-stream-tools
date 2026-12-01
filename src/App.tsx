@@ -439,17 +439,13 @@ export default function App() {
         // Apply audio volumes (canonical 0.0-1.0)
         const initialVolumeUnit = normalizeUnitVolume(savedSettings.audioVolume, 0.85);
         audioEngine.setVolume(initialVolumeUnit);
-        const initialHostHandles = [
-          savedSettings.tiktokUsername,
-          savedTikTokAccount.username,
-          tiktokLiveConnector.getStatus().username,
-        ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
         songRequestEngine.configureContext({
           operatingMode: savedSettings.operatingMode,
           youtubeApiKey: savedSettings.youtubeApiKey || '',
           spotifyAccessToken: savedSettings.spotifyAccessToken || '',
           volumeUnit: initialVolumeUnit,
-          authorizedHostUsernames: initialHostHandles,
+          verifiedRoomOwner: null,
+          connectedRoomId: tiktokLiveConnector.getStatus().roomId || null,
           modeBStreaming: false,
           modeBAudioSource: savedSettings.modeBAudioSource || 'mix',
           catalogContext: {
@@ -565,17 +561,13 @@ export default function App() {
 
   // Keep Song Request Engine context synchronized with app configuration and lazy authorized catalogs
   useEffect(() => {
-    const authorizedHostUsernames = [
-      settings.tiktokUsername,
-      tiktokAccount.username,
-      tiktokStatus.username,
-    ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
     songRequestEngine.configureContext({
       operatingMode: settings.operatingMode,
       youtubeApiKey: settings.youtubeApiKey || '',
       spotifyAccessToken: settings.spotifyAccessToken || '',
       volumeUnit: normalizeUnitVolume(settings.audioVolume, 0.85),
-      authorizedHostUsernames,
+      verifiedRoomOwner: null,
+      connectedRoomId: tiktokStatus.roomId || null,
       modeBStreaming: modeBStatus.isStreaming,
       modeBAudioSource: settings.modeBAudioSource || 'mix',
       catalogContext: {
@@ -613,10 +605,8 @@ export default function App() {
     settings.youtubeApiKey,
     settings.spotifyAccessToken,
     settings.audioVolume,
-    settings.tiktokUsername,
     settings.modeBAudioSource,
-    tiktokAccount.username,
-    tiktokStatus.username,
+    tiktokStatus.roomId,
     modeBStatus.isStreaming,
   ]);
 
@@ -1424,13 +1414,24 @@ export default function App() {
   // Sinkronisasi status konektor TikTok LIVE yang sebenarnya (tanpa status palsu).
   useEffect(() => {
     let wasTrulyConnected = false;
+    let prevRoomKey = '';
     const unsubscribe = tiktokLiveConnector.subscribe((nextStatus) => {
       setTiktokStatus(nextStatus);
       const trulyConnected =
         nextStatus.state === 'connected_direct' || nextStatus.state === 'connected_euler';
-      if (trulyConnected !== wasTrulyConnected) {
+      const nextRoomKey = `${nextStatus.roomId || ''}::${(nextStatus.username || '').trim().toLowerCase()}`;
+      if (
+        trulyConnected !== wasTrulyConnected ||
+        (trulyConnected && nextRoomKey !== prevRoomKey)
+      ) {
         wasTrulyConnected = trulyConnected;
-        songRequestEngine.handleLiveConnectionChange(trulyConnected, Date.now());
+        prevRoomKey = trulyConnected ? nextRoomKey : '';
+        songRequestEngine.handleLiveConnectionChange(trulyConnected, Date.now(), {
+          roomId: nextStatus.roomId,
+          username: nextStatus.username,
+        });
+      } else if (!trulyConnected) {
+        prevRoomKey = '';
       }
       setIntegrations((prev) => {
         let changed = false;

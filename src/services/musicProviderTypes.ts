@@ -57,6 +57,7 @@ export interface NormalizedTrack {
   artist: string;
   album?: string;
   durationSec: number;
+  durationSource?: 'provider_metadata' | 'media_player_prepared' | 'unknown';
   coverArtUrl?: string;
   externalUrl?: string;
   playbackSource?: NormalizedPlaybackSource;

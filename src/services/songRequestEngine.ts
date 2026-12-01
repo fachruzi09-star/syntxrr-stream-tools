@@ -1,17 +1,26 @@
 // Dedicated Song Request Engine (Mode A & Mode B) — SYNTXRR STREAM
-// Integrates with streamEventBus (!play, !sr, !songrequest, !queue, !np, !nowplaying, host !next/!skip),
-// zero-key public catalogs (iTunes 30s Preview, Wikimedia Commons CC, Open CC Internet Archive, Local Authorized),
-// optional licensed catalogs (Backend, Jamendo) + metadata discovery (YouTube Music, YouTube, Spotify),
+// Integrates with streamEventBus (!play, !sr, !songrequest, !queue, !np, !nowplaying, verified host !next/!skip),
+// full-length audio catalogs (Local Authorized, Backend, Jamendo commercial/CC-BY/CC0, Wikimedia Commons CC, Open CC Internet Archive)
+// + metadata discovery (iTunes Search, YouTube Music, YouTube, Spotify — metadata only, never played in LIVE),
 // Android NativeMusicPlayer (MediaPlayer + MediaSession + ALLOW_CAPTURE_BY_ALL), and HTML5 Audio fallback on Web.
-// All Now Playing / isPlaying / progress / error states reflect actual playback engine state.
+// All Now Playing / isPlaying / progress / error states reflect actual confirmed playback engine state.
 
+import type { PluginListenerHandle } from '@capacitor/core';
 import { streamEventBus } from './eventBus';
-import { nativeAudioBridge, type MusicStateEvent } from './nativeAudioBridge';
+import {
+  nativeAudioBridge,
+  type MusicStateEvent,
+  type MusicStatusResult,
+  type MusicTransportEvent,
+  type PlayMusicTrackOptions,
+  type PlayMusicTrackResult,
+} from './nativeAudioBridge';
 import { YouTubeService } from './youtubeService';
 import { YouTubeMusicService } from './youtubeMusicService';
 import { SpotifyService } from './spotifyService';
 import {
   isPlayableAudioStreamUrl,
+  MIN_FULL_LENGTH_DURATION_SEC,
   MusicCatalogOrchestrator,
   musicCatalogOrchestrator,
   verifyRemoteStreamAvailability,
@@ -80,6 +89,8 @@ export interface SongRequestItem {
     | 'Local';
   rightsHolder?: string;
   licenseType?: string;
+  licenseUrl?: string;
+  sourcePageUrl?: string;
   copyrightNotice?: string;
   attribution?: string;
   canonicalStatus?: CanonicalTrackStatus;
@@ -136,7 +147,10 @@ export interface SongRequestHistoryTrackSnapshot {
   platform?: SongRequestItem['platform'];
   rightsHolder?: string;
   licenseType?: string;
+  licenseUrl?: string;
+  sourcePageUrl?: string;
   copyrightNotice?: string;
+  attribution?: string;
   notes?: string;
 }
 
@@ -153,10 +167,13 @@ export interface SongRequestHistoryEntry {
   thumbnailUrl?: string;
   durationSec: number;
   externalUrl?: string;
+  sourcePageUrl?: string;
   requester: string;
   rightsHolder?: string;
   licenseType?: string;
+  licenseUrl?: string;
   copyrightNotice?: string;
+  attribution?: string;
   startedAt: number;
   updatedAt: number;
   timestamp: number;
@@ -219,13 +236,51 @@ export interface SongRequestTestPipelineResult {
   };
 }
 
+export interface VerifiedRoomOwnerIdentity {
+  roomId: string;
+  ownerUserId: string;
+  verifiedByTransport: true;
+}
+
+export interface NativeAudioBridgeAdapter {
+  isNativeAndroid: () => boolean;
+  playMusicTrack: (options: PlayMusicTrackOptions) => Promise<PlayMusicTrackResult>;
+  pauseMusicTrack: () => Promise<{
+    success: boolean;
+    isPlaying: boolean;
+    status: string;
+    positionMs: number;
+    durationMs: number;
+    isNative: boolean;
+  }>;
+  resumeMusicTrack: () => Promise<{
+    success: boolean;
+    isPlaying: boolean;
+    status: string;
+    positionMs: number;
+    durationMs: number;
+    isNative: boolean;
+  }>;
+  stopMusicTrack: () => Promise<{ success: boolean; isNative: boolean }>;
+  setMusicVolume: (volume: number) => Promise<{ success: boolean; volume: number; isNative: boolean }>;
+  getMusicStatus: () => Promise<MusicStatusResult>;
+  onMusicState: (callback: (data: MusicStateEvent) => void) => Promise<PluginListenerHandle | null>;
+  onMusicTransport: (callback: (data: MusicTransportEvent) => void) => Promise<PluginListenerHandle | null>;
+}
+
+export interface SongRequestEngineOptions {
+  nativeBridge?: NativeAudioBridgeAdapter;
+  nativePrepareTimeoutMs?: number;
+}
+
 export interface SongRequestContextConfig {
   operatingMode?: OperatingMode;
   youtubeApiKey?: string;
   spotifyAccessToken?: string;
   volumeUnit?: number;
   muted?: boolean;
-  authorizedHostUsernames?: string[];
+  verifiedRoomOwner?: VerifiedRoomOwnerIdentity | null;
+  connectedRoomId?: string | null;
   modeBStreaming?: boolean;
   modeBAudioSource?: ModeBAudioSource;
   catalogContext?: Partial<MusicCatalogContext>;
@@ -405,10 +460,22 @@ export function isPlayableSongRequestItem(
 ): boolean {
   if (!item || typeof item !== 'object') return false;
   if (item.playable !== true) return false;
+  if (item.provider === 'itunes_preview') return false;
+  if (typeof item.licenseType === 'string' && /30s\s*preview/i.test(item.licenseType)) {
+    return false;
+  }
   if (item.sourceType === 'authorized_local_asset') {
     return Boolean(item.localAssetId?.trim() || item.localSessionTrackId?.trim());
   }
   if (item.sourceType !== 'remote_url') return false;
+  if (
+    typeof item.durationSec === 'number' &&
+    Number.isFinite(item.durationSec) &&
+    item.durationSec > 0 &&
+    item.durationSec < MIN_FULL_LENGTH_DURATION_SEC
+  ) {
+    return false;
+  }
   return (
     isAuthorizedPlaybackAudioUrl(item.audioUrl, item.mimeType) ||
     isPlayableAudioStreamUrl(item.audioUrl, item.mimeType)
@@ -488,6 +555,9 @@ export function sanitizeHistoryTrackSnapshot(
       ? item.audioUrl.trim()
       : undefined;
   const safeExternalUrl = sanitizeReferenceUrl(item.externalUrl);
+  const safeSourcePageUrl =
+    sanitizeReferenceUrl((item as { sourcePageUrl?: unknown }).sourcePageUrl) || safeExternalUrl;
+  const safeLicenseUrl = sanitizeReferenceUrl((item as { licenseUrl?: unknown }).licenseUrl);
   const safeThumbnailUrl = sanitizeReferenceUrl(item.thumbnailUrl);
   const cleanProviderTrackId =
     typeof item.providerTrackId === 'string' && item.providerTrackId.trim()
@@ -501,11 +571,18 @@ export function sanitizeHistoryTrackSnapshot(
     typeof item.copyrightNotice === 'string' && item.copyrightNotice.trim()
       ? item.copyrightNotice.trim()
       : undefined;
+  const cleanAttribution =
+    typeof (item as { attribution?: unknown }).attribution === 'string' &&
+    ((item as { attribution?: string }).attribution || '').trim()
+      ? ((item as { attribution?: string }).attribution || '').trim()
+      : cleanCopyrightNotice;
   const isPlayableSnapshot =
     !isLegacyRemovedAudius &&
+    provider !== 'itunes_preview' &&
     sourceType === 'remote_url' &&
     item.playable === true &&
-    Boolean(safeAudioUrl);
+    Boolean(safeAudioUrl) &&
+    !(typeof item.durationSec === 'number' && Number.isFinite(item.durationSec) && item.durationSec > 0 && item.durationSec < MIN_FULL_LENGTH_DURATION_SEC);
 
   return {
     id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `sr_hist_item_${Date.now()}`,
@@ -527,12 +604,15 @@ export function sanitizeHistoryTrackSnapshot(
     playable: isPlayableSnapshot,
     ...(safeAudioUrl ? { audioUrl: safeAudioUrl } : {}),
     ...(safeExternalUrl ? { externalUrl: safeExternalUrl } : {}),
+    ...(safeSourcePageUrl ? { sourcePageUrl: safeSourcePageUrl } : {}),
     ...(safeThumbnailUrl ? { thumbnailUrl: safeThumbnailUrl } : {}),
     ...(typeof item.mimeType === 'string' && item.mimeType.trim() ? { mimeType: item.mimeType.trim() } : {}),
     ...(item.platform ? { platform: item.platform } : {}),
     ...(cleanRightsHolder ? { rightsHolder: cleanRightsHolder } : {}),
     ...(cleanLicenseType ? { licenseType: cleanLicenseType } : {}),
+    ...(safeLicenseUrl ? { licenseUrl: safeLicenseUrl } : {}),
     ...(cleanCopyrightNotice ? { copyrightNotice: cleanCopyrightNotice } : {}),
+    ...(cleanAttribution ? { attribution: cleanAttribution } : {}),
     ...(typeof item.notes === 'string' && item.notes.trim() ? { notes: item.notes.trim() } : {}),
   };
 }
@@ -560,10 +640,13 @@ export function sanitizeSongRequestHistoryEntries(entries: unknown): SongRequest
             providerTrackId: candidate.providerTrackId,
             playable: false,
             externalUrl: candidate.externalUrl,
+            sourcePageUrl: candidate.sourcePageUrl,
             thumbnailUrl: candidate.thumbnailUrl,
             rightsHolder: candidate.rightsHolder,
             licenseType: candidate.licenseType,
+            licenseUrl: candidate.licenseUrl,
             copyrightNotice: candidate.copyrightNotice,
+            attribution: candidate.attribution,
           };
 
     const snapshot = sanitizeHistoryTrackSnapshot(rawSnapshot);
@@ -607,10 +690,13 @@ export function sanitizeSongRequestHistoryEntries(entries: unknown): SongRequest
       ...(snapshot.thumbnailUrl ? { thumbnailUrl: snapshot.thumbnailUrl } : {}),
       durationSec: snapshot.durationSec,
       ...(snapshot.externalUrl ? { externalUrl: snapshot.externalUrl } : {}),
+      ...(snapshot.sourcePageUrl ? { sourcePageUrl: snapshot.sourcePageUrl } : {}),
       requester: snapshot.requester,
       ...(snapshot.rightsHolder ? { rightsHolder: snapshot.rightsHolder } : {}),
       ...(snapshot.licenseType ? { licenseType: snapshot.licenseType } : {}),
+      ...(snapshot.licenseUrl ? { licenseUrl: snapshot.licenseUrl } : {}),
       ...(snapshot.copyrightNotice ? { copyrightNotice: snapshot.copyrightNotice } : {}),
+      ...(snapshot.attribution ? { attribution: snapshot.attribution } : {}),
       startedAt,
       updatedAt,
       timestamp: startedAt,
@@ -669,6 +755,16 @@ export class SongRequestEngine {
   private audioElement: HTMLAudioElement | null = null;
   private nativePollTimer: ReturnType<typeof setInterval> | null = null;
   private nativeListenersAttached = false;
+  private nativeMusicStateHandle: PluginListenerHandle | null = null;
+  private nativeMusicTransportHandle: PluginListenerHandle | null = null;
+  private pendingNativeWaiter: {
+    trackId: string;
+    playbackGeneration: number;
+    sessionGeneration: number;
+    resolve: (result: { ok: boolean; durationMs?: number; errorMessage?: string }) => void;
+    timer: ReturnType<typeof setTimeout> | null;
+  } | null = null;
+  private sessionGeneration = 0;
   private playbackGeneration = 0;
   private activePlaybackSessionId: string | null = null;
   private requeueCounter = 0;
@@ -681,17 +777,34 @@ export class SongRequestEngine {
   private operatingMode: OperatingMode = 'MODE_A_TIKTOK_COMPANION';
   private youtubeApiKey = '';
   private spotifyAccessToken = '';
-  private authorizedHostHandles: Set<string> = new Set();
+  private verifiedRoomOwner: VerifiedRoomOwnerIdentity | null = null;
+  private activeLiveRoomId: string | null = null;
+  private activeLiveRoomKey: string | null = null;
   private liveSessionWatermarkMs = 0;
   private modeBStreaming = false;
   private modeBAudioSource: ModeBAudioSource = 'mix';
   private catalogContext: MusicCatalogContext = {};
   private catalogOrchestrator: MusicCatalogOrchestrator = musicCatalogOrchestrator;
+  private nativeBridge: NativeAudioBridgeAdapter = nativeAudioBridge;
+  private nativePrepareTimeoutMs = 12_000;
   private activeLocalObjectUrl: string | null = null;
   private coordinatorUnsubscribe: (() => void) | null = null;
 
-  constructor(orchestrator: MusicCatalogOrchestrator = musicCatalogOrchestrator) {
+  constructor(
+    orchestrator: MusicCatalogOrchestrator = musicCatalogOrchestrator,
+    options: SongRequestEngineOptions = {}
+  ) {
     this.catalogOrchestrator = orchestrator;
+    if (options.nativeBridge) {
+      this.nativeBridge = options.nativeBridge;
+    }
+    if (
+      typeof options.nativePrepareTimeoutMs === 'number' &&
+      Number.isFinite(options.nativePrepareTimeoutMs) &&
+      options.nativePrepareTimeoutMs > 0
+    ) {
+      this.nativePrepareTimeoutMs = Math.max(50, Math.round(options.nativePrepareTimeoutMs));
+    }
     this.coordinatorUnsubscribe = playbackCoordinator.registerChannel('song_request', {
       pauseForFocusLoss: async () => {
         if (this.state.isPlaying) {
@@ -704,6 +817,7 @@ export class SongRequestEngine {
           this.state.playbackStatus === 'buffering'
         ) {
           this.playbackGeneration += 1;
+          this.cancelPendingNativeWaiter('Pemutaran dijeda karena fokus audio berpindah.');
           await this.stopActivePlaybackOnly();
           this.updateState({
             isPlaying: false,
@@ -749,15 +863,20 @@ export class SongRequestEngine {
           Number.isFinite(audio.duration) && audio.duration > 0
             ? Math.round(audio.duration)
             : this.state.currentTrack.durationSec;
+        const confirmedTrack: SongRequestItem =
+          duration > 0 && duration !== this.state.currentTrack.durationSec
+            ? { ...this.state.currentTrack, durationSec: duration }
+            : this.state.currentTrack;
         if (this.activePlaybackSessionId) {
           this.recordSessionHistory(
-            this.state.currentTrack,
+            confirmedTrack,
             'playing',
             undefined,
             this.activePlaybackSessionId
           );
         }
         this.updateState({
+          currentTrack: confirmedTrack,
           isPlaying: true,
           playbackStatus: 'playing',
           durationSec: duration,
@@ -844,29 +963,132 @@ export class SongRequestEngine {
     }
   }
 
+  private armNativePrepareWaiter(
+    trackId: string,
+    playbackGeneration: number,
+    sessionGeneration: number
+  ): Promise<{ ok: boolean; durationMs?: number; errorMessage?: string }> {
+    this.cancelPendingNativeWaiter('Pemutaran native digantikan oleh trek baru.');
+    return new Promise((resolve) => {
+      const waiter: NonNullable<SongRequestEngine['pendingNativeWaiter']> = {
+        trackId,
+        playbackGeneration,
+        sessionGeneration,
+        resolve,
+        timer: setTimeout(() => {
+          if (this.pendingNativeWaiter === waiter) {
+            this.pendingNativeWaiter = null;
+            resolve({
+              ok: false,
+              errorMessage: 'Timeout menunggu konfirmasi Android MediaPlayer.',
+            });
+          }
+        }, this.nativePrepareTimeoutMs),
+      };
+      this.pendingNativeWaiter = waiter;
+    });
+  }
+
+  private resolvePendingNativeWaiter(
+    trackId: string,
+    result: { ok: boolean; durationMs?: number; errorMessage?: string }
+  ) {
+    const waiter = this.pendingNativeWaiter;
+    if (!waiter) return;
+    if (waiter.trackId !== trackId) return;
+    if (
+      waiter.playbackGeneration !== this.playbackGeneration ||
+      waiter.sessionGeneration !== this.sessionGeneration
+    ) {
+      this.pendingNativeWaiter = null;
+      if (waiter.timer !== null) {
+        clearTimeout(waiter.timer);
+      }
+      waiter.resolve({
+        ok: false,
+        errorMessage: 'Pemutaran native dibatalkan karena generasi/sesi berubah.',
+      });
+      return;
+    }
+    this.pendingNativeWaiter = null;
+    if (waiter.timer !== null) {
+      clearTimeout(waiter.timer);
+    }
+    waiter.resolve(result);
+  }
+
+  private cancelPendingNativeWaiter(reason: string = 'Pemutaran native dibatalkan.') {
+    const waiter = this.pendingNativeWaiter;
+    if (!waiter) return;
+    this.pendingNativeWaiter = null;
+    if (waiter.timer !== null) {
+      clearTimeout(waiter.timer);
+    }
+    waiter.resolve({ ok: false, errorMessage: reason });
+  }
+
   private attachNativeListeners() {
-    if (this.nativeListenersAttached || !nativeAudioBridge.isNativeAndroid()) return;
+    if (this.nativeListenersAttached || !this.nativeBridge.isNativeAndroid()) return;
     this.nativeListenersAttached = true;
 
-    void nativeAudioBridge.onMusicState((ev: MusicStateEvent) => {
-      this.handleNativeMusicState(ev);
-    });
+    void this.nativeBridge
+      .onMusicState((ev: MusicStateEvent) => {
+        this.handleNativeMusicState(ev);
+      })
+      .then((handle) => {
+        this.nativeMusicStateHandle = handle;
+      });
 
-    void nativeAudioBridge.onMusicTransport((ev) => {
-      if (ev.command === 'play') {
-        void this.resume();
-      } else if (ev.command === 'pause') {
-        void this.pause();
-      } else if (ev.command === 'next') {
-        void this.skipTrack('MediaSession');
-      } else if (ev.command === 'stop') {
-        void this.stop();
-      }
-    });
+    void this.nativeBridge
+      .onMusicTransport((ev) => {
+        if (ev.command === 'play') {
+          void this.resume();
+        } else if (ev.command === 'pause') {
+          void this.pause();
+        } else if (ev.command === 'next') {
+          void this.skipTrack('MediaSession');
+        } else if (ev.command === 'stop') {
+          void this.stop();
+        }
+      })
+      .then((handle) => {
+        this.nativeMusicTransportHandle = handle;
+      });
   }
 
   private handleNativeMusicState(ev: MusicStateEvent) {
     const active = this.state.currentTrack;
+    const waiter = this.pendingNativeWaiter;
+
+    if (waiter) {
+      if (
+        waiter.playbackGeneration !== this.playbackGeneration ||
+        waiter.sessionGeneration !== this.sessionGeneration
+      ) {
+        this.cancelPendingNativeWaiter('Sesi atau generasi pemutaran berubah.');
+        return;
+      }
+      if (ev.trackId && ev.trackId === waiter.trackId) {
+        if (ev.status === 'playing') {
+          this.resolvePendingNativeWaiter(ev.trackId, {
+            ok: true,
+            durationMs: ev.durationMs,
+          });
+        } else if (ev.status === 'error') {
+          const errMsg = ev.errorMessage || 'Terjadi kesalahan pemutaran native Android.';
+          this.resolvePendingNativeWaiter(ev.trackId, {
+            ok: false,
+            errorMessage: errMsg,
+          });
+          // playItem() handles cleanup & waterfall transition cleanly when waiter rejects
+          return;
+        }
+      } else if (ev.trackId && ev.trackId !== waiter.trackId) {
+        // Stale event from a previous track while preparing a new candidate
+        return;
+      }
+    }
+
     if (!active && ev.status !== 'stopped' && ev.status !== 'idle') {
       return;
     }
@@ -891,12 +1113,17 @@ export class SongRequestEngine {
           lastError: null,
         });
         break;
-      case 'playing':
+      case 'playing': {
         this.startNativePositionPoll();
-        if (active && this.activePlaybackSessionId) {
-          this.recordSessionHistory(active, 'playing', undefined, this.activePlaybackSessionId);
+        const updatedTrack =
+          active && durSec > 0 && durSec !== active.durationSec
+            ? { ...active, durationSec: durSec }
+            : active;
+        if (updatedTrack && this.activePlaybackSessionId) {
+          this.recordSessionHistory(updatedTrack, 'playing', undefined, this.activePlaybackSessionId);
         }
         this.updateState({
+          ...(updatedTrack ? { currentTrack: updatedTrack } : {}),
           isPlaying: true,
           playbackStatus: 'playing',
           currentTimeSec: posSec,
@@ -906,6 +1133,7 @@ export class SongRequestEngine {
           lastError: null,
         });
         break;
+      }
       case 'paused':
         this.stopNativePositionPoll();
         this.updateState({
@@ -916,18 +1144,23 @@ export class SongRequestEngine {
         });
         break;
       case 'completed':
+        if (this.pendingNativeWaiter) {
+          return;
+        }
         this.stopNativePositionPoll();
         void this.handleTrackEnded();
         break;
       case 'stopped':
         this.stopNativePositionPoll();
-        this.updateState({
-          isPlaying: false,
-          playbackStatus: 'stopped',
-          currentTimeSec: 0,
-          audioPlaybackMode: 'idle',
-          audioRoutedToStream: false,
-        });
+        if (!this.pendingNativeWaiter) {
+          this.updateState({
+            isPlaying: false,
+            playbackStatus: 'stopped',
+            currentTimeSec: 0,
+            audioPlaybackMode: 'idle',
+            audioRoutedToStream: false,
+          });
+        }
         break;
       case 'error': {
         this.stopNativePositionPoll();
@@ -954,15 +1187,29 @@ export class SongRequestEngine {
 
   private startNativePositionPoll() {
     this.stopNativePositionPoll();
-    if (!nativeAudioBridge.isNativeAndroid()) return;
+    if (!this.nativeBridge.isNativeAndroid()) return;
     this.nativePollTimer = setInterval(() => {
       if (this.state.playbackStatus !== 'playing' && this.state.playbackStatus !== 'preparing') {
         this.stopNativePositionPoll();
         return;
       }
-      void nativeAudioBridge.getMusicStatus().then((snap) => {
+      const expectedTrackId = this.state.currentTrack?.id;
+      const expectedSessionGen = this.sessionGeneration;
+      void this.nativeBridge.getMusicStatus().then((snap) => {
+        if (expectedSessionGen !== this.sessionGeneration) return;
         const active = this.state.currentTrack;
-        if (!active || (snap.trackId && snap.trackId !== active.id)) return;
+        if (!active || active.id !== expectedTrackId || (snap.trackId && snap.trackId !== active.id)) return;
+        if (this.pendingNativeWaiter) {
+          if (snap.status === 'playing' && snap.trackId === this.pendingNativeWaiter.trackId) {
+            this.resolvePendingNativeWaiter(snap.trackId, { ok: true, durationMs: snap.durationMs });
+          } else if (snap.status === 'error' && snap.trackId === this.pendingNativeWaiter.trackId) {
+            this.resolvePendingNativeWaiter(snap.trackId, {
+              ok: false,
+              errorMessage: snap.errorMessage || 'Kesalahan pemutaran native Android.',
+            });
+          }
+          return;
+        }
         if (snap.status === 'completed') {
           this.stopNativePositionPoll();
           void this.handleTrackEnded();
@@ -1010,26 +1257,116 @@ export class SongRequestEngine {
     return false;
   }
 
-  private normalizeHandle(raw: string | undefined | null): string {
-    return (raw || '').trim().replace(/^@+/, '').toLowerCase();
+  private isAuthorizedHostChatSender(event: StreamEvent): boolean {
+    const verifiedOwner = this.verifiedRoomOwner;
+    if (!verifiedOwner || verifiedOwner.verifiedByTransport !== true) {
+      return false;
+    }
+    const ownerId = (verifiedOwner.ownerUserId || '').trim();
+    const ownerRoomId = (verifiedOwner.roomId || '').trim();
+    const senderUserId = typeof event.userId === 'string' ? event.userId.trim() : '';
+    if (!ownerId || !ownerRoomId || !senderUserId) {
+      return false;
+    }
+    if (!this.activeLiveRoomId || this.activeLiveRoomId !== ownerRoomId) {
+      return false;
+    }
+    return senderUserId === ownerId;
   }
 
-  private isAuthorizedHostChatSender(username: string | undefined | null): boolean {
-    const normalized = this.normalizeHandle(username);
-    if (!normalized) return false;
-    return this.authorizedHostHandles.has(normalized);
+  private resetSessionForLiveBoundary(nextConnected: boolean) {
+    this.sessionGeneration += 1;
+    this.playbackGeneration += 1;
+    this.cancelPendingNativeWaiter('Sesi TikTok LIVE berubah atau terputus.');
+
+    const prevTrack = this.state.currentTrack;
+    const prevSessionId = this.activePlaybackSessionId;
+    this.activePlaybackSessionId = null;
+    if (prevTrack && prevSessionId) {
+      this.recordSessionHistory(prevTrack, 'skipped', undefined, prevSessionId);
+    }
+
+    this.userLastRequestTime.clear();
+    this.processedEventIdSet.clear();
+    this.processedEventIdQueue = [];
+
+    void this.stopActivePlaybackOnly();
+
+    this.updateState({
+      isLiveChatConnected: nextConnected,
+      currentTrack: null,
+      queue: [],
+      isPlaying: false,
+      playbackStatus: 'idle',
+      currentTimeSec: 0,
+      durationSec: 0,
+      audioPlaybackMode: 'idle',
+      audioSourceResolved: false,
+      audioRoutedToStream: false,
+      lastError: null,
+      lastCatalogReference: null,
+    });
   }
 
   /**
-   * Dipanggil saat koneksi TikTok LIVE berubah agar watermark sesi mencegah
-   * pemutaran/pengantrean ulang chat lama ketika reconnect terjadi.
+   * Dipanggil saat koneksi, akun target, atau room TikTok LIVE berubah agar watermark &
+   * batas sesi mengisolasi antrean dan playback antar sesi LIVE secara ketat.
    */
-  public handleLiveConnectionChange(connected: boolean, connectedAtMs: number = Date.now()) {
-    if (connected) {
-      this.liveSessionWatermarkMs = Math.max(this.liveSessionWatermarkMs, connectedAtMs);
+  public handleLiveConnectionChange(
+    connected: boolean,
+    connectedAtMs: number = Date.now(),
+    sessionMeta?: { roomId?: string | null; username?: string | null; resetSession?: boolean }
+  ) {
+    const nextRoomId = (sessionMeta?.roomId || '').trim();
+    const nextUsername = (sessionMeta?.username || '').trim().replace(/^@+/, '').toLowerCase();
+    const hasMetaKey = Boolean(nextRoomId || nextUsername);
+    const nextRoomKey = hasMetaKey ? `${nextRoomId}::${nextUsername}` : null;
+
+    if (!connected) {
+      const shouldReset =
+        this.state.isLiveChatConnected ||
+        this.activeLiveRoomKey !== null ||
+        Boolean(sessionMeta?.resetSession) ||
+        Boolean(this.pendingNativeWaiter);
+      this.activeLiveRoomKey = null;
+      this.activeLiveRoomId = null;
+      this.verifiedRoomOwner = null;
+      if (shouldReset) {
+        this.resetSessionForLiveBoundary(false);
+      } else if (this.state.isLiveChatConnected !== false) {
+        this.updateState({ isLiveChatConnected: false });
+      }
+      return;
     }
-    if (this.state.isLiveChatConnected !== connected) {
-      this.updateState({ isLiveChatConnected: connected });
+
+    const switchedRoomOrAccount =
+      (this.activeLiveRoomKey !== null &&
+        nextRoomKey !== null &&
+        this.activeLiveRoomKey !== nextRoomKey) ||
+      (this.activeLiveRoomId !== null &&
+        nextRoomId !== '' &&
+        this.activeLiveRoomId !== nextRoomId);
+
+    this.liveSessionWatermarkMs = Math.max(this.liveSessionWatermarkMs, connectedAtMs);
+    if (nextRoomKey) {
+      this.activeLiveRoomKey = nextRoomKey;
+    }
+    if (nextRoomId) {
+      this.activeLiveRoomId = nextRoomId;
+    } else if (switchedRoomOrAccount) {
+      this.activeLiveRoomId = null;
+    }
+
+    if (switchedRoomOrAccount || sessionMeta?.resetSession) {
+      if (!this.verifiedRoomOwner || !nextRoomId || this.verifiedRoomOwner.roomId !== nextRoomId) {
+        this.verifiedRoomOwner = null;
+      }
+      this.resetSessionForLiveBoundary(true);
+      return;
+    }
+
+    if (!this.state.isLiveChatConnected) {
+      this.updateState({ isLiveChatConnected: true });
     }
   }
 
@@ -1076,10 +1413,31 @@ export class SongRequestEngine {
       }
 
       if (command === '!play' || command === '!sr' || command === '!songrequest') {
+        if (!query) {
+          if (this.isAuthorizedHostChatSender(event)) {
+            if (
+              this.state.currentTrack &&
+              (this.state.playbackStatus === 'paused' || this.state.playbackStatus === 'stopped')
+            ) {
+              void this.resume();
+              return;
+            }
+            if (!this.state.currentTrack && this.state.queue.length > 0) {
+              void this.playNextPlayableFromQueue();
+              return;
+            }
+            if (this.state.isPlaying && this.state.currentTrack) {
+              // Sudah aktif memutar: jangan toggle pause secara tidak konsisten.
+              return;
+            }
+          }
+          void this.handlePlayCommand(requester, '', isSim);
+          return;
+        }
         void this.handlePlayCommand(requester, query, isSim);
       } else if (command === '!next' || command === '!skip') {
-        // !next / !skip melalui chat hanya dieksekusi bila pengirim cocok dengan akun Host/Streamer terotorisasi.
-        if (this.isAuthorizedHostChatSender(requester)) {
+        // Fail-closed: !next / !skip melalui chat HANYA dieksekusi jika pengirim terverifikasi oleh transport sebagai owner room.
+        if (this.isAuthorizedHostChatSender(event)) {
           void this.handleSkipCommand(requester, isSim);
         }
       } else if (command === '!queue') {
@@ -1100,12 +1458,26 @@ export class SongRequestEngine {
     if (typeof config.spotifyAccessToken === 'string') {
       this.spotifyAccessToken = config.spotifyAccessToken;
     }
-    if (Array.isArray(config.authorizedHostUsernames)) {
-      this.authorizedHostHandles = new Set(
-        config.authorizedHostUsernames
-          .map((handle) => this.normalizeHandle(handle))
-          .filter((handle) => handle.length > 0)
-      );
+    if (config.connectedRoomId !== undefined) {
+      const nextRoomId = (config.connectedRoomId || '').trim();
+      this.activeLiveRoomId = nextRoomId || null;
+    }
+    if (config.verifiedRoomOwner !== undefined) {
+      const nextOwner = config.verifiedRoomOwner;
+      if (
+        nextOwner &&
+        nextOwner.verifiedByTransport === true &&
+        nextOwner.roomId?.trim() &&
+        nextOwner.ownerUserId?.trim()
+      ) {
+        this.verifiedRoomOwner = {
+          roomId: nextOwner.roomId.trim(),
+          ownerUserId: nextOwner.ownerUserId.trim(),
+          verifiedByTransport: true,
+        };
+      } else {
+        this.verifiedRoomOwner = null;
+      }
     }
     if (typeof config.modeBStreaming === 'boolean') {
       this.modeBStreaming = config.modeBStreaming;
@@ -1172,6 +1544,9 @@ export class SongRequestEngine {
         ? 'Local'
         : 'Stream';
 
+    const playable =
+      track.provider !== 'itunes_preview' && track.playable && track.status === 'playable';
+
     return {
       id: `sr_${track.provider}_${track.providerTrackId}_${Date.now()}`,
       title: track.title,
@@ -1183,19 +1558,22 @@ export class SongRequestEngine {
       sourceType,
       provider: track.provider,
       providerTrackId: track.providerTrackId,
-      playable: track.playable && track.status === 'playable',
-      ...(track.playbackSource?.audioUrl ? { audioUrl: track.playbackSource.audioUrl } : {}),
-      ...(track.externalUrl ? { externalUrl: track.externalUrl } : {}),
+      playable,
+      ...(playable && track.playbackSource?.audioUrl ? { audioUrl: track.playbackSource.audioUrl } : {}),
+      ...(track.externalUrl ? { externalUrl: track.externalUrl, sourcePageUrl: track.externalUrl } : {}),
       ...(track.coverArtUrl ? { thumbnailUrl: track.coverArtUrl } : {}),
       ...(track.playbackSource?.mimeType ? { mimeType: track.playbackSource.mimeType } : {}),
       platform,
       licenseType: track.licenseInfo.licenseName,
+      ...(track.licenseInfo.licenseUrl ? { licenseUrl: track.licenseInfo.licenseUrl } : {}),
       copyrightNotice: track.licenseInfo.attributionText,
       attribution: track.attribution,
       canonicalStatus: track.status,
       commercialCleared: track.licenseInfo.commercialCleared,
-      ...(track.playbackSource?.localAssetId ? { localAssetId: track.playbackSource.localAssetId } : {}),
-      ...(track.playbackSource?.localSessionTrackId
+      ...(playable && track.playbackSource?.localAssetId
+        ? { localAssetId: track.playbackSource.localAssetId }
+        : {}),
+      ...(playable && track.playbackSource?.localSessionTrackId
         ? { localSessionTrackId: track.playbackSource.localSessionTrackId }
         : {}),
       ...(track.unavailabilityReason ? { unavailabilityReason: track.unavailabilityReason } : {}),
@@ -1229,7 +1607,7 @@ export class SongRequestEngine {
       name: 'Command Received',
       stageNumber: 1,
       status: cleanQuery ? 'success' : 'failed',
-      summary: cleanQuery ? `Perintah !play diterima dari @${requester}` : 'Parameter judul lagu kosong',
+      summary: cleanQuery ? `Perintah !play diterima dari @${requester}` : 'Format salah. Ketik: !play <judul lagu>',
       technicalDetail: `RAW: !play ${cleanQuery} | Mode: ${this.operatingMode} | Source: ${isSimulation ? 'Simulated Chat' : 'Mode A Chat Event'}`,
     };
 
@@ -1237,7 +1615,12 @@ export class SongRequestEngine {
       name: 'Command Parsed',
       stageNumber: 2,
       status: cleanQuery.length >= 2 ? 'success' : 'failed',
-      summary: cleanQuery.length >= 2 ? `Query lagu valid: "${cleanQuery}"` : 'Query terlalu pendek (min 2 karakter)',
+      summary:
+        cleanQuery.length === 0
+          ? 'Format salah. Ketik: !play <judul lagu>'
+          : cleanQuery.length >= 2
+          ? `Query lagu valid: "${cleanQuery}"`
+          : 'Query terlalu pendek (min 2 karakter)',
       technicalDetail: `Command: !play | Query: "${cleanQuery}"`,
     };
 
@@ -1312,14 +1695,14 @@ export class SongRequestEngine {
     const cleanQuery = query.trim();
     const ctx = this.getCatalogContext();
     const statuses = this.catalogOrchestrator.getProviderStatuses(ctx);
-    const hasExtendedPlayableProviders = statuses.some(
-      (s) => s.supportsPlayableAudio && s.enabled
+    const hasAnyOrchestratorProvider = statuses.some(
+      (s) => s.enabled && (s.supportsPlayableAudio || s.id === 'itunes_preview')
     );
     const hasEnvYoutubeKey = Boolean(
       statuses.find((s) => s.id === 'youtube_music')?.configured
     );
 
-    if (hasExtendedPlayableProviders || hasEnvYoutubeKey) {
+    if (hasAnyOrchestratorProvider || hasEnvYoutubeKey) {
       const summary = await this.catalogOrchestrator.searchCatalog(cleanQuery, ctx);
       if (summary.tracks.length > 0) {
         const mapped = summary.tracks.map((track) => this.mapNormalizedTrackToItem(track, requester));
@@ -1486,6 +1869,7 @@ export class SongRequestEngine {
     query: string,
     isSimulation: boolean = false
   ): Promise<{ success: boolean; item?: SongRequestItem; error?: string }> {
+    const commandSessionGen = this.sessionGeneration;
     const cleanQuery = (query || '').trim();
     const policyCheck = this.validatePolicy(cleanQuery, username, isSimulation);
 
@@ -1517,6 +1901,13 @@ export class SongRequestEngine {
     }
 
     const resolution = await this.resolveSongFromProviders(cleanQuery, username);
+    if (commandSessionGen !== this.sessionGeneration) {
+      return {
+        success: false,
+        error: 'Permintaan lagu dibatalkan karena sesi LIVE telah berakhir atau berpindah.',
+      };
+    }
+
     const candidatePool = Array.isArray(resolution.candidates) && resolution.candidates.length > 0
       ? resolution.candidates
       : resolution.item
@@ -1551,7 +1942,7 @@ export class SongRequestEngine {
       this.state.playbackStatus === 'error' ||
       this.state.playbackStatus === 'waiting_for_source';
 
-    // Metadata-only catalog entries (YouTube Music, YouTube, Spotify) MUST NOT enter playback queue
+    // Metadata-only catalog entries (YouTube Music, YouTube, Spotify, iTunes preview) MUST NOT enter playback queue
     // and MUST NOT consume viewer cooldown.
     if (playableCandidates.length === 0) {
       const fallbackItem = resolution.metadataFallback || candidatePool[0];
@@ -1589,14 +1980,32 @@ export class SongRequestEngine {
       const failureReasons: string[] = [];
 
       for (let idx = 0; idx < maxAttempts; idx++) {
+        if (commandSessionGen !== this.sessionGeneration) {
+          return {
+            success: false,
+            error: 'Permintaan lagu dibatalkan karena sesi LIVE berubah.',
+          };
+        }
         const candidate = playableCandidates[idx];
         const streamCheck = await this.verifyCandidateStreamIfConfigured(candidate);
+        if (commandSessionGen !== this.sessionGeneration) {
+          return {
+            success: false,
+            error: 'Permintaan lagu dibatalkan karena sesi LIVE berubah.',
+          };
+        }
         if (!streamCheck.ok) {
           failureReasons.push(`${candidate.platform || candidate.provider}: ${streamCheck.reason || 'Stream tidak tersedia'}`);
           continue;
         }
 
         const started = await this.playItem(candidate);
+        if (commandSessionGen !== this.sessionGeneration) {
+          return {
+            success: false,
+            error: 'Pemutaran dibatalkan karena sesi LIVE berubah.',
+          };
+        }
         if (started) {
           // Consume cooldown ONLY after a valid, playable audio source starts cleanly.
           this.userLastRequestTime.set(username, Date.now());
@@ -1605,26 +2014,32 @@ export class SongRequestEngine {
             lastCatalogReference: null,
             lastTestPipelineResult: this.buildPipelineResult(cleanQuery, username, isSimulation, policyCheck, {
               resolved: true,
-              resolveSummary: `Sumber audio ditemukan (${formatCatalogPlatformLabel(candidate)}): "${candidate.title}"`,
+              resolveSummary: `Sumber audio full-length ditemukan (${formatCatalogPlatformLabel(candidate)}): "${candidate.title}"`,
               resolveDetail: `Provider: ${candidate.provider} | SourceType: ${candidate.sourceType} | Playable: true | Attempts: ${idx + 1}`,
               playbackStarted: true,
               playbackSummary: `Pemutaran dimulai melalui ${
-                nativeAudioBridge.isNativeAndroid()
+                this.nativeBridge.isNativeAndroid()
                   ? 'NativeMusicPlayer (MediaPlayer)'
                   : 'HTML5 Audio'
               }${idx > 0 ? ` setelah fallback ke kandidat #${idx + 1}` : ''}`,
             }),
           });
-          const previewNote = candidate.provider === 'itunes_preview' ? ' [Preview 30s]' : '';
           this.announce(
-            `🎵 [${isSimulation ? 'SIMULASI' : 'LIVE'}] @${username} memutar "${candidate.title}"${previewNote}`
+            `🎵 [${isSimulation ? 'SIMULASI' : 'LIVE'}] @${username} memutar "${candidate.title}"`
           );
-          return { success: true, item: candidate };
+          return { success: true, item: this.state.currentTrack || candidate };
         }
 
         failureReasons.push(
           `${candidate.platform || candidate.provider}: ${this.state.lastError || 'Gagal memulai audio'}`
         );
+      }
+
+      if (commandSessionGen !== this.sessionGeneration) {
+        return {
+          success: false,
+          error: 'Permintaan lagu dibatalkan karena sesi LIVE berubah.',
+        };
       }
 
       const combinedErr =
@@ -1648,12 +2063,31 @@ export class SongRequestEngine {
     let chosenCandidate: SongRequestItem | null = null;
     const queueCheckErrors: string[] = [];
     for (const cand of playableCandidates.slice(0, 5)) {
+      if (commandSessionGen !== this.sessionGeneration) {
+        return {
+          success: false,
+          error: 'Permintaan antrean dibatalkan karena sesi LIVE berubah.',
+        };
+      }
       const streamCheck = await this.verifyCandidateStreamIfConfigured(cand);
+      if (commandSessionGen !== this.sessionGeneration) {
+        return {
+          success: false,
+          error: 'Permintaan antrean dibatalkan karena sesi LIVE berubah.',
+        };
+      }
       if (streamCheck.ok) {
         chosenCandidate = cand;
         break;
       }
       queueCheckErrors.push(`${cand.platform || cand.provider}: ${streamCheck.reason || 'Stream tidak tersedia'}`);
+    }
+
+    if (commandSessionGen !== this.sessionGeneration) {
+      return {
+        success: false,
+        error: 'Permintaan antrean dibatalkan karena sesi LIVE berubah.',
+      };
     }
 
     if (!chosenCandidate) {
@@ -1755,6 +2189,7 @@ export class SongRequestEngine {
 
   public async playItem(item: SongRequestItem): Promise<boolean> {
     const gen = ++this.playbackGeneration;
+    const sessionGen = this.sessionGeneration;
     const prevTrack = this.state.currentTrack;
     const prevSessionId = this.activePlaybackSessionId;
     this.activePlaybackSessionId = null;
@@ -1762,7 +2197,7 @@ export class SongRequestEngine {
     if (prevTrack && prevSessionId) {
       this.recordSessionHistory(prevTrack, 'skipped', undefined, prevSessionId);
     }
-    if (gen !== this.playbackGeneration) return false;
+    if (gen !== this.playbackGeneration || sessionGen !== this.sessionGeneration) return false;
 
     if (!isPlayableSongRequestItem(item)) {
       const metadataRefItem: SongRequestItem = {
@@ -1787,7 +2222,7 @@ export class SongRequestEngine {
     }
 
     await playbackCoordinator.acquireMusicFocus('song_request');
-    if (gen !== this.playbackGeneration) return false;
+    if (gen !== this.playbackGeneration || sessionGen !== this.sessionGeneration) return false;
 
     const activeItem = item;
     let authorizedUrl = '';
@@ -1805,6 +2240,7 @@ export class SongRequestEngine {
       );
       if (
         gen !== this.playbackGeneration ||
+        sessionGen !== this.sessionGeneration ||
         playbackCoordinator.getSnapshot().activeChannel !== 'song_request'
       ) {
         return false;
@@ -1826,7 +2262,7 @@ export class SongRequestEngine {
       }
 
       localMimeType = localResolution.mimeType || localResolution.blob.type || 'audio/mpeg';
-      if (nativeAudioBridge.isNativeAndroid()) {
+      if (this.nativeBridge.isNativeAndroid()) {
         const maxNativeBytes = 18 * 1024 * 1024;
         if (localResolution.blob.size > maxNativeBytes) {
           const msg = `Ukuran file lokal "${activeItem.title}" melebihi batas aman pemutaran native (${Math.round(localResolution.blob.size / (1024 * 1024))} MB > 18 MB).`;
@@ -1844,6 +2280,9 @@ export class SongRequestEngine {
           return false;
         }
         localBase64Audio = await this.blobToBase64Chunked(localResolution.blob);
+        if (gen !== this.playbackGeneration || sessionGen !== this.sessionGeneration) {
+          return false;
+        }
       } else {
         this.activeLocalObjectUrl = URL.createObjectURL(localResolution.blob);
         authorizedUrl = this.activeLocalObjectUrl;
@@ -1876,8 +2315,9 @@ export class SongRequestEngine {
     const sessionId = `sr_session_${Date.now()}_${gen}_${Math.random().toString(36).slice(2, 6)}`;
     this.activePlaybackSessionId = sessionId;
 
-    // Android Native MediaPlayer Path (persists in CompanionService foreground process)
-    if (nativeAudioBridge.isNativeAndroid()) {
+    // Android Native MediaPlayer Path (tunggu konfirmasi preparing -> playing / error sebelum sukses)
+    if (this.nativeBridge.isNativeAndroid()) {
+      this.attachNativeListeners();
       this.updateState({
         currentTrack: activeItem,
         isPlaying: false,
@@ -1890,19 +2330,59 @@ export class SongRequestEngine {
         lastError: null,
       });
 
-      const res = await nativeAudioBridge.playMusicTrack({
-        trackId: activeItem.id,
-        title: activeItem.title,
-        artist: activeItem.artist,
-        ...(localBase64Audio ? { base64Audio: localBase64Audio } : { sourceUri: authorizedUrl }),
-        mimeType: localMimeType || 'audio/mpeg',
-        volume: this.effectiveVolumeUnit(),
-      });
+      const waiterPromise = this.armNativePrepareWaiter(activeItem.id, gen, sessionGen);
 
-      if (gen !== this.playbackGeneration) return false;
+      let res: {
+        success: boolean;
+        status?: string;
+        message?: string;
+      };
+      try {
+        res = await this.nativeBridge.playMusicTrack({
+          trackId: activeItem.id,
+          title: activeItem.title,
+          artist: activeItem.artist,
+          ...(localBase64Audio ? { base64Audio: localBase64Audio } : { sourceUri: authorizedUrl }),
+          mimeType: localMimeType || 'audio/mpeg',
+          volume: this.effectiveVolumeUnit(),
+        });
+      } catch (err: any) {
+        const errMsg = err?.message || 'Gagal memanggil native playMusicTrack.';
+        this.cancelPendingNativeWaiter(errMsg);
+        await waiterPromise.catch(() => undefined);
+        if (gen !== this.playbackGeneration || sessionGen !== this.sessionGeneration) {
+          return false;
+        }
+        if (this.activePlaybackSessionId === sessionId) {
+          this.activePlaybackSessionId = null;
+        }
+        this.updateState({
+          isPlaying: false,
+          playbackStatus: 'error',
+          currentTimeSec: 0,
+          audioPlaybackMode: 'idle',
+          audioSourceResolved: false,
+          audioRoutedToStream: false,
+          lastError: errMsg,
+        });
+        return false;
+      }
+
+      if (gen !== this.playbackGeneration || sessionGen !== this.sessionGeneration) {
+        this.cancelPendingNativeWaiter('Pemutaran native dibatalkan karena sesi atau generasi berubah.');
+        if (sessionGen !== this.sessionGeneration) {
+          await this.nativeBridge.stopMusicTrack().catch(() => undefined);
+        }
+        return false;
+      }
+
       if (!res.success) {
         const msg = res.message || 'Gagal memulai pemutaran di Android MediaPlayer.';
-        this.activePlaybackSessionId = null;
+        this.cancelPendingNativeWaiter(msg);
+        await waiterPromise.catch(() => undefined);
+        if (this.activePlaybackSessionId === sessionId) {
+          this.activePlaybackSessionId = null;
+        }
         this.updateState({
           isPlaying: false,
           playbackStatus: 'error',
@@ -1915,6 +2395,67 @@ export class SongRequestEngine {
         return false;
       }
 
+      if (res.status === 'playing' && this.pendingNativeWaiter) {
+        const snap = await this.nativeBridge.getMusicStatus().catch(() => null);
+        this.resolvePendingNativeWaiter(activeItem.id, {
+          ok: true,
+          durationMs: snap && snap.durationMs > 0 ? snap.durationMs : undefined,
+        });
+      }
+
+      const confirmResult = await waiterPromise;
+      if (gen !== this.playbackGeneration || sessionGen !== this.sessionGeneration) {
+        if (sessionGen !== this.sessionGeneration) {
+          await this.nativeBridge.stopMusicTrack().catch(() => undefined);
+        }
+        return false;
+      }
+
+      if (!confirmResult.ok) {
+        const msg = confirmResult.errorMessage || 'Android MediaPlayer gagal menyiapkan stream audio.';
+        this.stopNativePositionPoll();
+        await this.nativeBridge.stopMusicTrack().catch(() => undefined);
+        if (gen !== this.playbackGeneration || sessionGen !== this.sessionGeneration) {
+          return false;
+        }
+        if (this.activePlaybackSessionId === sessionId) {
+          this.activePlaybackSessionId = null;
+        }
+        this.updateState({
+          isPlaying: false,
+          playbackStatus: 'error',
+          currentTimeSec: 0,
+          audioPlaybackMode: 'idle',
+          audioSourceResolved: false,
+          audioRoutedToStream: false,
+          lastError: msg,
+        });
+        return false;
+      }
+
+      const confirmedDurSec =
+        confirmResult.durationMs && confirmResult.durationMs > 0
+          ? Math.round(confirmResult.durationMs / 1000)
+          : activeItem.durationSec || 0;
+      const confirmedTrack: SongRequestItem =
+        confirmedDurSec > 0 && confirmedDurSec !== activeItem.durationSec
+          ? { ...activeItem, durationSec: confirmedDurSec }
+          : activeItem;
+
+      if (this.activePlaybackSessionId === sessionId) {
+        this.recordSessionHistory(confirmedTrack, 'playing', undefined, sessionId);
+      }
+      this.updateState({
+        currentTrack: confirmedTrack,
+        isPlaying: true,
+        playbackStatus: 'playing',
+        durationSec: confirmedDurSec,
+        audioPlaybackMode: 'native_android_media',
+        audioSourceResolved: true,
+        audioRoutedToStream: true,
+        lastCatalogReference: null,
+        lastError: null,
+      });
       this.startNativePositionPoll();
       return true;
     }
@@ -1951,13 +2492,16 @@ export class SongRequestEngine {
     try {
       if (
         gen !== this.playbackGeneration ||
+        sessionGen !== this.sessionGeneration ||
         playbackCoordinator.getSnapshot().activeChannel !== 'song_request'
       ) {
         await this.stopActivePlaybackOnly();
-        this.updateState({
-          isPlaying: false,
-          playbackStatus: this.state.currentTrack ? 'paused' : 'idle',
-        });
+        if (sessionGen === this.sessionGeneration) {
+          this.updateState({
+            isPlaying: false,
+            playbackStatus: this.state.currentTrack ? 'paused' : 'idle',
+          });
+        }
         return false;
       }
       this.audioElement.volume = this.effectiveVolumeUnit();
@@ -1966,23 +2510,31 @@ export class SongRequestEngine {
       await this.audioElement.play();
       if (
         gen !== this.playbackGeneration ||
+        sessionGen !== this.sessionGeneration ||
         playbackCoordinator.getSnapshot().activeChannel !== 'song_request'
       ) {
         await this.stopActivePlaybackOnly();
-        this.updateState({
-          isPlaying: false,
-          playbackStatus: this.state.currentTrack ? 'paused' : 'idle',
-        });
+        if (sessionGen === this.sessionGeneration) {
+          this.updateState({
+            isPlaying: false,
+            playbackStatus: this.state.currentTrack ? 'paused' : 'idle',
+          });
+        }
         return false;
       }
       const actualDur =
         Number.isFinite(this.audioElement.duration) && this.audioElement.duration > 0
           ? Math.round(this.audioElement.duration)
           : activeItem.durationSec || 0;
+      const confirmedTrack: SongRequestItem =
+        actualDur > 0 && actualDur !== activeItem.durationSec
+          ? { ...activeItem, durationSec: actualDur }
+          : activeItem;
       if (this.activePlaybackSessionId === sessionId) {
-        this.recordSessionHistory(activeItem, 'playing', undefined, sessionId);
+        this.recordSessionHistory(confirmedTrack, 'playing', undefined, sessionId);
       }
       this.updateState({
+        currentTrack: confirmedTrack,
         isPlaying: true,
         playbackStatus: 'playing',
         durationSec: actualDur,
@@ -1994,14 +2546,13 @@ export class SongRequestEngine {
       });
       return true;
     } catch (err: any) {
-      if (gen !== this.playbackGeneration) return false;
+      if (gen !== this.playbackGeneration || sessionGen !== this.sessionGeneration) return false;
       const msg = err?.message || 'Pemutaran audio ditolak oleh browser atau format tidak didukung.';
-      this.recordSessionHistory(activeItem, 'error', msg, sessionId);
       if (this.activePlaybackSessionId === sessionId) {
         this.activePlaybackSessionId = null;
       }
       await this.stopActivePlaybackOnly();
-      if (gen !== this.playbackGeneration) return false;
+      if (gen !== this.playbackGeneration || sessionGen !== this.sessionGeneration) return false;
       this.updateState({
         isPlaying: false,
         playbackStatus: 'error',
@@ -2017,8 +2568,9 @@ export class SongRequestEngine {
 
   private async stopActivePlaybackOnly() {
     this.stopNativePositionPoll();
-    if (nativeAudioBridge.isNativeAndroid()) {
-      await nativeAudioBridge.stopMusicTrack();
+    this.cancelPendingNativeWaiter('Playback dihentikan.');
+    if (this.nativeBridge.isNativeAndroid()) {
+      await this.nativeBridge.stopMusicTrack().catch(() => undefined);
     }
     if (this.audioElement) {
       this.suppressAudioEvents = true;
@@ -2050,6 +2602,7 @@ export class SongRequestEngine {
     lastSkippedTitle?: string;
     lastFailureMessage?: string;
   }> {
+    const startSessionGen = this.sessionGeneration;
     let skippedInvalidCount = 0;
     let failedCount = 0;
     let lastSkippedTitle: string | undefined;
@@ -2057,6 +2610,15 @@ export class SongRequestEngine {
     let lastFailureMessage: string | undefined;
 
     while (this.state.queue.length > 0) {
+      if (startSessionGen !== this.sessionGeneration) {
+        return {
+          started: false,
+          skippedInvalidCount,
+          failedCount,
+          lastSkippedTitle,
+          lastFailureMessage: 'Antrean dihentikan karena sesi LIVE berubah.',
+        };
+      }
       const candidate = this.state.queue[0];
       const remaining = this.state.queue.slice(1);
       this.updateState({
@@ -2072,10 +2634,19 @@ export class SongRequestEngine {
 
       const genBeforePlay = this.playbackGeneration;
       const started = await this.playItem(candidate);
+      if (startSessionGen !== this.sessionGeneration) {
+        return {
+          started: false,
+          skippedInvalidCount,
+          failedCount,
+          lastSkippedTitle,
+          lastFailureMessage: 'Antrean dihentikan karena sesi LIVE berubah.',
+        };
+      }
       if (started) {
         return {
           started: true,
-          playedTrack: candidate,
+          playedTrack: this.state.currentTrack || candidate,
           skippedInvalidCount,
           failedCount,
           lastSkippedTitle,
@@ -2098,8 +2669,20 @@ export class SongRequestEngine {
         this.state.lastError || `Gagal memutar "${candidate.title}".`;
     }
 
+    if (startSessionGen !== this.sessionGeneration) {
+      return {
+        started: false,
+        skippedInvalidCount,
+        failedCount,
+        lastSkippedTitle,
+      };
+    }
+
     if (failedCount > 0 || skippedInvalidCount > 0) {
       await this.stopActivePlaybackOnly();
+      if (startSessionGen !== this.sessionGeneration) {
+        return { started: false, skippedInvalidCount, failedCount, lastSkippedTitle };
+      }
       const summaryMessage =
         failedCount > 0 && skippedInvalidCount > 0
           ? `${failedCount} lagu gagal diputar dan ${skippedInvalidCount} item non-playable dilewati (${lastFailureMessage || 'Error playback'}).`
@@ -2288,7 +2871,7 @@ export class SongRequestEngine {
       stageNumber: 6,
       status: policyCheck.passed ? 'pending' : 'failed',
       summary: 'Pemutaran belum dimulai; menunggu sumber audio berizin yang benar-benar playable',
-      technicalDetail: nativeAudioBridge.isNativeAndroid()
+      technicalDetail: this.nativeBridge.isNativeAndroid()
         ? 'Engine: Android MediaPlayer + MediaSession (CompanionService foreground)'
         : 'Engine: HTML5 Audio Element',
     };
@@ -2299,9 +2882,9 @@ export class SongRequestEngine {
       stageNumber: 7,
       status: policyCheck.passed ? 'pending' : 'failed',
       summary: isModeB
-        ? 'Output audio Mode B belum aktif; audio pemutar mendukung AudioPlaybackCapture (mix/internal)'
+        ? 'Output audio Mode B belum aktif; kedatangan frame PCM ke encoder RTMP Mode B belum terverifikasi sebelum playback berjalan'
         : 'Output audio belum aktif; penangkapan audio oleh TikTok LIVE tidak dapat diverifikasi otomatis di Mode A',
-      technicalDetail: `Mode: ${this.operatingMode} | PlaybackStatus: ${this.state.playbackStatus} | AudioRouted: false | NativeAndroid: ${nativeAudioBridge.isNativeAndroid()}`,
+      technicalDetail: `Mode: ${this.operatingMode} | PlaybackStatus: ${this.state.playbackStatus} | AudioRouted: false | NativeAndroid: ${this.nativeBridge.isNativeAndroid()}`,
     };
 
     return {
@@ -2356,7 +2939,7 @@ export class SongRequestEngine {
             : 'failed'
           : 'failed',
       summary: outcome.playbackSummary,
-      technicalDetail: nativeAudioBridge.isNativeAndroid()
+      technicalDetail: this.nativeBridge.isNativeAndroid()
         ? 'Engine: Android MediaPlayer + MediaSession (ALLOW_CAPTURE_BY_ALL)'
         : 'Engine: HTML5 Audio Element',
     };
@@ -2367,18 +2950,17 @@ export class SongRequestEngine {
       ? 'Belum ada pemutaran audio aktif yang dirutekan ke output perangkat atau overlay'
       : isModeB
       ? this.modeBAudioSource === 'microphone'
-        ? 'Audio diputar di perangkat; sumber audio Mode B saat ini disetel ke Microphone saja'
+        ? 'Audio diputar di speaker perangkat; sumber audio Mode B saat ini disetel ke Microphone saja'
         : this.modeBStreaming
-        ? `Audio diputar dengan ALLOW_CAPTURE_BY_ALL dan siap dicampur ke encoder Mode B (${this.modeBAudioSource})`
-        : 'Audio diputar di perangkat dengan izin AudioPlaybackCapture untuk Mode B RTMP'
+        ? `Audio diputar dengan ALLOW_CAPTURE_BY_ALL (${this.modeBAudioSource}); kedatangan frame PCM aktual ke encoder RTMP Mode B tidak diverifikasi telemetri real-time`
+        : 'Audio diputar di perangkat dengan izin ALLOW_CAPTURE_BY_ALL; encoder Mode B belum aktif'
       : this.state.audioRoutedToStream
       ? 'Audio perangkat & sinkronisasi Studio/HUD aktif; penangkapan audio oleh siaran TikTok LIVE belum terverifikasi otomatis'
       : 'Playback perangkat sedang disiapkan; penangkapan audio oleh TikTok LIVE belum terverifikasi';
 
+    // Jujur: speaker/player aktif !== konfirmasi PCM tiba di RTMP encoder, sehingga Mode B tidak mengklaim 'success'.
     const stage7Status: SongRequestTestStage['status'] = !isLocalAudioActive
       ? 'failed'
-      : isModeB && this.modeBStreaming && this.modeBAudioSource !== 'microphone'
-      ? 'success'
       : 'warning';
 
     const stage7: SongRequestTestStage = {
@@ -2386,7 +2968,7 @@ export class SongRequestEngine {
       stageNumber: 7,
       status: stage7Status,
       summary: stage7Summary,
-      technicalDetail: `Mode: ${this.operatingMode} | PlaybackStatus: ${this.state.playbackStatus} | DeviceRouted: ${this.state.audioRoutedToStream} | ModeBStreaming: ${this.modeBStreaming} (${this.modeBAudioSource}) | NativeAndroid: ${nativeAudioBridge.isNativeAndroid()}`,
+      technicalDetail: `Mode: ${this.operatingMode} | PlaybackStatus: ${this.state.playbackStatus} | DeviceRouted: ${this.state.audioRoutedToStream} | ModeBStreaming: ${this.modeBStreaming} (${this.modeBAudioSource}) | PcmTelemetryVerified: false | NativeAndroid: ${this.nativeBridge.isNativeAndroid()}`,
     };
 
     const overallSuccess =
@@ -2419,8 +3001,8 @@ export class SongRequestEngine {
 
   // Public Controls
   public async pause(): Promise<void> {
-    if (nativeAudioBridge.isNativeAndroid()) {
-      const res = await nativeAudioBridge.pauseMusicTrack();
+    if (this.nativeBridge.isNativeAndroid()) {
+      const res = await this.nativeBridge.pauseMusicTrack();
       this.stopNativePositionPoll();
       this.updateState({
         isPlaying: false,
@@ -2490,8 +3072,8 @@ export class SongRequestEngine {
 
     await playbackCoordinator.acquireMusicFocus('song_request');
 
-    if (nativeAudioBridge.isNativeAndroid()) {
-      const res = await nativeAudioBridge.resumeMusicTrack();
+    if (this.nativeBridge.isNativeAndroid()) {
+      const res = await this.nativeBridge.resumeMusicTrack();
       if (res.success) {
         this.startNativePositionPoll();
         this.updateState({
@@ -2699,8 +3281,8 @@ export class SongRequestEngine {
     if (this.audioElement) {
       this.audioElement.volume = unit;
     }
-    if (nativeAudioBridge.isNativeAndroid()) {
-      void nativeAudioBridge.setMusicVolume(unit);
+    if (this.nativeBridge.isNativeAndroid()) {
+      void this.nativeBridge.setMusicVolume(unit);
     }
   }
 
@@ -2710,8 +3292,8 @@ export class SongRequestEngine {
     if (this.audioElement) {
       this.audioElement.volume = unit;
     }
-    if (nativeAudioBridge.isNativeAndroid()) {
-      void nativeAudioBridge.setMusicVolume(unit);
+    if (this.nativeBridge.isNativeAndroid()) {
+      void this.nativeBridge.setMusicVolume(unit);
     }
   }
 
@@ -2756,7 +3338,13 @@ export class SongRequestEngine {
         ...(snapshot.thumbnailUrl ? { thumbnailUrl: snapshot.thumbnailUrl } : {}),
         durationSec: snapshot.durationSec,
         ...(snapshot.externalUrl ? { externalUrl: snapshot.externalUrl } : {}),
+        ...(snapshot.sourcePageUrl ? { sourcePageUrl: snapshot.sourcePageUrl } : {}),
         requester: snapshot.requester,
+        ...(snapshot.rightsHolder ? { rightsHolder: snapshot.rightsHolder } : {}),
+        ...(snapshot.licenseType ? { licenseType: snapshot.licenseType } : {}),
+        ...(snapshot.licenseUrl ? { licenseUrl: snapshot.licenseUrl } : {}),
+        ...(snapshot.copyrightNotice ? { copyrightNotice: snapshot.copyrightNotice } : {}),
+        ...(snapshot.attribution ? { attribution: snapshot.attribution } : {}),
         startedAt: now,
         updatedAt: now,
         timestamp: now,
@@ -2771,9 +3359,15 @@ export class SongRequestEngine {
 
     const updatedHistory = this.state.history.map((entry, idx) => {
       if (idx !== existingIndex) return entry;
+      const nextDuration = item.durationSec > 0 ? item.durationSec : entry.durationSec;
       return {
         ...entry,
         status,
+        durationSec: nextDuration,
+        trackSnapshot:
+          nextDuration > 0 && nextDuration !== entry.trackSnapshot.durationSec
+            ? { ...entry.trackSnapshot, durationSec: nextDuration }
+            : entry.trackSnapshot,
         updatedAt: now,
         ...(status === 'error' && errorMessage ? { errorMessage } : { errorMessage: undefined }),
       };
@@ -2785,6 +3379,15 @@ export class SongRequestEngine {
 
   public destroy() {
     this.stopNativePositionPoll();
+    this.cancelPendingNativeWaiter('SongRequestEngine dihancurkan.');
+    if (this.nativeMusicStateHandle) {
+      void this.nativeMusicStateHandle.remove().catch(() => {});
+      this.nativeMusicStateHandle = null;
+    }
+    if (this.nativeMusicTransportHandle) {
+      void this.nativeMusicTransportHandle.remove().catch(() => {});
+      this.nativeMusicTransportHandle = null;
+    }
     if (this.busUnsubscribe) {
       this.busUnsubscribe();
       this.busUnsubscribe = null;
