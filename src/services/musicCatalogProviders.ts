@@ -922,7 +922,10 @@ export function classifyCommercialCcLicenseUrl(
     return { cleared: false, kind: 'rejected', label: 'Unrecognized / Unverified CC License' };
   }
 
+  const rawAuthorityMatch = /^https:\/\/([^/]+)(?:\/|$)/i.exec(trimmed);
   if (
+    !rawAuthorityMatch ||
+    rawAuthorityMatch[1].toLowerCase() !== 'creativecommons.org' ||
     parsed.protocol !== 'https:' ||
     parsed.hostname.toLowerCase() !== 'creativecommons.org' ||
     parsed.host.toLowerCase() !== 'creativecommons.org' ||

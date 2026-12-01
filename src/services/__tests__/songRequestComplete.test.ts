@@ -1351,6 +1351,11 @@ async function runTests(): Promise<void> {
       'http://creativecommons.org/licenses/by/4.0/',
       'https://user@creativecommons.org/licenses/by/4.0/',
       'https://user:pass@creativecommons.org/licenses/by/4.0/',
+      'https://creativecommons.org:443/licenses/by/4.0/',
+      'https://creativecommons.org:443/licenses/by-sa/4.0/',
+      'https://creativecommons.org:443/publicdomain/zero/1.0/',
+      'https://creativecommons.org:443/publicdomain/mark/1.0/',
+      'https://creativecommons.org:/licenses/by/4.0/',
       'https://creativecommons.org:8443/licenses/by/4.0/',
       'https://creativecommons.org/licenses/%62%79/4.0/',
       'https://creativecommons.org/licenses/by//4.0/',
@@ -1359,6 +1364,22 @@ async function runTests(): Promise<void> {
     for (const url of rejectedLicenseUrls) {
       assertEqual(isCommercialClearedLicenseUrl(url), false, `13a-reject: ${String(url)}`);
     }
+
+    const explicitPortBy = classifyCommercialCcLicenseUrl('https://creativecommons.org:443/licenses/by/4.0/');
+    assertEqual(explicitPortBy.cleared, false, '13a-port443-1: explicit :443 CC BY is rejected');
+    assertEqual(explicitPortBy.kind, 'rejected', '13a-port443-2: explicit :443 CC BY kind is rejected');
+
+    const explicitPortBySa = classifyCommercialCcLicenseUrl('https://creativecommons.org:443/licenses/by-sa/4.0/');
+    assertEqual(explicitPortBySa.cleared, false, '13a-port443-3: explicit :443 CC BY-SA is rejected');
+    assertEqual(explicitPortBySa.kind, 'rejected', '13a-port443-4: explicit :443 CC BY-SA kind is rejected');
+
+    const canonicalBy = classifyCommercialCcLicenseUrl('https://creativecommons.org/licenses/by/4.0/');
+    assertEqual(canonicalBy.cleared, true, '13a-canonical-1: canonical CC BY without port accepted');
+    assertEqual(canonicalBy.kind, 'cc_by', '13a-canonical-2: canonical CC BY classified as cc_by');
+
+    const canonicalCc0 = classifyCommercialCcLicenseUrl('https://creativecommons.org/publicdomain/zero/1.0/');
+    assertEqual(canonicalCc0.cleared, true, '13a-canonical-3: canonical CC0 without port accepted');
+    assertEqual(canonicalCc0.kind, 'cc0', '13a-canonical-4: canonical CC0 classified as cc0');
 
     const pdmClass = classifyCommercialCcLicenseUrl('https://creativecommons.org/publicdomain/mark/1.0/');
     assertEqual(pdmClass.cleared, false, '13a-pdm1: PDM is not commercial cleared');
