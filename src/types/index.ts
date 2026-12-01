@@ -648,6 +648,8 @@ export interface UnifiedQueueItem {
     | 'Backend'
     | 'Jamendo'
     | 'Archive'
+    | 'Wikimedia'
+    | 'iTunes'
     | 'Stream';
   addedAt: number;
   status: QueueItemStatus;
@@ -672,6 +674,8 @@ export interface SongRequest {
     | 'Backend'
     | 'Jamendo'
     | 'Archive'
+    | 'Wikimedia'
+    | 'iTunes'
     | 'Stream';
   status: 'playing' | 'queued' | 'played';
   requestedAt: number;

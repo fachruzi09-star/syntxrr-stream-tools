@@ -439,15 +439,25 @@ export default function App() {
         // Apply audio volumes (canonical 0.0-1.0)
         const initialVolumeUnit = normalizeUnitVolume(savedSettings.audioVolume, 0.85);
         audioEngine.setVolume(initialVolumeUnit);
+        const initialHostHandles = [
+          savedSettings.tiktokUsername,
+          savedTikTokAccount.username,
+          tiktokLiveConnector.getStatus().username,
+        ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
         songRequestEngine.configureContext({
           operatingMode: savedSettings.operatingMode,
           youtubeApiKey: savedSettings.youtubeApiKey || '',
           spotifyAccessToken: savedSettings.spotifyAccessToken || '',
           volumeUnit: initialVolumeUnit,
+          authorizedHostUsernames: initialHostHandles,
+          modeBStreaming: false,
+          modeBAudioSource: savedSettings.modeBAudioSource || 'mix',
           catalogContext: {
             backendUrl: import.meta.env.VITE_MUSIC_BACKEND_URL || '',
             jamendoClientId: import.meta.env.VITE_JAMENDO_CLIENT_ID || '',
             jamendoCommercialLicensed: import.meta.env.VITE_JAMENDO_COMMERCIAL_LICENSED === 'true',
+            enableItunesCatalog: true,
+            enableWikimediaCatalog: true,
             enableOpenCcCatalog: true,
             enableLocalAuthorizedCatalog: true,
             verifyRemoteStreamAvailability: false,
@@ -534,6 +544,11 @@ export default function App() {
     return songRequestEngine.subscribe(setSrState);
   }, []);
 
+  // Synchronize App-level music mute flag with SongRequestEngine changes (e.g. from StudioView)
+  useEffect(() => {
+    setMusicMuted(srState.muted);
+  }, [srState.muted]);
+
   // Persist Song Request history sequentially only AFTER startup hydration succeeds
   useEffect(() => {
     if (!srHistorySyncReadyRef.current) return;
@@ -550,15 +565,25 @@ export default function App() {
 
   // Keep Song Request Engine context synchronized with app configuration and lazy authorized catalogs
   useEffect(() => {
+    const authorizedHostUsernames = [
+      settings.tiktokUsername,
+      tiktokAccount.username,
+      tiktokStatus.username,
+    ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
     songRequestEngine.configureContext({
       operatingMode: settings.operatingMode,
       youtubeApiKey: settings.youtubeApiKey || '',
       spotifyAccessToken: settings.spotifyAccessToken || '',
       volumeUnit: normalizeUnitVolume(settings.audioVolume, 0.85),
+      authorizedHostUsernames,
+      modeBStreaming: modeBStatus.isStreaming,
+      modeBAudioSource: settings.modeBAudioSource || 'mix',
       catalogContext: {
         backendUrl: import.meta.env.VITE_MUSIC_BACKEND_URL || '',
         jamendoClientId: import.meta.env.VITE_JAMENDO_CLIENT_ID || '',
         jamendoCommercialLicensed: import.meta.env.VITE_JAMENDO_COMMERCIAL_LICENSED === 'true',
+        enableItunesCatalog: true,
+        enableWikimediaCatalog: true,
         enableOpenCcCatalog: true,
         enableLocalAuthorizedCatalog: true,
         verifyRemoteStreamAvailability: false,
@@ -588,6 +613,11 @@ export default function App() {
     settings.youtubeApiKey,
     settings.spotifyAccessToken,
     settings.audioVolume,
+    settings.tiktokUsername,
+    settings.modeBAudioSource,
+    tiktokAccount.username,
+    tiktokStatus.username,
+    modeBStatus.isStreaming,
   ]);
 
   // Synchronize manual audioEngine playback state and automatic track progression
@@ -1391,12 +1421,17 @@ export default function App() {
     await StorageService.saveIntegrations(newIntegrations);
   };
 
-  // Sinkronisasi status konektor TikTok LIVE Mode A yang sebenarnya (tanpa status palsu).
+  // Sinkronisasi status konektor TikTok LIVE yang sebenarnya (tanpa status palsu).
   useEffect(() => {
+    let wasTrulyConnected = false;
     const unsubscribe = tiktokLiveConnector.subscribe((nextStatus) => {
       setTiktokStatus(nextStatus);
       const trulyConnected =
         nextStatus.state === 'connected_direct' || nextStatus.state === 'connected_euler';
+      if (trulyConnected !== wasTrulyConnected) {
+        wasTrulyConnected = trulyConnected;
+        songRequestEngine.handleLiveConnectionChange(trulyConnected, Date.now());
+      }
       setIntegrations((prev) => {
         let changed = false;
         const next = prev.map((item) => {
@@ -1865,7 +1900,7 @@ export default function App() {
     setSongRequests(updated);
     await StorageService.saveSongRequests(updated);
 
-    if (isModeAOperatingMode(settings.operatingMode) && newRequest.title?.trim()) {
+    if (newRequest.title?.trim()) {
       await songRequestEngine.handlePlayCommand(
         newRequest.requesterName || 'Streamer',
         newRequest.title.trim(),
@@ -2536,8 +2571,15 @@ export default function App() {
 
   const handleHudMusicVolume = (percent: number) => {
     const unit = percentToUnitVolume(percent, 0.85);
-    if (!musicMuted) audioEngine.setVolume(unit);
-    songRequestEngine.setVolume(Math.round(unit * 100));
+    const shouldMute = unit <= 0;
+    if (shouldMute !== (musicMuted || srState.muted)) {
+      setMusicMuted(shouldMute);
+      songRequestEngine.setMuted(shouldMute);
+    }
+    audioEngine.setVolume(shouldMute ? 0 : unit);
+    if (!shouldMute) {
+      songRequestEngine.setVolume(Math.round(unit * 100));
+    }
     void handleUpdateSettings({ ...settings, audioVolume: unit });
   };
 

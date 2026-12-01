@@ -14,7 +14,9 @@ import {
 
 interface ViewerRequestPortalProps {
   queue: UnifiedQueueItem[];
-  onSubmitRequest: (request: Omit<UnifiedQueueItem, 'id' | 'addedAt'>) => { success: boolean; message: string };
+  onSubmitRequest: (
+    request: Omit<UnifiedQueueItem, 'id' | 'addedAt'>
+  ) => { success: boolean; message: string } | Promise<{ success: boolean; message: string }>;
 }
 
 export const ViewerRequestPortal: React.FC<ViewerRequestPortalProps> = ({
@@ -24,9 +26,10 @@ export const ViewerRequestPortal: React.FC<ViewerRequestPortalProps> = ({
   const [songInput, setSongInput] = useState('');
   const [artistInput, setArtistInput] = useState('');
   const [requesterName, setRequesterName] = useState('');
-  const [sourceType, setSourceType] = useState<MusicSourceType>('youtube');
+  const [sourceType, setSourceType] = useState<MusicSourceType>('viewer_request');
   const [platform, setPlatform] = useState<'TikTok' | 'Twitch' | 'YouTube' | 'Spotify' | 'Manual'>('TikTok');
   const [notes, setNotes] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
   // Auto-detect source if URL is pasted
@@ -41,8 +44,9 @@ export const ViewerRequestPortal: React.FC<ViewerRequestPortalProps> = ({
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     if (!songInput.trim()) {
       setFeedback({ type: 'error', message: 'Please enter a song title or valid URL.' });
       return;
@@ -73,24 +77,34 @@ export const ViewerRequestPortal: React.FC<ViewerRequestPortalProps> = ({
       }
     }
 
-    const result = onSubmitRequest({
-      title,
-      artist: artistInput.trim() || (isUrl ? 'Web Link' : 'Unknown Artist'),
-      source: sourceType,
-      externalUrl,
-      requesterName: requesterName.trim(),
-      platform,
-      status: 'pending',
-      notes: notes.trim() || undefined,
-    });
+    setSubmitting(true);
+    try {
+      const result = await onSubmitRequest({
+        title,
+        artist: artistInput.trim() || (isUrl ? 'Web Link' : 'Unknown Artist'),
+        source: sourceType,
+        externalUrl,
+        requesterName: requesterName.trim(),
+        platform,
+        status: 'pending',
+        notes: notes.trim() || undefined,
+      });
 
-    if (result.success) {
-      setFeedback({ type: 'success', message: result.message });
-      setSongInput('');
-      setArtistInput('');
-      setNotes('');
-    } else {
-      setFeedback({ type: 'error', message: result.message });
+      if (result.success) {
+        setFeedback({ type: 'success', message: result.message });
+        setSongInput('');
+        setArtistInput('');
+        setNotes('');
+      } else {
+        setFeedback({ type: 'error', message: result.message });
+      }
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Gagal mengirim permintaan lagu.',
+      });
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -109,7 +123,7 @@ export const ViewerRequestPortal: React.FC<ViewerRequestPortalProps> = ({
             Viewer Song Request Portal
           </h3>
           <p className="text-xs text-[var(--app-text-secondary)]">
-            Submit your song to the streamer&apos;s queue. In Stage 2, requests are simulated locally with full validation.
+            Kirim judul lagu untuk diputar langsung lewat multi-provider katalog gratis, atau tempel tautan YouTube/Spotify sebagai kartu antrean.
           </p>
         </div>
 
@@ -142,7 +156,7 @@ export const ViewerRequestPortal: React.FC<ViewerRequestPortalProps> = ({
         )}
 
         {/* Request Submission Form */}
-        <form onSubmit={handleSubmit} className="space-y-3.5 text-xs">
+        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3.5 text-xs">
           <div>
             <label className="block text-[var(--app-text-secondary)] font-semibold mb-1.5">
               Song Title or URL *
@@ -240,9 +254,10 @@ export const ViewerRequestPortal: React.FC<ViewerRequestPortalProps> = ({
           <div className="pt-2 flex justify-end">
             <button
               type="submit"
-              className="min-h-[44px] px-6 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] text-[var(--app-accent-ink)] text-xs font-bold flex items-center gap-1.5 transition-colors shadow-sm"
+              disabled={submitting}
+              className="min-h-[44px] px-6 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] disabled:opacity-50 text-[var(--app-accent-ink)] text-xs font-bold flex items-center gap-1.5 transition-colors shadow-sm"
             >
-              <Send className="w-4 h-4" /> Submit Song Request
+              <Send className="w-4 h-4" /> {submitting ? 'Memproses...' : 'Submit Song Request'}
             </button>
           </div>
         </form>
@@ -291,14 +306,14 @@ export const ViewerRequestPortal: React.FC<ViewerRequestPortalProps> = ({
         </div>
       )}
 
-      {/* Future Remote Architecture Blueprint */}
+      {/* Audio Catalog & Routing Note */}
       <div className="p-4 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs text-[var(--app-text-secondary)] space-y-1.5">
         <div className="flex items-center gap-2 text-[var(--app-accent-text)] font-semibold">
           <Info className="w-4 h-4 shrink-0" />
-          <span>Stage 2 Architecture Note: Future Hosted Endpoint</span>
+          <span>Multi-Provider &amp; TikTok Chat (!play / !sr)</span>
         </div>
         <p className="leading-relaxed">
-          In this Stage 2 prototype, the Viewer Request Portal demonstrates local submission validation, duplicate detection, and queue position tracking. In Stage 3, a lightweight WebSocket or Webhook URL (e.g. <code>https://syntxrr.stream/request/:streamerId</code>) will allow mobile viewers in your chat to submit directly to this queue without accessing your dashboard.
+          Penonton di live chat cukup mengetik <code>!play judul lagu</code> atau <code>!sr judul lagu</code> saat Mode A maupun Mode B aktif. Pengiriman manual di sini akan mencari stream audio sah (Open CC, Wikimedia Commons, iTunes Preview 30 dtk, Jamendo, Audio Lokal) atau menambahkan tautan eksternal sebagai kartu referensi.
         </p>
       </div>
     </div>

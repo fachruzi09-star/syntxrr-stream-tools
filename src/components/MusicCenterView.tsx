@@ -11,6 +11,7 @@ import { audioEngine, AudioEngineState } from '../services/localAudioEngine';
 import {
   songRequestEngine,
   type SongRequestHistoryEntry,
+  type SongRequestItem,
   type SongRequestProvider,
   type SongRequestRequeueResult,
   type SongRequestState,
@@ -88,6 +89,10 @@ function formatHistoryProviderLabel(provider: SongRequestProvider): string {
       return 'Jamendo';
     case 'internet_archive':
       return 'Open CC Archive';
+    case 'wikimedia_commons':
+      return 'Wikimedia CC';
+    case 'itunes_preview':
+      return 'iTunes Preview (30s)';
     case 'local_authorized':
       return 'Local Authorized';
     case 'authorized_stream':
@@ -154,7 +159,7 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
   const [notice, setNotice] = useState<{ text: string; tone: 'ok' | 'warn' | 'error' } | null>(null);
   const [catalogQuery, setCatalogQuery] = useState('');
   const [catalogSearching, setCatalogSearching] = useState(false);
-  const [catalogResults, setCatalogResults] = useState<ReturnType<typeof Array.prototype.slice>>([]);
+  const [catalogResults, setCatalogResults] = useState<SongRequestItem[]>([]);
   const [catalogSearchError, setCatalogSearchError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -246,9 +251,9 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
     onUpdateUnifiedQueue([...unifiedQueue, newQueueItem]);
   };
 
-  const handleViewerSubmit = (
+  const handleViewerSubmit = async (
     request: Omit<UnifiedQueueItem, 'id' | 'addedAt'>
-  ): { success: boolean; message: string } => {
+  ): Promise<{ success: boolean; message: string }> => {
     const duplicate = unifiedQueue.some(
       (q) =>
         (request.externalUrl && q.externalUrl === request.externalUrl) ||
@@ -260,6 +265,28 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
       return { success: false, message: 'Lagu atau tautan ini sudah ada di antrean siaran.' };
     }
 
+    if (!request.externalUrl) {
+      const searchQuery =
+        request.artist && request.artist !== 'Unknown Artist' && request.artist !== 'Web Link'
+          ? `${request.title} ${request.artist}`
+          : request.title;
+      const res = await songRequestEngine.handlePlayCommand(request.requesterName, searchQuery, false);
+      if (res.success) {
+        return {
+          success: true,
+          message: res.item
+            ? `Permintaan "${res.item.title}" (${res.item.artist}) diputar atau ditambahkan ke antrean.`
+            : `Permintaan "${request.title}" diproses.`,
+        };
+      }
+      return {
+        success: false,
+        message:
+          res.error ||
+          `Tidak ditemukan sumber audio playable untuk "${request.title}". Coba tab Pencarian Katalog atau tambahkan Audio Lokal.`,
+      };
+    }
+
     const newItem: UnifiedQueueItem = {
       ...request,
       id: `req_${Date.now()}`,
@@ -267,7 +294,7 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
     };
 
     onUpdateUnifiedQueue([...unifiedQueue, newItem]);
-    return { success: true, message: `Permintaan "${request.title}" ditambahkan.` };
+    return { success: true, message: `Kartu referensi "${request.title}" ditambahkan ke antrean.` };
   };
 
   const handlePlayLocalQueueItem = async (item: UnifiedQueueItem) => {
@@ -388,6 +415,10 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
                     ? 'Backend'
                     : p.id === 'internet_archive'
                     ? 'Open CC'
+                    : p.id === 'wikimedia_commons'
+                    ? 'Wikimedia CC'
+                    : p.id === 'itunes_preview'
+                    ? 'iTunes 30s'
                     : p.id === 'local_authorized'
                     ? 'Local'
                     : p.id === 'youtube_music'
@@ -936,7 +967,7 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
                   Pencarian Katalog Musik Multi-Provider
                 </h3>
                 <p className="text-[11px] text-[var(--app-text-secondary)]">
-                  Mencari lintas katalog terotorisasi (Backend, Jamendo, Open CC, Local Authorized) serta metadata referensi YouTube/Spotify. Hanya trek dengan sumber audio sah yang dapat diputar.
+                  Mencari lintas katalog gratis &amp; terotorisasi (Open CC Archive, Wikimedia Commons, iTunes 30s Preview, Jamendo, Backend, Audio Lokal) serta metadata referensi YouTube/Spotify. Hanya trek dengan stream audio sah yang diputar otomatis.
                 </p>
               </div>
               <form onSubmit={(e) => void handleCatalogSearch(e)} className="flex gap-2">
@@ -963,7 +994,7 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
               )}
               {catalogResults.length > 0 && (
                 <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
-                  {catalogResults.map((track: any) => (
+                  {catalogResults.map((track) => (
                     <div
                       key={track.id}
                       className="p-2.5 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] flex items-center justify-between gap-2.5"
@@ -980,7 +1011,11 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
                         <p className="text-[11px] text-[var(--app-text-muted)] truncate">
                           {track.artist}
                           {track.licenseType ? ` · ${track.licenseType}` : ''}
-                          {track.playable ? ' · Playable' : ' · Metadata Only'}
+                          {track.playable
+                            ? track.provider === 'itunes_preview'
+                              ? ' · Playable (30s Preview)'
+                              : ' · Playable'
+                            : ' · Metadata Only'}
                         </p>
                       </div>
                       <button

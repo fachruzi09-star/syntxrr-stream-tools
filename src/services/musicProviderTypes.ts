@@ -13,6 +13,8 @@ export type MusicProviderId =
   | 'backend_catalog'
   | 'jamendo'
   | 'internet_archive'
+  | 'wikimedia_commons'
+  | 'itunes_preview'
   | 'local_authorized'
   | 'authorized_stream'
   | 'youtube_music'
@@ -23,6 +25,7 @@ export type MusicProviderKind =
   | 'backend_proxy'
   | 'licensed_playable'
   | 'open_cc_playable'
+  | 'preview_playable'
   | 'local_authorized'
   | 'discovery_metadata';
 
@@ -30,6 +33,7 @@ export interface TrackLicenseInfo {
   licenseName: string;
   licenseUrl?: string;
   commercialCleared: boolean;
+  isPreviewClip?: boolean;
   attributionRequired: boolean;
   attributionText: string;
   policyNote?: string;
@@ -117,7 +121,10 @@ export interface MusicCatalogContext {
   youtubeApiKey?: string;
   spotifyAccessToken?: string;
   enableOpenCcCatalog?: boolean;
+  enableWikimediaCatalog?: boolean;
+  enableItunesCatalog?: boolean;
   enableLocalAuthorizedCatalog?: boolean;
+  requireCommercialCleared?: boolean;
   verifyRemoteStreamAvailability?: boolean;
   getLocalTracksMeta?: () => Promise<LocalAudioTrackMeta[]>;
   getStudioAudioAssetsMeta?: () => Promise<StudioAudioAssetSummary[]>;

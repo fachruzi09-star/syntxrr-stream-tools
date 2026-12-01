@@ -30,7 +30,7 @@ export const UnifiedQueueManager: React.FC<UnifiedQueueManagerProps> = ({
   const [filterStatus, setFilterStatus] = useState<string>('all');
 
   const handleMoveUp = (index: number) => {
-    if (index <= 0) return;
+    if (index <= 0 || index >= queue.length) return;
     const updated = [...queue];
     const temp = updated[index - 1];
     updated[index - 1] = updated[index];
@@ -39,7 +39,7 @@ export const UnifiedQueueManager: React.FC<UnifiedQueueManagerProps> = ({
   };
 
   const handleMoveDown = (index: number) => {
-    if (index >= queue.length - 1) return;
+    if (index < 0 || index >= queue.length - 1) return;
     const updated = [...queue];
     const temp = updated[index + 1];
     updated[index + 1] = updated[index];
@@ -184,6 +184,8 @@ export const UnifiedQueueManager: React.FC<UnifiedQueueManagerProps> = ({
       ) : (
         <div className="space-y-2">
           {filteredQueue.map((item, index) => {
+            const realIndex = queue.findIndex((q) => q.id === item.id);
+            const displayIndex = realIndex >= 0 ? realIndex : index;
             const badge = getSourceBadge(item.source, item.platform);
             const isPlaying = currentlyPlayingId === item.id || item.status === 'playing';
 
@@ -202,20 +204,20 @@ export const UnifiedQueueManager: React.FC<UnifiedQueueManagerProps> = ({
                   <div className="flex items-center gap-1 shrink-0">
                     <button
                       type="button"
-                      onClick={() => handleMoveUp(index)}
-                      disabled={index === 0}
+                      onClick={() => handleMoveUp(realIndex)}
+                      disabled={realIndex <= 0}
                       className="min-h-[44px] min-w-[44px] rounded-lg border border-[var(--app-border)] bg-[var(--app-surface-muted)] text-[var(--app-text-secondary)] hover:text-[var(--app-text)] disabled:opacity-25 flex items-center justify-center transition-colors"
                       title="Move up in queue"
                     >
                       <ArrowUp className="w-4 h-4" />
                     </button>
                     <span className="font-mono-num text-xs font-bold text-[var(--app-text-secondary)] min-w-[26px] text-center">
-                      #{index + 1}
+                      #{displayIndex + 1}
                     </span>
                     <button
                       type="button"
-                      onClick={() => handleMoveDown(index)}
-                      disabled={index === queue.length - 1}
+                      onClick={() => handleMoveDown(realIndex)}
+                      disabled={realIndex < 0 || realIndex >= queue.length - 1}
                       className="min-h-[44px] min-w-[44px] rounded-lg border border-[var(--app-border)] bg-[var(--app-surface-muted)] text-[var(--app-text-secondary)] hover:text-[var(--app-text)] disabled:opacity-25 flex items-center justify-center transition-colors"
                       title="Move down in queue"
                     >
@@ -348,7 +350,7 @@ export const UnifiedQueueManager: React.FC<UnifiedQueueManagerProps> = ({
       <div className="p-4 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs text-[var(--app-text-secondary)] flex items-start gap-2.5">
         <Info className="w-4 h-4 text-[var(--app-accent-text)] shrink-0 mt-0.5" />
         <p className="leading-relaxed">
-          <strong className="text-[var(--app-text)]">Audio Routing Integrity:</strong> YouTube Music, YouTube, and Spotify entries are stored as metadata cards for on-screen overlays and viewer management. Only authorized local audio files loaded into the Local Audio Engine are decoded inside the application.
+          <strong className="text-[var(--app-text)]">Audio Routing Integrity:</strong> Entri YouTube dan Spotify dari tautan/katalog metadata disimpan sebagai kartu referensi siaran. Pemutaran audio otomatis di dalam aplikasi menggunakan katalog terotorisasi (Open CC Archive, Wikimedia Commons, iTunes Preview 30 dtk, Jamendo, Backend, serta file Audio Lokal Anda) pada Mode A maupun Mode B.
         </p>
       </div>
     </div>

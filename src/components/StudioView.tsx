@@ -5996,11 +5996,11 @@ export const StudioView: React.FC<StudioViewProps> = ({
                           <span className="text-xs font-bold text-[var(--app-accent-text)] flex items-center gap-1.5">
                             <ListMusic className="w-4 h-4" /> Song Request Live Display
                           </span>
-                          <span className="text-[10px] text-[var(--app-accent-text)] font-bold">Mode A Engine</span>
+                          <span className="text-[10px] text-[var(--app-accent-text)] font-bold">Mode A &amp; B Engine</span>
                         </div>
 
                         <p className="text-[11px] text-[var(--app-text-secondary)]">
-                          Widget ini terhubung langsung ke subsistem Song Request Mode A (!play &amp; !next) dan status pemutaran sebenarnya.
+                          Widget ini terhubung langsung ke subsistem Song Request Mode A &amp; B (!play &amp; host !next) dan status pemutaran sebenarnya.
                         </p>
 
                         <div className="p-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] flex items-center justify-between text-xs gap-2">

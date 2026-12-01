@@ -130,8 +130,6 @@ public class FloatingCompanionPlugin extends Plugin {
     @Nullable
     private static volatile Context sSharedAppContext;
 
-    private float mLastNonZeroMusicVolume = 1.0f;
-
     @NonNull
     private static NativeLiveSideEffectBridge obtainLiveRuntime() {
         NativeLiveSideEffectBridge runtime = sSharedLiveRuntime;
@@ -177,8 +175,6 @@ public class FloatingCompanionPlugin extends Plugin {
         return ensureLiveRuntime(getContext().getApplicationContext());
     }
 
-    private boolean mMusicMuted = false;
-
     /**
      * Menjalankan perintah musik HUD langsung pada pemutar native (MediaPlayer),
      * sehingga kontrol tetap bekerja ketika WebView tidak merespons. Status panel
@@ -202,17 +198,10 @@ public class FloatingCompanionPlugin extends Plugin {
                 }
                 break;
             case "music.mute":
-                mMusicMuted = !mMusicMuted;
-                player.setVolume(mMusicMuted ? 0f : mLastNonZeroMusicVolume);
+                player.toggleMute();
                 break;
             case "music.volume": {
                 float volume = Math.max(0, Math.min(100, value)) / 100f;
-                if (volume > 0f) {
-                    mLastNonZeroMusicVolume = volume;
-                    mMusicMuted = false;
-                } else {
-                    mMusicMuted = true;
-                }
                 player.setVolume(volume);
                 break;
             }

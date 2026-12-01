@@ -1,8 +1,8 @@
-// Dedicated Mode A Song Request Engine — SYNTXRR STREAM
-// Integrates with streamEventBus (!play, !sr, !songrequest, !queue, !np, !nowplaying),
-// official YouTube Music & YouTube Data API v3 + Spotify Web API metadata catalogs,
-// Android NativeMusicPlayer (MediaPlayer + MediaSession inside CompanionService), and HTML5 Audio fallback on Web
-// strictly for authorized direct playback sources.
+// Dedicated Song Request Engine (Mode A & Mode B) — SYNTXRR STREAM
+// Integrates with streamEventBus (!play, !sr, !songrequest, !queue, !np, !nowplaying, host !next/!skip),
+// zero-key public catalogs (iTunes 30s Preview, Wikimedia Commons CC, Open CC Internet Archive, Local Authorized),
+// optional licensed catalogs (Backend, Jamendo) + metadata discovery (YouTube Music, YouTube, Spotify),
+// Android NativeMusicPlayer (MediaPlayer + MediaSession + ALLOW_CAPTURE_BY_ALL), and HTML5 Audio fallback on Web.
 // All Now Playing / isPlaying / progress / error states reflect actual playback engine state.
 
 import { streamEventBus } from './eventBus';
@@ -14,6 +14,7 @@ import {
   isPlayableAudioStreamUrl,
   MusicCatalogOrchestrator,
   musicCatalogOrchestrator,
+  verifyRemoteStreamAvailability,
 } from './musicCatalogProviders';
 import type {
   CanonicalTrackStatus,
@@ -23,7 +24,8 @@ import type {
 } from './musicProviderTypes';
 import { playbackCoordinator } from './playbackCoordinator';
 import {
-  isModeAOperatingMode,
+  isModeBOperatingMode,
+  type ModeBAudioSource,
   type OperatingMode,
   type StreamEvent,
 } from '../types';
@@ -36,6 +38,8 @@ export type SongRequestProvider =
   | 'backend_catalog'
   | 'jamendo'
   | 'internet_archive'
+  | 'wikimedia_commons'
+  | 'itunes_preview'
   | 'local_authorized';
 
 export type SongRequestSourceType =
@@ -71,6 +75,8 @@ export interface SongRequestItem {
     | 'Backend'
     | 'Jamendo'
     | 'Archive'
+    | 'Wikimedia'
+    | 'iTunes'
     | 'Local';
   rightsHolder?: string;
   licenseType?: string;
@@ -219,6 +225,9 @@ export interface SongRequestContextConfig {
   spotifyAccessToken?: string;
   volumeUnit?: number;
   muted?: boolean;
+  authorizedHostUsernames?: string[];
+  modeBStreaming?: boolean;
+  modeBAudioSource?: ModeBAudioSource;
   catalogContext?: Partial<MusicCatalogContext>;
 }
 
@@ -240,6 +249,8 @@ export function normalizeSongRequestProvider(
     provider === 'backend_catalog' ||
     provider === 'jamendo' ||
     provider === 'internet_archive' ||
+    provider === 'wikimedia_commons' ||
+    provider === 'itunes_preview' ||
     provider === 'local_authorized'
   ) {
     return provider;
@@ -417,6 +428,8 @@ export function formatCatalogPlatformLabel(item: Partial<SongRequestItem>): stri
   if (item.provider === 'backend_catalog') return 'Katalog Resmi';
   if (item.provider === 'jamendo') return 'Jamendo';
   if (item.provider === 'internet_archive') return 'Open CC Archive';
+  if (item.provider === 'wikimedia_commons') return 'Wikimedia CC';
+  if (item.provider === 'itunes_preview') return 'iTunes Preview 30s';
   if (item.provider === 'local_authorized') return 'Audio Lokal';
   return 'Katalog';
 }
@@ -638,7 +651,7 @@ export class SongRequestEngine {
       blacklistedKeywords: ['hate', 'spam', 'nsfw', 'toxic', 'rasis'],
     },
     recentAnnouncements: [
-      'Song Request Mode A siap. Ketik !play <judul lagu> di chat.',
+      'Song Request siap (Mode A & Mode B). Ketik !play <judul lagu> di chat.',
     ],
     isLiveChatConnected: false,
     audioPlaybackMode: 'idle',
@@ -668,6 +681,10 @@ export class SongRequestEngine {
   private operatingMode: OperatingMode = 'MODE_A_TIKTOK_COMPANION';
   private youtubeApiKey = '';
   private spotifyAccessToken = '';
+  private authorizedHostHandles: Set<string> = new Set();
+  private liveSessionWatermarkMs = 0;
+  private modeBStreaming = false;
+  private modeBAudioSource: ModeBAudioSource = 'mix';
   private catalogContext: MusicCatalogContext = {};
   private catalogOrchestrator: MusicCatalogOrchestrator = musicCatalogOrchestrator;
   private activeLocalObjectUrl: string | null = null;
@@ -993,7 +1010,30 @@ export class SongRequestEngine {
     return false;
   }
 
-  // Subscribe to Mode A chat events on streamEventBus
+  private normalizeHandle(raw: string | undefined | null): string {
+    return (raw || '').trim().replace(/^@+/, '').toLowerCase();
+  }
+
+  private isAuthorizedHostChatSender(username: string | undefined | null): boolean {
+    const normalized = this.normalizeHandle(username);
+    if (!normalized) return false;
+    return this.authorizedHostHandles.has(normalized);
+  }
+
+  /**
+   * Dipanggil saat koneksi TikTok LIVE berubah agar watermark sesi mencegah
+   * pemutaran/pengantrean ulang chat lama ketika reconnect terjadi.
+   */
+  public handleLiveConnectionChange(connected: boolean, connectedAtMs: number = Date.now()) {
+    if (connected) {
+      this.liveSessionWatermarkMs = Math.max(this.liveSessionWatermarkMs, connectedAtMs);
+    }
+    if (this.state.isLiveChatConnected !== connected) {
+      this.updateState({ isLiveChatConnected: connected });
+    }
+  }
+
+  // Subscribe to Mode A & Mode B chat events on streamEventBus
   private startChatCommandListener() {
     if (this.busUnsubscribe) {
       this.busUnsubscribe();
@@ -1001,7 +1041,26 @@ export class SongRequestEngine {
     this.busUnsubscribe = streamEventBus.subscribe((event: StreamEvent) => {
       if (event.type !== 'chat') return;
       if (!this.state.policy.enabled) return;
-      if (!isModeAOperatingMode(this.operatingMode)) return;
+      // Event replay/display-only atau sideEffectsAllowed=false dilarang memicu Song Request baru
+      if (
+        event.displayOnly === true ||
+        event.sideEffectsAllowed === false ||
+        event.nativeDeliveryMode === 'replay'
+      ) {
+        return;
+      }
+
+      const isSim = !!event.isSimulation;
+      const eventTs = Number(event.timestamp);
+      if (!isSim && Number.isFinite(eventTs) && eventTs > 0) {
+        if (this.liveSessionWatermarkMs > 0 && eventTs < this.liveSessionWatermarkMs - 2000) {
+          return;
+        }
+        if (Date.now() - eventTs > 60_000) {
+          return;
+        }
+      }
+
       if (this.isDuplicateChatEvent(event.id)) return;
 
       const message = (event.detail || '').trim();
@@ -1010,7 +1069,6 @@ export class SongRequestEngine {
       const parts = message.split(/\s+/);
       const command = (parts[0] || '').toLowerCase();
       const query = parts.slice(1).join(' ').trim();
-      const isSim = !!event.isSimulation;
       const requester = event.username || 'Viewer';
 
       if (!isSim && !this.state.isLiveChatConnected) {
@@ -1019,6 +1077,11 @@ export class SongRequestEngine {
 
       if (command === '!play' || command === '!sr' || command === '!songrequest') {
         void this.handlePlayCommand(requester, query, isSim);
+      } else if (command === '!next' || command === '!skip') {
+        // !next / !skip melalui chat hanya dieksekusi bila pengirim cocok dengan akun Host/Streamer terotorisasi.
+        if (this.isAuthorizedHostChatSender(requester)) {
+          void this.handleSkipCommand(requester, isSim);
+        }
       } else if (command === '!queue') {
         this.handleQueueCommand(isSim);
       } else if (command === '!np' || command === '!nowplaying') {
@@ -1036,6 +1099,19 @@ export class SongRequestEngine {
     }
     if (typeof config.spotifyAccessToken === 'string') {
       this.spotifyAccessToken = config.spotifyAccessToken;
+    }
+    if (Array.isArray(config.authorizedHostUsernames)) {
+      this.authorizedHostHandles = new Set(
+        config.authorizedHostUsernames
+          .map((handle) => this.normalizeHandle(handle))
+          .filter((handle) => handle.length > 0)
+      );
+    }
+    if (typeof config.modeBStreaming === 'boolean') {
+      this.modeBStreaming = config.modeBStreaming;
+    }
+    if (config.modeBAudioSource) {
+      this.modeBAudioSource = config.modeBAudioSource;
     }
     if (config.catalogContext) {
       this.catalogContext = {
@@ -1088,6 +1164,10 @@ export class SongRequestEngine {
         ? 'Jamendo'
         : track.provider === 'internet_archive'
         ? 'Archive'
+        : track.provider === 'wikimedia_commons'
+        ? 'Wikimedia'
+        : track.provider === 'itunes_preview'
+        ? 'iTunes'
         : track.provider === 'local_authorized'
         ? 'Local'
         : 'Stream';
@@ -1222,7 +1302,13 @@ export class SongRequestEngine {
   private async resolveSongFromProviders(
     query: string,
     requester: string
-  ): Promise<{ item?: SongRequestItem; error?: string; providerNote?: string }> {
+  ): Promise<{
+    item?: SongRequestItem;
+    candidates?: SongRequestItem[];
+    metadataFallback?: SongRequestItem;
+    error?: string;
+    providerNote?: string;
+  }> {
     const cleanQuery = query.trim();
     const ctx = this.getCatalogContext();
     const statuses = this.catalogOrchestrator.getProviderStatuses(ctx);
@@ -1235,9 +1321,24 @@ export class SongRequestEngine {
 
     if (hasExtendedPlayableProviders || hasEnvYoutubeKey) {
       const summary = await this.catalogOrchestrator.searchCatalog(cleanQuery, ctx);
-      if (summary.bestTrack) {
+      if (summary.tracks.length > 0) {
+        const mapped = summary.tracks.map((track) => this.mapNormalizedTrackToItem(track, requester));
+        const playableList = mapped.filter((t) => isPlayableSongRequestItem(t));
+        const metadataRef = mapped.find((t) => !isPlayableSongRequestItem(t));
+        const primaryItem = playableList[0] || metadataRef || mapped[0];
         return {
-          item: this.mapNormalizedTrackToItem(summary.bestTrack, requester),
+          item: primaryItem,
+          candidates: playableList,
+          ...(metadataRef ? { metadataFallback: metadataRef } : {}),
+          ...(summary.bestPlayable ? {} : { error: summary.errorMessage }),
+        };
+      }
+      if (summary.bestTrack) {
+        const primaryItem = this.mapNormalizedTrackToItem(summary.bestTrack, requester);
+        return {
+          item: primaryItem,
+          candidates: isPlayableSongRequestItem(primaryItem) ? [primaryItem] : [],
+          ...(!isPlayableSongRequestItem(primaryItem) ? { metadataFallback: primaryItem } : {}),
           ...(summary.bestPlayable ? {} : { error: summary.errorMessage }),
         };
       }
@@ -1365,6 +1466,21 @@ export class SongRequestEngine {
     };
   }
 
+  private async verifyCandidateStreamIfConfigured(item: SongRequestItem): Promise<{ ok: boolean; reason?: string }> {
+    if (
+      this.catalogContext.verifyRemoteStreamAvailability !== true ||
+      item.sourceType !== 'remote_url' ||
+      !item.audioUrl
+    ) {
+      return { ok: true };
+    }
+    const availability = await verifyRemoteStreamAvailability(item.audioUrl);
+    return {
+      ok: availability.available,
+      reason: availability.reason,
+    };
+  }
+
   public async handlePlayCommand(
     username: string,
     query: string,
@@ -1401,7 +1517,13 @@ export class SongRequestEngine {
     }
 
     const resolution = await this.resolveSongFromProviders(cleanQuery, username);
-    if (!resolution.item) {
+    const candidatePool = Array.isArray(resolution.candidates) && resolution.candidates.length > 0
+      ? resolution.candidates
+      : resolution.item
+      ? [resolution.item]
+      : [];
+
+    if (candidatePool.length === 0) {
       const errMsg = resolution.error || `Sumber lagu "${cleanQuery}" tidak ditemukan.`;
       this.updateState({
         audioSourceResolved: false,
@@ -1419,7 +1541,7 @@ export class SongRequestEngine {
       return { success: false, error: errMsg };
     }
 
-    const item = resolution.item;
+    const playableCandidates = candidatePool.filter((cand) => isPlayableSongRequestItem(cand));
     const isIdle =
       !this.state.currentTrack ||
       this.state.playbackStatus === 'idle' ||
@@ -1431,9 +1553,10 @@ export class SongRequestEngine {
 
     // Metadata-only catalog entries (YouTube Music, YouTube, Spotify) MUST NOT enter playback queue
     // and MUST NOT consume viewer cooldown.
-    if (!isPlayableSongRequestItem(item)) {
+    if (playableCandidates.length === 0) {
+      const fallbackItem = resolution.metadataFallback || candidatePool[0];
       const metadataRefItem: SongRequestItem = {
-        ...item,
+        ...fallbackItem,
         playable: false,
         audioUrl: undefined,
       };
@@ -1461,42 +1584,105 @@ export class SongRequestEngine {
       return { success: false, item: metadataRefItem, error: errMsg };
     }
 
-    // Consume cooldown ONLY after a valid, playable audio source is accepted.
-    this.userLastRequestTime.set(username, Date.now());
-
     if (isIdle) {
-      const started = await this.playItem(item);
+      const maxAttempts = Math.min(playableCandidates.length, 5);
+      const failureReasons: string[] = [];
+
+      for (let idx = 0; idx < maxAttempts; idx++) {
+        const candidate = playableCandidates[idx];
+        const streamCheck = await this.verifyCandidateStreamIfConfigured(candidate);
+        if (!streamCheck.ok) {
+          failureReasons.push(`${candidate.platform || candidate.provider}: ${streamCheck.reason || 'Stream tidak tersedia'}`);
+          continue;
+        }
+
+        const started = await this.playItem(candidate);
+        if (started) {
+          // Consume cooldown ONLY after a valid, playable audio source starts cleanly.
+          this.userLastRequestTime.set(username, Date.now());
+          this.updateState({
+            audioSourceResolved: true,
+            lastCatalogReference: null,
+            lastTestPipelineResult: this.buildPipelineResult(cleanQuery, username, isSimulation, policyCheck, {
+              resolved: true,
+              resolveSummary: `Sumber audio ditemukan (${formatCatalogPlatformLabel(candidate)}): "${candidate.title}"`,
+              resolveDetail: `Provider: ${candidate.provider} | SourceType: ${candidate.sourceType} | Playable: true | Attempts: ${idx + 1}`,
+              playbackStarted: true,
+              playbackSummary: `Pemutaran dimulai melalui ${
+                nativeAudioBridge.isNativeAndroid()
+                  ? 'NativeMusicPlayer (MediaPlayer)'
+                  : 'HTML5 Audio'
+              }${idx > 0 ? ` setelah fallback ke kandidat #${idx + 1}` : ''}`,
+            }),
+          });
+          const previewNote = candidate.provider === 'itunes_preview' ? ' [Preview 30s]' : '';
+          this.announce(
+            `🎵 [${isSimulation ? 'SIMULASI' : 'LIVE'}] @${username} memutar "${candidate.title}"${previewNote}`
+          );
+          return { success: true, item: candidate };
+        }
+
+        failureReasons.push(
+          `${candidate.platform || candidate.provider}: ${this.state.lastError || 'Gagal memulai audio'}`
+        );
+      }
+
+      const combinedErr =
+        failureReasons[0] || this.state.lastError || `Semua kandidat audio untuk "${cleanQuery}" gagal diputar.`;
       this.updateState({
-        audioSourceResolved: started,
-        lastCatalogReference: null,
+        audioSourceResolved: false,
+        lastError: combinedErr,
         lastTestPipelineResult: this.buildPipelineResult(cleanQuery, username, isSimulation, policyCheck, {
-          resolved: started || this.state.audioSourceResolved,
-          resolveSummary: started
-            ? `Sumber playback berizin ditemukan: "${item.title}"`
-            : this.state.lastError || `Sumber audio "${item.title}" gagal diputar.`,
-          resolveDetail: `Provider: ${item.provider} | SourceType: ${item.sourceType} | Playable: ${started}`,
-          playbackStarted: started,
-          playbackSummary: started
-            ? `Pemutaran dimulai melalui ${nativeAudioBridge.isNativeAndroid() ? 'NativeMusicPlayer (MediaPlayer)' : 'HTML5 Audio'}`
-            : this.state.lastError || 'Gagal memulai pemutaran sumber audio berizin.',
+          resolved: false,
+          resolveSummary: combinedErr,
+          resolveDetail: `Tried ${maxAttempts} playable candidates: ${failureReasons.join(' | ')}`,
+          playbackStarted: false,
+          playbackSummary: combinedErr,
         }),
       });
-      if (started) {
-        this.announce(`🎵 [${isSimulation ? 'SIMULASI' : 'LIVE'}] @${username} memutar "${item.title}"`);
-      } else {
-        this.announce(`⚠️ [${isSimulation ? 'SIMULASI' : 'LIVE'}] @${username}: ${this.state.lastError || 'Gagal memutar lagu.'}`);
-      }
-      return { success: started, item, error: started ? undefined : this.state.lastError || undefined };
+      this.announce(`⚠️ [${isSimulation ? 'SIMULASI' : 'LIVE'}] @${username}: ${combinedErr}`);
+      return { success: false, item: playableCandidates[0], error: combinedErr };
     }
 
-    const newQueue = [...this.state.queue, item];
+    // Queueing (when another song is currently playing): verify stream if strict verification enabled
+    let chosenCandidate: SongRequestItem | null = null;
+    const queueCheckErrors: string[] = [];
+    for (const cand of playableCandidates.slice(0, 5)) {
+      const streamCheck = await this.verifyCandidateStreamIfConfigured(cand);
+      if (streamCheck.ok) {
+        chosenCandidate = cand;
+        break;
+      }
+      queueCheckErrors.push(`${cand.platform || cand.provider}: ${streamCheck.reason || 'Stream tidak tersedia'}`);
+    }
+
+    if (!chosenCandidate) {
+      const errMsg = queueCheckErrors[0] || `Sumber audio untuk "${cleanQuery}" tidak dapat diverifikasi.`;
+      this.updateState({
+        audioSourceResolved: false,
+        lastError: errMsg,
+        lastTestPipelineResult: this.buildPipelineResult(cleanQuery, username, isSimulation, policyCheck, {
+          resolved: false,
+          resolveSummary: errMsg,
+          resolveDetail: queueCheckErrors.join(' | '),
+          playbackStarted: false,
+          playbackSummary: 'Gagal menambahkan ke antrean karena verifikasi stream gagal.',
+        }),
+      });
+      this.announce(`⚠️ [${isSimulation ? 'SIMULASI' : 'LIVE'}] @${username}: ${errMsg}`);
+      return { success: false, item: playableCandidates[0], error: errMsg };
+    }
+
+    // Consume cooldown ONLY after a valid, playable audio source is queued.
+    this.userLastRequestTime.set(username, Date.now());
+    const newQueue = [...this.state.queue, chosenCandidate];
     this.updateState({
       queue: newQueue,
       audioSourceResolved: true,
       lastCatalogReference: null,
       lastTestPipelineResult: this.buildPipelineResult(cleanQuery, username, isSimulation, policyCheck, {
         resolved: true,
-        resolveSummary: `Ditambahkan ke antrean #${newQueue.length}: "${item.title}" (${item.sourceType})`,
+        resolveSummary: `Ditambahkan ke antrean #${newQueue.length}: "${chosenCandidate.title}" (${formatCatalogPlatformLabel(chosenCandidate)})`,
         resolveDetail: `Queue length: ${newQueue.length}`,
         playbackStarted: false,
         playbackQueued: true,
@@ -1504,9 +1690,9 @@ export class SongRequestEngine {
       }),
     });
     this.announce(
-      `🎵 [${isSimulation ? 'SIMULASI' : 'LIVE'}] @${username} menambahkan "${item.title}" ke antrean (#${newQueue.length}).`
+      `🎵 [${isSimulation ? 'SIMULASI' : 'LIVE'}] @${username} menambahkan "${chosenCandidate.title}" ke antrean (#${newQueue.length}).`
     );
-    return { success: true, item };
+    return { success: true, item: chosenCandidate };
   }
 
   public async enqueueAndPlayItem(item: SongRequestItem): Promise<boolean> {
@@ -2107,12 +2293,15 @@ export class SongRequestEngine {
         : 'Engine: HTML5 Audio Element',
     };
 
+    const isModeB = isModeBOperatingMode(this.operatingMode);
     const stage7: SongRequestTestStage = {
       name: 'Audio Routed to Stream Output',
       stageNumber: 7,
       status: policyCheck.passed ? 'pending' : 'failed',
-      summary: 'Output audio belum aktif; penangkapan audio oleh TikTok LIVE tidak dapat diverifikasi otomatis di Mode A',
-      technicalDetail: `PlaybackStatus: ${this.state.playbackStatus} | AudioRouted: false | NativeAndroid: ${nativeAudioBridge.isNativeAndroid()}`,
+      summary: isModeB
+        ? 'Output audio Mode B belum aktif; audio pemutar mendukung AudioPlaybackCapture (mix/internal)'
+        : 'Output audio belum aktif; penangkapan audio oleh TikTok LIVE tidak dapat diverifikasi otomatis di Mode A',
+      technicalDetail: `Mode: ${this.operatingMode} | PlaybackStatus: ${this.state.playbackStatus} | AudioRouted: false | NativeAndroid: ${nativeAudioBridge.isNativeAndroid()}`,
     };
 
     return {
@@ -2168,21 +2357,36 @@ export class SongRequestEngine {
           : 'failed',
       summary: outcome.playbackSummary,
       technicalDetail: nativeAudioBridge.isNativeAndroid()
-        ? 'Engine: Android MediaPlayer + MediaSession (CompanionService foreground)'
+        ? 'Engine: Android MediaPlayer + MediaSession (ALLOW_CAPTURE_BY_ALL)'
         : 'Engine: HTML5 Audio Element',
     };
 
     const isLocalAudioActive = outcome.playbackStarted && (this.state.isPlaying || this.state.playbackStatus === 'preparing');
+    const isModeB = isModeBOperatingMode(this.operatingMode);
+    const stage7Summary = !isLocalAudioActive
+      ? 'Belum ada pemutaran audio aktif yang dirutekan ke output perangkat atau overlay'
+      : isModeB
+      ? this.modeBAudioSource === 'microphone'
+        ? 'Audio diputar di perangkat; sumber audio Mode B saat ini disetel ke Microphone saja'
+        : this.modeBStreaming
+        ? `Audio diputar dengan ALLOW_CAPTURE_BY_ALL dan siap dicampur ke encoder Mode B (${this.modeBAudioSource})`
+        : 'Audio diputar di perangkat dengan izin AudioPlaybackCapture untuk Mode B RTMP'
+      : this.state.audioRoutedToStream
+      ? 'Audio perangkat & sinkronisasi Studio/HUD aktif; penangkapan audio oleh siaran TikTok LIVE belum terverifikasi otomatis'
+      : 'Playback perangkat sedang disiapkan; penangkapan audio oleh TikTok LIVE belum terverifikasi';
+
+    const stage7Status: SongRequestTestStage['status'] = !isLocalAudioActive
+      ? 'failed'
+      : isModeB && this.modeBStreaming && this.modeBAudioSource !== 'microphone'
+      ? 'success'
+      : 'warning';
+
     const stage7: SongRequestTestStage = {
       name: 'Audio Routed to Stream Output',
       stageNumber: 7,
-      status: isLocalAudioActive ? 'warning' : 'failed',
-      summary: isLocalAudioActive
-        ? this.state.audioRoutedToStream
-          ? 'Audio perangkat & sinkronisasi Studio/HUD aktif; penangkapan audio oleh siaran TikTok LIVE belum terverifikasi otomatis'
-          : 'Playback perangkat sedang disiapkan; penangkapan audio oleh TikTok LIVE belum terverifikasi'
-        : 'Belum ada pemutaran audio aktif yang dirutekan ke output perangkat atau overlay',
-      technicalDetail: `PlaybackStatus: ${this.state.playbackStatus} | DeviceRouted: ${this.state.audioRoutedToStream} | TikTokAudioCaptureVerified: false | NativeAndroid: ${nativeAudioBridge.isNativeAndroid()}`,
+      status: stage7Status,
+      summary: stage7Summary,
+      technicalDetail: `Mode: ${this.operatingMode} | PlaybackStatus: ${this.state.playbackStatus} | DeviceRouted: ${this.state.audioRoutedToStream} | ModeBStreaming: ${this.modeBStreaming} (${this.modeBAudioSource}) | NativeAndroid: ${nativeAudioBridge.isNativeAndroid()}`,
     };
 
     const overallSuccess =

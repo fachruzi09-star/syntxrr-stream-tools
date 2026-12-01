@@ -23,11 +23,13 @@ import java.io.IOException;
  * NativeMusicPlayer
  *
  * Engine pemutaran musik latar belakang berbasis Android MediaPlayer + MediaSession
- * untuk subsistem Song Request Mode A SYNTXRR STREAM.
+ * untuk subsistem Song Request Mode A & Mode B SYNTXRR STREAM.
  *
  * Berjalan di proses native aplikasi yang dijaga tetap hidup oleh CompanionService
  * (FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK), sehingga pemutaran lagu tetap berlanjut
  * saat WebView masuk ke latar belakang (mis. saat membuka TikTok LIVE).
+ * Pada Android 10+ (API 29+), atribut audio mengizinkan capture internal
+ * (ALLOW_CAPTURE_BY_ALL) agar audio lagu ikut tertangkap pada Mode B internal/mix.
  */
 public class NativeMusicPlayer {
 
@@ -101,6 +103,8 @@ public class NativeMusicPlayer {
     private boolean mPrepared = false;
     private long mDurationMs = 0L;
     private float mVolume = 0.85f;
+    private float mLastNonZeroVolume = 0.85f;
+    private boolean mMuted = false;
     private int mSessionGeneration = 0;
 
     @Nullable
@@ -220,6 +224,12 @@ public class NativeMusicPlayer {
         mTitle = title;
         mArtist = artist;
         mVolume = clampVolume(volume);
+        if (mVolume > 0f) {
+            mLastNonZeroVolume = mVolume;
+            mMuted = false;
+        } else {
+            mMuted = true;
+        }
         mLastError = null;
         mPrepared = false;
         mDurationMs = 0L;
@@ -258,12 +268,13 @@ public class NativeMusicPlayer {
         try {
             MediaPlayer mp = new MediaPlayer();
             mp.setWakeMode(mAppContext, PowerManager.PARTIAL_WAKE_LOCK);
-            mp.setAudioAttributes(
-                    new AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_MEDIA)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                            .build()
-            );
+            AudioAttributes.Builder attrBuilder = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                attrBuilder.setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_ALL);
+            }
+            mp.setAudioAttributes(attrBuilder.build());
             mp.setVolume(mVolume, mVolume);
 
             mp.setOnPreparedListener(player -> {
@@ -401,6 +412,12 @@ public class NativeMusicPlayer {
     public float setVolume(float volume) {
         synchronized (mLock) {
             mVolume = clampVolume(volume);
+            if (mVolume > 0f) {
+                mLastNonZeroVolume = mVolume;
+                mMuted = false;
+            } else {
+                mMuted = true;
+            }
             if (mMediaPlayer != null) {
                 try {
                     mMediaPlayer.setVolume(mVolume, mVolume);
@@ -409,6 +426,35 @@ public class NativeMusicPlayer {
                 }
             }
             return mVolume;
+        }
+    }
+
+    public boolean toggleMute() {
+        synchronized (mLock) {
+            if (mMuted || mVolume <= 0f) {
+                mMuted = false;
+                mVolume = mLastNonZeroVolume > 0f ? mLastNonZeroVolume : 0.85f;
+            } else {
+                if (mVolume > 0f) {
+                    mLastNonZeroVolume = mVolume;
+                }
+                mMuted = true;
+                mVolume = 0f;
+            }
+            if (mMediaPlayer != null) {
+                try {
+                    mMediaPlayer.setVolume(mVolume, mVolume);
+                } catch (Exception e) {
+                    Log.w(TAG, "toggleMute gagal: " + e.getMessage());
+                }
+            }
+            return mMuted;
+        }
+    }
+
+    public boolean isMuted() {
+        synchronized (mLock) {
+            return mMuted;
         }
     }
 

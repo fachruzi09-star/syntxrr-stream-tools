@@ -804,31 +804,39 @@ export class InternetArchiveMusicAdapter implements MusicCatalogAdapter {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), SEARCH_TIMEOUT_MS);
     try {
-      const searchUrl = new URL('https://archive.org/advancedsearch.php');
-      const termQuery = tokens.slice(0, 4).join(' AND ');
-      searchUrl.searchParams.set(
-        'q',
-        `mediatype:(audio) AND (${termQuery}) AND (licenseurl:(*licenses/by/* OR *publicdomain/zero* OR *licenses/by-sa/*))`
-      );
-      searchUrl.searchParams.set('fl[]', 'identifier,title,creator,licenseurl');
-      searchUrl.searchParams.set('rows', '5');
-      searchUrl.searchParams.set('page', '1');
-      searchUrl.searchParams.set('output', 'json');
+      const fetchDocs = async (termQuery: string): Promise<ArchiveSearchDoc[]> => {
+        const searchUrl = new URL('https://archive.org/advancedsearch.php');
+        searchUrl.searchParams.set(
+          'q',
+          `mediatype:(audio) AND (${termQuery}) AND (licenseurl:(*licenses/by/* OR *publicdomain/zero* OR *licenses/by-sa* OR *publicdomain/mark*))`
+        );
+        searchUrl.searchParams.set('fl[]', 'identifier,title,creator,licenseurl');
+        searchUrl.searchParams.set('rows', '8');
+        searchUrl.searchParams.set('page', '1');
+        searchUrl.searchParams.set('output', 'json');
 
-      const res = await fetch(searchUrl.toString(), { signal: controller.signal });
-      if (!res.ok) return [];
-      const payload = (await res.json()) as { response?: { docs?: ArchiveSearchDoc[] } };
-      const docs = Array.isArray(payload?.response?.docs) ? payload.response!.docs! : [];
+        const res = await fetch(searchUrl.toString(), { signal: controller.signal });
+        if (!res.ok) return [];
+        const payload = (await res.json()) as { response?: { docs?: ArchiveSearchDoc[] } };
+        return Array.isArray(payload?.response?.docs) ? payload.response!.docs! : [];
+      };
 
-      const tracks: NormalizedTrack[] = [];
-      for (const doc of docs.slice(0, 4)) {
-        if (!doc?.identifier || !doc?.title || !isCommercialClearedLicenseUrl(doc.licenseurl)) {
-          continue;
-        }
-        const detail = await this.fetchArchiveItemAsTrack(doc.identifier, query, doc, context);
-        if (detail) tracks.push(detail);
+      const strictTerm = tokens.slice(0, 4).join(' AND ');
+      let docs = await fetchDocs(strictTerm);
+      if (docs.length === 0 && tokens.length >= 2) {
+        const relaxedTerm = tokens.slice(0, 3).join(' OR ');
+        docs = await fetchDocs(relaxedTerm);
       }
-      return tracks;
+
+      const eligibleDocs = docs
+        .filter((doc) => doc?.identifier && doc?.title && isCommercialClearedLicenseUrl(doc.licenseurl))
+        .slice(0, 6);
+      const settled = await Promise.all(
+        eligibleDocs.map((doc) =>
+          this.fetchArchiveItemAsTrack(doc.identifier!, query, doc, context).catch(() => null)
+        )
+      );
+      return settled.filter((t): t is NormalizedTrack => Boolean(t));
     } catch {
       return [];
     } finally {
@@ -977,6 +985,442 @@ export class InternetArchiveMusicAdapter implements MusicCatalogAdapter {
     }
     if (context.verifyRemoteStreamAvailability === false) {
       return { available: true, status: 'playable', mimeType: track.playbackSource.mimeType };
+    }
+    return verifyRemoteStreamAvailability(track.playbackSource.audioUrl);
+  }
+}
+
+// ============================================================================
+// 3b. Wikimedia Commons Open CC Audio Adapter (Zero-Key Full Audio Fallback)
+// ============================================================================
+interface WikimediaAudioPage {
+  pageid?: number;
+  title?: string;
+  imageinfo?: Array<{
+    url?: string;
+    mime?: string;
+    size?: number;
+    extmetadata?: {
+      Artist?: { value?: string };
+      ObjectName?: { value?: string };
+      LicenseShortName?: { value?: string };
+      LicenseUrl?: { value?: string };
+    };
+  }>;
+}
+
+function stripHtmlTags(raw: string | undefined): string {
+  if (!raw) return '';
+  return raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+export class WikimediaCommonsMusicAdapter implements MusicCatalogAdapter {
+  public readonly id: MusicProviderId = 'wikimedia_commons';
+  public readonly displayName = 'Wikimedia Commons CC';
+  public readonly kind: MusicProviderKind = 'open_cc_playable';
+
+  getProviderStatus(context: MusicCatalogContext): MusicProviderStatus {
+    const enabled = context.enableWikimediaCatalog === true;
+    return {
+      id: this.id,
+      name: this.displayName,
+      kind: this.kind,
+      configured: true,
+      enabled,
+      supportsPlayableAudio: true,
+      requiresCommercialLicense: false,
+      statusText: enabled
+        ? 'Aktif (CC0 / CC BY / CC BY-SA / Public Domain penuh tanpa API key)'
+        : 'Nonaktif',
+    };
+  }
+
+  private resolveWikimediaLicense(
+    licenseUrl?: string,
+    licenseShort?: string
+  ): { cleared: boolean; label: string } {
+    const lowerUrl = (licenseUrl || '').toLowerCase();
+    const lowerShort = (licenseShort || '').toLowerCase();
+    if (
+      lowerUrl.includes('-nc') ||
+      lowerUrl.includes('-nd') ||
+      lowerShort.includes('-nc') ||
+      lowerShort.includes('-nd')
+    ) {
+      return { cleared: false, label: licenseShort || 'Restricted CC' };
+    }
+    if (isCommercialClearedLicenseUrl(licenseUrl)) {
+      const label = lowerUrl.includes('zero')
+        ? 'CC0 Public Domain'
+        : lowerUrl.includes('by-sa')
+        ? 'CC BY-SA'
+        : 'CC BY';
+      return { cleared: true, label };
+    }
+    if (
+      lowerShort.includes('cc0') ||
+      lowerShort.includes('public domain') ||
+      lowerShort === 'pd' ||
+      /\bcc[- ]by([- ]sa)?\b/i.test(lowerShort)
+    ) {
+      return { cleared: true, label: licenseShort || 'Open CC / Public Domain' };
+    }
+    return { cleared: false, label: licenseShort || 'Unverified License' };
+  }
+
+  async search(query: string, context: MusicCatalogContext): Promise<NormalizedTrack[]> {
+    if (context.enableWikimediaCatalog !== true) {
+      return [];
+    }
+    const tokens = tokenizeCatalogText(query);
+    if (tokens.length === 0) return [];
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SEARCH_TIMEOUT_MS);
+    try {
+      const searchUrl = new URL('https://commons.wikimedia.org/w/api.php');
+      searchUrl.searchParams.set('action', 'query');
+      searchUrl.searchParams.set('generator', 'search');
+      searchUrl.searchParams.set('gsrnamespace', '6');
+      searchUrl.searchParams.set('gsrsearch', `filetype:audio ${tokens.slice(0, 5).join(' ')}`);
+      searchUrl.searchParams.set('gsrlimit', '8');
+      searchUrl.searchParams.set('prop', 'imageinfo');
+      searchUrl.searchParams.set('iiprop', 'url|mime|size|extmetadata');
+      searchUrl.searchParams.set('format', 'json');
+      searchUrl.searchParams.set('origin', '*');
+
+      const res = await fetch(searchUrl.toString(), { signal: controller.signal });
+      if (!res.ok) return [];
+      const payload = (await res.json()) as {
+        query?: { pages?: Record<string, WikimediaAudioPage> };
+      };
+      const pages = Object.values(payload?.query?.pages || {});
+      const results: NormalizedTrack[] = [];
+
+      for (const page of pages) {
+        const info = page?.imageinfo?.[0];
+        const rawUrl = info?.url?.trim();
+        const mimeType = (info?.mime || 'audio/ogg').toLowerCase();
+        if (!rawUrl || !isPlayableAudioStreamUrl(rawUrl, mimeType)) continue;
+        if (/\.(mid|midi)$/i.test(rawUrl)) continue;
+
+        const meta = info?.extmetadata;
+        const lic = this.resolveWikimediaLicense(
+          meta?.LicenseUrl?.value,
+          meta?.LicenseShortName?.value
+        );
+        if (!lic.cleared) continue;
+
+        const fileLabel = (page.title || '')
+          .replace(/^File:/i, '')
+          .replace(/\.[a-z0-9]{2,5}$/i, '')
+          .replace(/[_-]+/g, ' ')
+          .trim();
+        const title = stripHtmlTags(meta?.ObjectName?.value) || fileLabel || 'Wikimedia Audio';
+        const artist = stripHtmlTags(meta?.Artist?.value) || 'Wikimedia Commons';
+
+        const hayTokens = new Set(tokenizeCatalogText(`${title} ${artist}`));
+        const overlap = tokens.filter((t) => hayTokens.has(t)).length;
+        if (tokens.length >= 2 && overlap < Math.ceil(tokens.length * 0.5)) continue;
+        if (tokens.length === 1 && overlap === 0) continue;
+
+        const attributionText = `${title} — ${artist} (${lic.label} · Wikimedia Commons)`;
+        const pageId = String(page.pageid || encodeURIComponent(fileLabel));
+        results.push({
+          trackId: `wikimedia_${pageId}`,
+          provider: 'wikimedia_commons',
+          providerTrackId: pageId,
+          title,
+          artist,
+          durationSec: 0,
+          externalUrl: `https://commons.wikimedia.org/wiki/${encodeURIComponent(
+            (page.title || '').replace(/ /g, '_')
+          )}`,
+          playbackSource: {
+            audioUrl: rawUrl,
+            mimeType: mimeType.startsWith('audio/') ? mimeType : 'audio/ogg',
+            streamVerified: false,
+          },
+          attribution: attributionText,
+          licenseInfo: {
+            licenseName: `${lic.label} (Wikimedia Commons)`,
+            licenseUrl: meta?.LicenseUrl?.value,
+            commercialCleared: true,
+            attributionRequired: true,
+            attributionText,
+          },
+          availability: 'available',
+          status: 'playable',
+          playable: true,
+        });
+      }
+      return results;
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async getTrackDetails(): Promise<NormalizedTrack | null> {
+    return null;
+  }
+
+  async resolvePlayableSource(): Promise<PlayableSourceResolution> {
+    return {
+      resolved: false,
+      status: 'unavailable',
+      reason: 'Gunakan URL audio langsung dari hasil pencarian Wikimedia Commons.',
+    };
+  }
+
+  validatePlaybackRights(track: NormalizedTrack): RightsValidationResult {
+    return track.licenseInfo.commercialCleared
+      ? { allowed: true, status: 'playable', commercialCleared: true }
+      : {
+          allowed: false,
+          status: 'rejected_by_policy',
+          commercialCleared: false,
+          reason: 'Lisensi Wikimedia bukan CC0 / CC BY / CC BY-SA.',
+        };
+  }
+
+  getAttribution(track: NormalizedTrack): string {
+    return track.attribution;
+  }
+
+  async getAvailability(
+    track: NormalizedTrack,
+    context: MusicCatalogContext
+  ): Promise<TrackAvailabilityResult> {
+    if (!track.playbackSource?.audioUrl) {
+      return { available: false, status: 'unavailable', reason: 'Stream audio kosong.' };
+    }
+    if (context.verifyRemoteStreamAvailability === false) {
+      return { available: true, status: 'playable', mimeType: track.playbackSource.mimeType };
+    }
+    return verifyRemoteStreamAvailability(track.playbackSource.audioUrl);
+  }
+}
+
+// ============================================================================
+// 3c. Official iTunes Search API Adapter (Zero-Key Official 30s AAC Preview)
+// ============================================================================
+interface ItunesTrackResult {
+  wrapperType?: string;
+  kind?: string;
+  trackId?: number;
+  artistName?: string;
+  collectionName?: string;
+  trackName?: string;
+  trackViewUrl?: string;
+  previewUrl?: string;
+  artworkUrl100?: string;
+  trackTimeMillis?: number;
+  isStreamable?: boolean;
+}
+
+export class ItunesCatalogAdapter implements MusicCatalogAdapter {
+  public readonly id: MusicProviderId = 'itunes_preview';
+  public readonly displayName = 'Apple iTunes Catalog (Preview 30s)';
+  public readonly kind: MusicProviderKind = 'preview_playable';
+
+  getProviderStatus(context: MusicCatalogContext): MusicProviderStatus {
+    const blockedByCommercialPolicy = context.requireCommercialCleared === true;
+    const enabled = context.enableItunesCatalog === true && !blockedByCommercialPolicy;
+    return {
+      id: this.id,
+      name: this.displayName,
+      kind: this.kind,
+      configured: true,
+      enabled,
+      supportsPlayableAudio: true,
+      requiresCommercialLicense: false,
+      statusText: blockedByCommercialPolicy
+        ? 'Dinonaktifkan karena mode lisensi komersial penuh aktif'
+        : enabled
+        ? 'Aktif (Katalog global gratis tanpa API key · Audio preview 30 detik resmi)'
+        : 'Nonaktif',
+    };
+  }
+
+  async search(query: string, context: MusicCatalogContext): Promise<NormalizedTrack[]> {
+    if (context.enableItunesCatalog !== true || context.requireCommercialCleared === true) {
+      return [];
+    }
+    const cleanQuery = query.trim();
+    if (!cleanQuery) return [];
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SEARCH_TIMEOUT_MS);
+    try {
+      const searchUrl = new URL('https://itunes.apple.com/search');
+      searchUrl.searchParams.set('term', cleanQuery);
+      searchUrl.searchParams.set('media', 'music');
+      searchUrl.searchParams.set('entity', 'song');
+      searchUrl.searchParams.set('limit', '10');
+
+      const res = await fetch(searchUrl.toString(), { signal: controller.signal });
+      if (!res.ok) return [];
+      const payload = (await res.json()) as { results?: ItunesTrackResult[] };
+      const items = Array.isArray(payload?.results) ? payload.results : [];
+
+      const results: NormalizedTrack[] = [];
+      for (const raw of items) {
+        if (!raw || raw.wrapperType !== 'track' || raw.kind !== 'song') continue;
+        if (raw.isStreamable === false) continue;
+        const previewUrl = (raw.previewUrl || '').trim();
+        if (!previewUrl || !isPlayableAudioStreamUrl(previewUrl, 'audio/mp4')) continue;
+
+        const title = (raw.trackName || '').trim();
+        const artist = (raw.artistName || '').trim() || 'Unknown Artist';
+        if (!title) continue;
+
+        const trackIdStr = String(raw.trackId || encodeURIComponent(`${title}_${artist}`));
+        const attributionText = `${title} — ${artist} (Preview 30 detik resmi · iTunes Search API)`;
+        const candidate: NormalizedTrack = {
+          trackId: `itunes_${trackIdStr}`,
+          provider: 'itunes_preview',
+          providerTrackId: trackIdStr,
+          title,
+          artist,
+          album: raw.collectionName?.trim() || undefined,
+          durationSec: 30,
+          coverArtUrl: raw.artworkUrl100?.trim() || undefined,
+          externalUrl: raw.trackViewUrl?.trim() || undefined,
+          playbackSource: {
+            audioUrl: previewUrl,
+            mimeType: 'audio/mp4',
+            streamVerified: false,
+          },
+          attribution: attributionText,
+          licenseInfo: {
+            licenseName: 'iTunes 30s Preview',
+            commercialCleared: false,
+            isPreviewClip: true,
+            attributionRequired: true,
+            attributionText,
+            policyNote:
+              'Klip preview resmi 30 detik gratis tanpa API key; hak cipta penuh tetap milik pemegang lisensi.',
+          },
+          availability: 'available',
+          status: 'playable',
+          playable: true,
+        };
+
+        // Tolak hasil iTunes yang sama sekali tidak relevan terhadap query viewer.
+        if (scoreTrackRelevance(candidate, cleanQuery) <= 0) continue;
+        results.push(candidate);
+      }
+
+      return results;
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async getTrackDetails(trackId: string, context: MusicCatalogContext): Promise<NormalizedTrack | null> {
+    if (context.enableItunesCatalog === false || context.requireCommercialCleared === true) {
+      return null;
+    }
+    const numericId = trackId.replace(/^itunes_/, '');
+    if (!/^\d+$/.test(numericId)) return null;
+    try {
+      const lookupUrl = new URL('https://itunes.apple.com/lookup');
+      lookupUrl.searchParams.set('id', numericId);
+      const res = await fetch(lookupUrl.toString());
+      if (!res.ok) return null;
+      const payload = (await res.json()) as { results?: ItunesTrackResult[] };
+      const raw = payload?.results?.[0];
+      const previewUrl = (raw?.previewUrl || '').trim();
+      if (!raw || !raw.trackName || !previewUrl || !isPlayableAudioStreamUrl(previewUrl, 'audio/mp4')) {
+        return null;
+      }
+      const title = raw.trackName.trim();
+      const artist = (raw.artistName || '').trim() || 'Unknown Artist';
+      const attributionText = `${title} — ${artist} (Preview 30 detik resmi · iTunes Search API)`;
+      return {
+        trackId: `itunes_${numericId}`,
+        provider: 'itunes_preview',
+        providerTrackId: numericId,
+        title,
+        artist,
+        album: raw.collectionName?.trim() || undefined,
+        durationSec: 30,
+        coverArtUrl: raw.artworkUrl100?.trim() || undefined,
+        externalUrl: raw.trackViewUrl?.trim() || undefined,
+        playbackSource: {
+          audioUrl: previewUrl,
+          mimeType: 'audio/mp4',
+          streamVerified: false,
+        },
+        attribution: attributionText,
+        licenseInfo: {
+          licenseName: 'iTunes 30s Preview',
+          commercialCleared: false,
+          isPreviewClip: true,
+          attributionRequired: true,
+          attributionText,
+        },
+        availability: 'available',
+        status: 'playable',
+        playable: true,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async resolvePlayableSource(
+    trackId: string,
+    context: MusicCatalogContext
+  ): Promise<PlayableSourceResolution> {
+    const track = await this.getTrackDetails(trackId, context);
+    if (!track?.playbackSource?.audioUrl) {
+      return {
+        resolved: false,
+        status: 'unavailable',
+        reason: 'Sumber preview audio iTunes tidak tersedia.',
+      };
+    }
+    return {
+      resolved: true,
+      status: 'playable',
+      audioUrl: track.playbackSource.audioUrl,
+      mimeType: track.playbackSource.mimeType || 'audio/mp4',
+    };
+  }
+
+  validatePlaybackRights(
+    _track: NormalizedTrack,
+    context: MusicCatalogContext
+  ): RightsValidationResult {
+    if (context.requireCommercialCleared === true) {
+      return {
+        allowed: false,
+        status: 'rejected_by_policy',
+        commercialCleared: false,
+        reason: 'Kebijakan mewajibkan trek bebas royalti penuh; preview 30s dinonaktifkan.',
+      };
+    }
+    return { allowed: true, status: 'playable', commercialCleared: false };
+  }
+
+  getAttribution(track: NormalizedTrack): string {
+    return track.attribution;
+  }
+
+  async getAvailability(
+    track: NormalizedTrack,
+    context: MusicCatalogContext
+  ): Promise<TrackAvailabilityResult> {
+    if (!track.playbackSource?.audioUrl) {
+      return { available: false, status: 'unavailable', reason: 'Stream audio kosong.' };
+    }
+    if (context.verifyRemoteStreamAvailability === false) {
+      return { available: true, status: 'playable', mimeType: track.playbackSource.mimeType || 'audio/mp4' };
     }
     return verifyRemoteStreamAvailability(track.playbackSource.audioUrl);
   }
@@ -1463,6 +1907,8 @@ export class MusicCatalogOrchestrator {
   private readonly backendAdapter = new BackendMusicCatalogAdapter();
   private readonly jamendoAdapter = new JamendoCatalogAdapter();
   private readonly openCcAdapter = new InternetArchiveMusicAdapter();
+  private readonly wikimediaAdapter = new WikimediaCommonsMusicAdapter();
+  private readonly itunesAdapter = new ItunesCatalogAdapter();
   private readonly localAdapter = new LocalAuthorizedCatalogAdapter();
   private readonly youtubeAdapter = new YouTubeDiscoveryAdapter();
   private readonly spotifyAdapter = new SpotifyDiscoveryAdapter();
@@ -1475,6 +1921,8 @@ export class MusicCatalogOrchestrator {
       this.jamendoAdapter,
       this.localAdapter,
       this.openCcAdapter,
+      this.wikimediaAdapter,
+      this.itunesAdapter,
       this.youtubeAdapter,
       this.spotifyAdapter,
     ];
@@ -1507,6 +1955,8 @@ export class MusicCatalogOrchestrator {
       this.jamendoAdapter,
       this.localAdapter,
       this.openCcAdapter,
+      this.wikimediaAdapter,
+      this.itunesAdapter,
     ];
     const discoveryAdapters: MusicCatalogAdapter[] = [
       this.youtubeAdapter,
@@ -1594,14 +2044,17 @@ export class MusicCatalogOrchestrator {
       );
       if (!anyDiscoveryConfigured && !anyPlayableEnabled) {
         errorMessage =
-          'Provider musik belum terkonfigurasi. Aktifkan katalog backend / Jamendo / audio lokal, atau atur YouTube Data API v3 Key untuk discovery.';
+          'Semua provider musik sedang nonaktif. Aktifkan katalog gratis (iTunes/Wikimedia/Open CC) atau tambahkan audio lokal.';
       } else {
-        errorMessage = `Lagu "${cleanQuery}" tidak ditemukan di provider katalog yang aktif.`;
+        errorMessage = `Lagu "${cleanQuery}" tidak ditemukan di provider katalog aktif (${providerStatuses
+          .filter((s) => s.enabled)
+          .map((s) => s.name)
+          .join(', ')}).`;
       }
     } else if (!bestPlayable) {
       errorMessage =
         bestTrack.unavailabilityReason ||
-        `Lagu "${bestTrack.title}" ditemukan (${bestTrack.attribution}), tetapi playback otomatis membutuhkan sumber audio terlisensi.`;
+        `Lagu "${bestTrack.title}" ditemukan (${bestTrack.attribution}), tetapi sumber audio langsung yang playable tidak tersedia.`;
     }
 
     return {
