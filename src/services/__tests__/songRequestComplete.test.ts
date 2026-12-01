@@ -12,11 +12,15 @@ import {
   BackendMusicCatalogAdapter,
   MusicCatalogOrchestrator,
   MIN_FULL_LENGTH_DURATION_SEC,
+  classifyCommercialCcLicenseUrl,
+  isCommercialClearedLicenseUrl,
+  parseArchiveDurationSeconds,
 } from '../musicCatalogProviders';
 import {
   SongRequestEngine,
   songRequestEngine,
   isPlayableSongRequestItem,
+  sanitizeHistoryTrackSnapshot,
   type NativeAudioBridgeAdapter,
   type SongRequestItem,
 } from '../songRequestEngine';
@@ -424,7 +428,7 @@ async function runTests(): Promise<void> {
                 },
                 {
                   identifier: 'ia_short_cc0',
-                  title: 'Short Synth Snippet',
+                  title: 'Short Synth Song',
                   creator: 'Open Artist',
                   licenseurl: 'https://creativecommons.org/publicdomain/zero/1.0/',
                 },
@@ -454,8 +458,12 @@ async function runTests(): Promise<void> {
     }) as typeof fetch;
 
     const iaTracks = await iaAdapter.search('Full Synth Song', { enableOpenCcCatalog: true });
-    assertEqual(iaTracks.length, 1, '2c: Internet Archive rejects 30s remote snippets');
-    assertEqual(iaTracks[0].providerTrackId, 'ia_full_cc0', '2d: IA retains full-length >= 45s track');
+    const playableIa = iaTracks.filter((t) => t.playable);
+    const shortIa = iaTracks.find((t) => t.providerTrackId === 'ia_short_cc0');
+    assertEqual(playableIa.length, 1, '2c: Internet Archive rejects 30s remote snippets from playable candidates');
+    assertEqual(playableIa[0].providerTrackId, 'ia_full_cc0', '2d: IA retains full-length >= 45s track');
+    assertEqual(shortIa?.status, 'rejected_by_policy', '2d2: IA <45s snippet marked rejected_by_policy');
+    assertEqual(shortIa?.playbackSource, undefined, '2d3: IA <45s snippet omits playbackSource');
 
     const backendAdapter = new BackendMusicCatalogAdapter();
     globalThis.fetch = (async () =>
@@ -585,18 +593,24 @@ async function runTests(): Promise<void> {
     }) as typeof fetch;
 
     const wikiTracks = await wikiAdapter.search('Lofi Chill Beat', { enableWikimediaCatalog: true });
-    assertEqual(wikiTracks.length, 1, '2h: Wikimedia accepts CC BY-SA >= 45s and rejects <45s or unallowlisted LicenseUrl');
-    assertEqual(wikiTracks[0].durationSec, 142, '2i: Wikimedia preserves imageinfo durationSec');
+    const playableWiki = wikiTracks.filter((t) => t.playable);
+    const shortMissingUrlWiki = wikiTracks.find((t) => t.providerTrackId === '102');
+    const customUrlWiki = wikiTracks.find((t) => t.providerTrackId === '103');
+    assertEqual(playableWiki.length, 1, '2h: Wikimedia accepts CC BY-SA >= 45s and rejects <45s or unallowlisted LicenseUrl');
+    assertEqual(playableWiki[0].durationSec, 142, '2i: Wikimedia preserves imageinfo durationSec');
     assertEqual(
-      wikiTracks[0].externalUrl,
+      playableWiki[0].externalUrl,
       'https://commons.wikimedia.org/wiki/File%3ALofi_Chill_Beat.ogg',
       '2j: Wikimedia preserves source page URL'
     );
     assertEqual(
-      wikiTracks[0].licenseInfo.licenseUrl,
+      playableWiki[0].licenseInfo.licenseUrl,
       'https://creativecommons.org/licenses/by-sa/4.0/',
       '2k: Wikimedia preserves exact CC license URL'
     );
+    assertEqual(shortMissingUrlWiki?.playable, false, '2k2: Wikimedia missing LicenseUrl + <45s is NOT playable');
+    assertEqual(shortMissingUrlWiki?.playbackSource, undefined, '2k3: non-playable Wikimedia omits playbackSource');
+    assertEqual(customUrlWiki?.status, 'rejected_by_policy', '2k4: custom LicenseUrl rejected_by_policy');
 
     const priorityOrchestrator = new MusicCatalogOrchestrator();
     const rankedRes = await priorityOrchestrator.searchCatalog('Lofi Chill Beat', {
@@ -714,7 +728,7 @@ async function runTests(): Promise<void> {
                     {
                       url: 'https://upload.wikimedia.org/wikipedia/commons/9/91/Ocean_Lights_CC.ogg',
                       mime: 'audio/ogg',
-                      // sengaja tidak ada duration metadata agar teruji update dari MediaPlayer prepared durationMs
+                      duration: 180,
                       extmetadata: {
                         ObjectName: { value: 'Ocean Lights' },
                         Artist: { value: 'Wiki Musician' },
@@ -753,6 +767,7 @@ async function runTests(): Promise<void> {
 
       // Scenario 4 & 5: Candidate #1 resolves preparing lalu emit async error -> engine cleanup -> fallback ke #2 -> playing + real durationMs
       let stopCountBeforeCandidate2 = 0;
+      let durationSourceDuringPreparing: string | undefined;
       mockBridge.onPlayMusicTrackHandler = async (opts) => {
         if (opts.sourceUri?.includes('ia_broken_1')) {
           setTimeout(() => {
@@ -768,6 +783,7 @@ async function runTests(): Promise<void> {
           }, 10);
         } else {
           stopCountBeforeCandidate2 = mockBridge.stopCalls;
+          durationSourceDuringPreparing = nativeEngine.getState().currentTrack?.durationSource;
           setTimeout(() => {
             // Emit stale event dari track lain dulu -> harus diabaikan
             mockBridge.emitMusicState({
@@ -801,6 +817,11 @@ async function runTests(): Promise<void> {
       assertEqual(nativeRes.success, true, '4a: native waterfall fallback succeeds on candidate #2 after #1 async error');
       assertEqual(mockBridge.playCalls.length, 2, '4b: playMusicTrack attempted candidate #1 then candidate #2');
       assert(stopCountBeforeCandidate2 >= 1, '4c: engine invoked stopMusicTrack() cleanup after #1 error');
+      assertEqual(
+        durationSourceDuringPreparing,
+        'provider_metadata',
+        '5a0: durationSource stays provider_metadata while preparing before MediaPlayer confirms playing'
+      );
       assertEqual(nativeEngine.getState().isPlaying, true, '4d: state is playing after MediaPlayer confirmation');
       assertEqual(
         nativeEngine.getState().currentTrack?.provider,
@@ -814,9 +835,19 @@ async function runTests(): Promise<void> {
         '5b: real durationSec synced onto currentTrack'
       );
       assertEqual(
+        nativeEngine.getState().currentTrack?.durationSource,
+        'media_player_prepared',
+        '5b2: durationSource updates to media_player_prepared ONLY after native playing confirms durationMs'
+      );
+      assertEqual(
         nativeEngine.getState().history[0]?.durationSec,
         194,
         '5c: real durationSec synced onto session history entry'
+      );
+      assertEqual(
+        nativeEngine.getState().history[0]?.trackSnapshot.durationSource,
+        'media_player_prepared',
+        '5c2: media_player_prepared synced onto history trackSnapshot'
       );
 
       // Scenario 12a: Wikimedia attribution & license metadata preserved into queue/history
@@ -974,6 +1005,7 @@ async function runTests(): Promise<void> {
                         ObjectName: { value: 'Room A Song' },
                         Artist: { value: 'Artist A' },
                         LicenseShortName: { value: 'CC0' },
+                        LicenseUrl: { value: 'https://creativecommons.org/publicdomain/zero/1.0/' },
                       },
                     },
                   ],
@@ -1025,6 +1057,7 @@ async function runTests(): Promise<void> {
                         ObjectName: { value: 'Late Search Song' },
                         Artist: { value: 'Late Artist' },
                         LicenseShortName: { value: 'CC0' },
+                        LicenseUrl: { value: 'https://creativecommons.org/publicdomain/zero/1.0/' },
                       },
                     },
                   ],
@@ -1273,6 +1306,410 @@ async function runTests(): Promise<void> {
       !musicCenterTsx.includes('Playable (30s Preview)'),
       '12i: MusicCenterView no longer displays iTunes 30s preview as Playable'
     );
+
+    // =========================================================================
+    // 13. License URL & Remote Duration Validation Hardening Matrix
+    // =========================================================================
+
+    // 13a. Strict CC commercial license URL validation
+    const acceptedCcUrls = [
+      'https://creativecommons.org/publicdomain/zero/1.0/',
+      'https://creativecommons.org/publicdomain/zero/1.0',
+      'https://creativecommons.org/licenses/by/1.0/',
+      'https://creativecommons.org/licenses/by/2.0/',
+      'https://creativecommons.org/licenses/by/2.1/',
+      'https://creativecommons.org/licenses/by/2.5/',
+      'https://creativecommons.org/licenses/by/3.0/',
+      'https://creativecommons.org/licenses/by/4.0/',
+      'https://creativecommons.org/licenses/by/4.0',
+      'https://creativecommons.org/licenses/by-sa/1.0/',
+      'https://creativecommons.org/licenses/by-sa/2.0/',
+      'https://creativecommons.org/licenses/by-sa/3.0/',
+      'https://creativecommons.org/licenses/by-sa/4.0/',
+    ];
+    for (const url of acceptedCcUrls) {
+      assertEqual(isCommercialClearedLicenseUrl(url), true, `13a-accept: ${url}`);
+    }
+
+    const rejectedLicenseUrls: Array<string | null | undefined> = [
+      '',
+      null,
+      undefined,
+      'not-a-valid-url',
+      'https://creativecommons.org/licenses/by-nc/4.0/',
+      'https://creativecommons.org/licenses/by-nd/4.0/',
+      'https://creativecommons.org/licenses/by-nc-sa/4.0/',
+      'https://creativecommons.org/licenses/by-nc-nd/4.0/',
+      'https://creativecommons.org/licenses/custom/4.0/',
+      'https://creativecommons.org/publicdomain/mark/1.0/',
+      'https://creativecommons.org/publicdomain/mark/1.0',
+      'https://evil.example/creativecommons.org/licenses/by/4.0/',
+      'https://creativecommons.org.evil.example/licenses/by/4.0/',
+      'https://creativecommons.org/licenses/by/4.0/extra',
+      'https://creativecommons.org/licenses/by/4.0/?ref=creativecommons.org/licenses/by/4.0/',
+      'https://creativecommons.org/licenses/by/4.0/#fragment',
+      'http://creativecommons.org/licenses/by/4.0/',
+      'https://user@creativecommons.org/licenses/by/4.0/',
+      'https://user:pass@creativecommons.org/licenses/by/4.0/',
+      'https://creativecommons.org:8443/licenses/by/4.0/',
+      'https://creativecommons.org/licenses/%62%79/4.0/',
+      'https://creativecommons.org/licenses/by//4.0/',
+      'https://creativecommons.org/licenses/by/../by/4.0/',
+    ];
+    for (const url of rejectedLicenseUrls) {
+      assertEqual(isCommercialClearedLicenseUrl(url), false, `13a-reject: ${String(url)}`);
+    }
+
+    const pdmClass = classifyCommercialCcLicenseUrl('https://creativecommons.org/publicdomain/mark/1.0/');
+    assertEqual(pdmClass.cleared, false, '13a-pdm1: PDM is not commercial cleared');
+    assertEqual(pdmClass.kind, 'pdm', '13a-pdm2: PDM classified as pdm, never cc0');
+    assertEqual(pdmClass.label, 'Public Domain Mark 1.0', '13a-pdm3: PDM label is honest');
+
+    // 13b. Wikimedia: LicenseShortName without LicenseUrl rejected; spoofed URL rejected; missing duration -> metadata_only
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          query: {
+            pages: {
+              '201': {
+                pageid: 201,
+                title: 'File:Harbor_Missing_Url.ogg',
+                imageinfo: [
+                  {
+                    url: 'https://upload.wikimedia.org/wikipedia/commons/2/01/Harbor_Missing_Url.ogg',
+                    mime: 'audio/ogg',
+                    duration: 180,
+                    extmetadata: {
+                      ObjectName: { value: 'Harbor Song Missing Url' },
+                      Artist: { value: 'Wiki Artist' },
+                      LicenseShortName: { value: 'CC BY 4.0' },
+                    },
+                  },
+                ],
+              },
+              '202': {
+                pageid: 202,
+                title: 'File:Harbor_Spoof_Url.ogg',
+                imageinfo: [
+                  {
+                    url: 'https://upload.wikimedia.org/wikipedia/commons/2/02/Harbor_Spoof_Url.ogg',
+                    mime: 'audio/ogg',
+                    duration: 180,
+                    extmetadata: {
+                      ObjectName: { value: 'Harbor Song Spoof Url' },
+                      Artist: { value: 'Spoof Artist' },
+                      LicenseShortName: { value: 'CC BY 4.0' },
+                      LicenseUrl: { value: 'https://evil.example/creativecommons.org/licenses/by/4.0/' },
+                    },
+                  },
+                ],
+              },
+              '203': {
+                pageid: 203,
+                title: 'File:Harbor_No_Duration.ogg',
+                imageinfo: [
+                  {
+                    url: 'https://upload.wikimedia.org/wikipedia/commons/2/03/Harbor_No_Duration.ogg',
+                    mime: 'audio/ogg',
+                    extmetadata: {
+                      ObjectName: { value: 'Harbor Song Unknown Dur' },
+                      Artist: { value: 'Silent Artist' },
+                      LicenseShortName: { value: 'CC BY 4.0' },
+                      LicenseUrl: { value: 'https://creativecommons.org/licenses/by/4.0/' },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        }),
+        { status: 200 }
+      )) as typeof fetch;
+
+    const wikiHardeningTracks = await wikiAdapter.search('Harbor Song', { enableWikimediaCatalog: true });
+    assertEqual(wikiHardeningTracks.length, 3, '13b1: Wikimedia returns non-playable discovery records for attribution');
+    const wikiMissingUrl = wikiHardeningTracks.find((t) => t.providerTrackId === '201');
+    const wikiSpoofUrl = wikiHardeningTracks.find((t) => t.providerTrackId === '202');
+    const wikiNoDuration = wikiHardeningTracks.find((t) => t.providerTrackId === '203');
+
+    assertEqual(wikiMissingUrl?.playable, false, '13b2: LicenseShortName without LicenseUrl is NOT playable');
+    assertEqual(wikiMissingUrl?.playbackSource, undefined, '13b3: missing LicenseUrl omits playbackSource');
+    assertEqual(wikiMissingUrl?.licenseInfo.commercialCleared, false, '13b4: missing LicenseUrl not commercialCleared');
+    assert(Boolean(wikiMissingUrl?.externalUrl && wikiMissingUrl?.attribution.includes('Wiki Artist')), '13b5: preserves discovery metadata');
+
+    assertEqual(wikiSpoofUrl?.playable, false, '13b6: spoofed LicenseUrl rejected');
+    assertEqual(wikiSpoofUrl?.status, 'rejected_by_policy', '13b7: spoofed LicenseUrl status rejected_by_policy');
+    assertEqual(wikiSpoofUrl?.playbackSource, undefined, '13b8: spoofed LicenseUrl omits playbackSource');
+
+    assertEqual(wikiNoDuration?.playable, false, '13b9: Wikimedia missing duration is NOT playable');
+    assertEqual(wikiNoDuration?.status, 'metadata_only', '13b10: Wikimedia missing duration is metadata_only');
+    assertEqual(wikiNoDuration?.durationSource, 'unknown', '13b11: Wikimedia missing duration sets durationSource=unknown');
+    assertEqual(wikiNoDuration?.playbackSource, undefined, '13b12: Wikimedia missing duration omits playbackSource');
+    assertEqual(wikiAdapter.validatePlaybackRights(wikiNoDuration!).allowed, false, '13b13: validatePlaybackRights rejects unknown duration');
+
+    const wikiNoDurEngine = new SongRequestEngine(new MusicCatalogOrchestrator(), {
+      nativeBridge: mockBridge,
+    });
+    try {
+      MockHtmlAudio.playedUrls = [];
+      mockBridge.playCalls = [];
+      wikiNoDurEngine.configureContext({
+        catalogContext: {
+          enableWikimediaCatalog: true,
+          enableOpenCcCatalog: false,
+          enableItunesCatalog: false,
+          enableLocalAuthorizedCatalog: false,
+        },
+      });
+      const noDurPlayRes = await wikiNoDurEngine.handlePlayCommand('viewer_nodur', 'Harbor Song Unknown Dur', false);
+      assertEqual(noDurPlayRes.success, false, '13b14: engine rejects missing-duration Wikimedia track from LIVE playback');
+      assertEqual(mockBridge.playCalls.length, 0, '13b15: missing-duration track never sent to NativeMusicPlayer');
+      assertEqual(MockHtmlAudio.playedUrls.length, 0, '13b16: missing-duration track never sent to HTMLAudioElement');
+    } finally {
+      wikiNoDurEngine.destroy();
+    }
+
+    // 13c. Jamendo: boolean cczero, non-boolean string "true", cczero + spoofed URL, NC/ND, unknown duration
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          results: [
+            {
+              id: 'jam_cc0_bool',
+              name: 'Solar Drift CC0',
+              artist_name: 'Bool Artist',
+              duration: 150,
+              audio: 'https://mp3l.jamendo.com/download/track/2001/mp32/',
+              licenses: { cczero: true },
+            },
+            {
+              id: 'jam_cc0_str',
+              name: 'Solar Drift String',
+              artist_name: 'Str Artist',
+              duration: 150,
+              audio: 'https://mp3l.jamendo.com/download/track/2002/mp32/',
+              licenses: { cczero: 'true' },
+            },
+            {
+              id: 'jam_cc0_spoof_url',
+              name: 'Solar Drift Spoof',
+              artist_name: 'Spoof Artist',
+              duration: 150,
+              audio: 'https://mp3l.jamendo.com/download/track/2003/mp32/',
+              license_ccurl: 'https://evil.example/creativecommons.org/publicdomain/zero/1.0/',
+              licenses: { cczero: true },
+            },
+            {
+              id: 'jam_no_dur',
+              name: 'Solar Drift Unknown Dur',
+              artist_name: 'NoDur Artist',
+              duration: 0,
+              audio: 'https://mp3l.jamendo.com/download/track/2004/mp32/',
+              license_ccurl: 'https://creativecommons.org/licenses/by/4.0/',
+            },
+          ],
+        }),
+        { status: 200 }
+      )) as typeof fetch;
+
+    const jamHardening = await jamendoAdapter.search('Solar Drift', {
+      jamendoClientId: 'jam_test_cid',
+      jamendoCommercialLicensed: false,
+    });
+    const jamBool = jamHardening.find((t) => t.providerTrackId === 'jam_cc0_bool');
+    const jamStr = jamHardening.find((t) => t.providerTrackId === 'jam_cc0_str');
+    const jamSpoof = jamHardening.find((t) => t.providerTrackId === 'jam_cc0_spoof_url');
+    const jamNoDur = jamHardening.find((t) => t.providerTrackId === 'jam_no_dur');
+
+    assertEqual(jamBool?.playable, true, '13c1: Jamendo strict boolean cczero===true without bad URL is playable');
+    assertEqual(jamBool?.licenseInfo.commercialCleared, true, '13c2: cczero===true commercialCleared=true');
+    assertEqual(jamStr?.playable, false, '13c3: Jamendo string cczero="true" is rejected');
+    assertEqual(jamStr?.status, 'rejected_by_policy', '13c4: non-boolean cczero marked rejected_by_policy');
+    assertEqual(jamSpoof?.playable, false, '13c5: Jamendo cczero=true does NOT override invalid license_ccurl');
+    assertEqual(jamSpoof?.licenseInfo.commercialCleared, false, '13c6: spoofed license_ccurl keeps commercialCleared=false');
+    assertEqual(jamNoDur?.playable, false, '13c7: Jamendo missing/0 duration is NOT playable');
+    assertEqual(jamNoDur?.status, 'metadata_only', '13c8: Jamendo missing/0 duration marked metadata_only');
+    assertEqual(jamNoDur?.durationSource, 'unknown', '13c9: Jamendo 0 duration uses durationSource=unknown');
+    assertEqual(jamNoDur?.playbackSource, undefined, '13c10: Jamendo 0 duration omits playbackSource');
+
+    // 13d. Internet Archive: parseArchiveDurationSeconds, query exclusion of PDM, HH:MM:SS / MM:SS, byte size never used
+    assertEqual(parseArchiveDurationSeconds(195), 195, '13d1: numeric duration parsed');
+    assertEqual(parseArchiveDurationSeconds('195'), 195, '13d2: numeric string duration parsed');
+    assertEqual(parseArchiveDurationSeconds('03:15'), 195, '13d3: MM:SS parsed');
+    assertEqual(parseArchiveDurationSeconds('01:02:03'), 3723, '13d4: HH:MM:SS parsed');
+    assertEqual(parseArchiveDurationSeconds('0:30'), 30, '13d5: short MM:SS parsed accurately');
+    assertEqual(parseArchiveDurationSeconds('03:75'), 0, '13d6: invalid seconds rejected');
+    assertEqual(parseArchiveDurationSeconds('bad-len'), 0, '13d7: invalid string returns 0');
+
+    let iaSearchQuerySeen = '';
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const urlStr = typeof input === 'string' ? input : input.toString();
+      if (urlStr.includes('advancedsearch.php')) {
+        iaSearchQuerySeen = urlStr;
+        return new Response(
+          JSON.stringify({
+            response: {
+              docs: [
+                {
+                  identifier: 'ia_mmss_full',
+                  title: 'Night Signal MMSS',
+                  creator: 'Archive Synth',
+                  licenseurl: 'https://creativecommons.org/licenses/by/4.0/',
+                },
+                {
+                  identifier: 'ia_hhmmss_full',
+                  title: 'Night Signal Long',
+                  creator: 'Archive Long',
+                  licenseurl: 'https://creativecommons.org/licenses/by-sa/4.0/',
+                },
+                {
+                  identifier: 'ia_missing_len_with_size',
+                  title: 'Night Signal Unknown Dur',
+                  creator: 'Unknown Dur Artist',
+                  licenseurl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+                },
+                {
+                  identifier: 'ia_runtime_single',
+                  title: 'Night Signal Runtime',
+                  creator: 'Runtime Artist',
+                  licenseurl: 'https://creativecommons.org/licenses/by/4.0/',
+                },
+                {
+                  identifier: 'ia_pdm_item',
+                  title: 'Night Signal PDM',
+                  creator: 'PDM Composer',
+                  licenseurl: 'https://creativecommons.org/publicdomain/mark/1.0/',
+                },
+              ],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('/metadata/ia_mmss_full')) {
+        return new Response(
+          JSON.stringify({ files: [{ name: 'signal.mp3', format: 'VBR MP3', length: '03:15', size: '4500000' }] }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('/metadata/ia_hhmmss_full')) {
+        return new Response(
+          JSON.stringify({ files: [{ name: 'long.mp3', format: 'VBR MP3', length: '01:02:03' }] }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('/metadata/ia_missing_len_with_size')) {
+        return new Response(
+          JSON.stringify({ files: [{ name: 'unknown.mp3', format: 'VBR MP3', size: '5120000' }] }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('/metadata/ia_runtime_single')) {
+        return new Response(
+          JSON.stringify({
+            metadata: { runtime: '04:00' },
+            files: [{ name: 'runtime.mp3', format: 'VBR MP3' }],
+          }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('/metadata/ia_pdm_item')) {
+        return new Response(
+          JSON.stringify({ files: [{ name: 'pdm.mp3', format: 'VBR MP3', length: '210' }] }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const iaHardening = await iaAdapter.search('Night Signal', { enableOpenCcCatalog: true });
+    assert(
+      !decodeURIComponent(iaSearchQuerySeen).includes('publicdomain/mark'),
+      '13d8: IA search query no longer requests publicdomain/mark'
+    );
+    const iaMmss = iaHardening.find((t) => t.providerTrackId === 'ia_mmss_full');
+    const iaHhmmss = iaHardening.find((t) => t.providerTrackId === 'ia_hhmmss_full');
+    const iaUnknown = iaHardening.find((t) => t.providerTrackId === 'ia_missing_len_with_size');
+    const iaRuntime = iaHardening.find((t) => t.providerTrackId === 'ia_runtime_single');
+    const iaPdm = iaHardening.find((t) => t.providerTrackId === 'ia_pdm_item');
+
+    assertEqual(iaMmss?.durationSec, 195, '13d9: IA MM:SS length parsed to 195s');
+    assertEqual(iaMmss?.playable, true, '13d10: IA MM:SS >= 45s is playable');
+    assertEqual(iaHhmmss?.durationSec, 3723, '13d11: IA HH:MM:SS length parsed to 3723s');
+    assertEqual(iaHhmmss?.playable, true, '13d12: IA HH:MM:SS >= 45s is playable');
+    assertEqual(iaUnknown?.durationSec, 0, '13d13: IA missing length NEVER reads byte size as duration');
+    assertEqual(iaUnknown?.durationSource, 'unknown', '13d14: IA missing length sets durationSource=unknown');
+    assertEqual(iaUnknown?.status, 'metadata_only', '13d15: IA missing length is metadata_only');
+    assertEqual(iaUnknown?.playable, false, '13d16: IA missing length is NOT playable');
+    assertEqual(iaUnknown?.playbackSource, undefined, '13d17: IA missing length omits playbackSource');
+    assert(
+      Boolean(iaUnknown?.externalUrl?.includes('ia_missing_len_with_size') && iaUnknown?.attribution.includes('Unknown Dur Artist')),
+      '13d18: IA missing length preserves externalUrl and attribution'
+    );
+    assertEqual(iaRuntime?.durationSec, 240, '13d19: IA falls back to metadata.runtime for single audio file');
+    assertEqual(iaRuntime?.playable, true, '13d20: IA single-file runtime track is playable');
+    assertEqual(iaPdm?.playable, false, '13d21: IA PDM track is NOT playable');
+    assertEqual(iaPdm?.licenseInfo.commercialCleared, false, '13d22: IA PDM track commercialCleared=false');
+    assertEqual(iaPdm?.licenseInfo.licenseName, 'Public Domain Mark 1.0', '13d23: IA PDM track labeled Public Domain Mark 1.0');
+
+    // 13e. Backend unknown duration + SongRequestEngine fail-closed remote_url validation
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          items: [
+            {
+              trackId: 'bk_unknown_dur',
+              title: 'Backend Unknown Dur',
+              artist: 'Label',
+              durationSec: 0,
+              playable: true,
+              audioUrl: 'https://cdn.example.com/unknown_dur.mp3',
+              commercialCleared: true,
+            },
+          ],
+        }),
+        { status: 200 }
+      )) as typeof fetch;
+
+    const bkUnknown = await backendAdapter.search('Backend Unknown Dur', {
+      backendUrl: 'https://catalog.example.com',
+    });
+    assertEqual(bkUnknown[0]?.playable, false, '13e1: Backend track with durationSec=0 is NOT playable');
+    assertEqual(bkUnknown[0]?.status, 'metadata_only', '13e2: Backend track with durationSec=0 is metadata_only');
+    assertEqual(bkUnknown[0]?.playbackSource, undefined, '13e3: Backend track with durationSec=0 omits playbackSource');
+    assertEqual(backendAdapter.validatePlaybackRights(bkUnknown[0]).allowed, false, '13e4: Backend validatePlaybackRights rejects 0s track');
+
+    const spoofedZeroDurItem: SongRequestItem = {
+      id: 'spoof_zero_dur',
+      title: 'Zero Dur Spoof',
+      artist: 'Attacker',
+      requester: 'viewer',
+      durationSec: 0,
+      requestedAt: Date.now(),
+      sourceType: 'remote_url',
+      provider: 'internet_archive',
+      playable: true,
+      audioUrl: 'https://archive.org/download/spoof/spoof.mp3',
+    };
+    assertEqual(isPlayableSongRequestItem(spoofedZeroDurItem), false, '13e5: isPlayableSongRequestItem rejects remote_url with durationSec=0');
+    assertEqual(isPlayableSongRequestItem({ ...spoofedZeroDurItem, durationSec: 44 }), false, '13e6: rejects remote_url < 45s');
+    assertEqual(isPlayableSongRequestItem({ ...spoofedZeroDurItem, durationSec: 45 }), true, '13e7: accepts remote_url >= 45s');
+
+    const sanitizedZeroSnap = sanitizeHistoryTrackSnapshot(spoofedZeroDurItem);
+    assertEqual(sanitizedZeroSnap.playable, false, '13e8: sanitizeHistoryTrackSnapshot rejects remote_url with durationSec=0');
+    assertEqual(sanitizedZeroSnap.audioUrl, undefined, '13e9: sanitizeHistoryTrackSnapshot strips audioUrl on 0s remote track');
+
+    const guardEngine = new SongRequestEngine(new MusicCatalogOrchestrator(), {
+      nativeBridge: mockBridge,
+    });
+    try {
+      mockBridge.playCalls = [];
+      const blockedPlay = await guardEngine.playItem(spoofedZeroDurItem);
+      assertEqual(blockedPlay, false, '13e10: playItem rejects remote_url with durationSec=0 even when playable=true');
+      assertEqual(mockBridge.playCalls.length, 0, '13e11: playItem never invokes NativeMusicPlayer for durationSec=0 remote track');
+    } finally {
+      guardEngine.destroy();
+    }
 
     console.log(`songRequestComplete.test.ts: PASS (${assertions} assertions)`);
   } finally {

@@ -64,6 +64,7 @@ export interface SongRequestItem {
   album?: string;
   requester: string;
   durationSec: number;
+  durationSource?: 'provider_metadata' | 'media_player_prepared' | 'unknown';
   requestedAt: number;
   sourceType: SongRequestSourceType;
   provider: SongRequestProvider;
@@ -135,6 +136,7 @@ export interface SongRequestHistoryTrackSnapshot {
   album?: string;
   requester: string;
   durationSec: number;
+  durationSource?: 'provider_metadata' | 'media_player_prepared' | 'unknown';
   requestedAt: number;
   sourceType: SongRequestSourceType;
   provider: SongRequestProvider;
@@ -469,9 +471,8 @@ export function isPlayableSongRequestItem(
   }
   if (item.sourceType !== 'remote_url') return false;
   if (
-    typeof item.durationSec === 'number' &&
-    Number.isFinite(item.durationSec) &&
-    item.durationSec > 0 &&
+    typeof item.durationSec !== 'number' ||
+    !Number.isFinite(item.durationSec) ||
     item.durationSec < MIN_FULL_LENGTH_DURATION_SEC
   ) {
     return false;
@@ -547,10 +548,23 @@ export function sanitizeHistoryTrackSnapshot(
       : undefined
   );
   const sourceType = normalizeSongRequestSourceType(item.sourceType, provider);
+  const cleanDurationSec =
+    typeof item.durationSec === 'number' && Number.isFinite(item.durationSec) && item.durationSec > 0
+      ? Math.round(item.durationSec)
+      : 0;
+  const cleanDurationSource =
+    item.durationSource === 'provider_metadata' ||
+    item.durationSource === 'media_player_prepared' ||
+    item.durationSource === 'unknown'
+      ? item.durationSource
+      : undefined;
+  const hasTrustedRemoteDuration = cleanDurationSec >= MIN_FULL_LENGTH_DURATION_SEC;
   const safeAudioUrl =
     !isLegacyRemovedAudius &&
+    provider !== 'itunes_preview' &&
     sourceType === 'remote_url' &&
     item.playable === true &&
+    hasTrustedRemoteDuration &&
     isPersistentAuthorizedAudioUrl(item.audioUrl, item.mimeType)
       ? item.audioUrl.trim()
       : undefined;
@@ -582,7 +596,7 @@ export function sanitizeHistoryTrackSnapshot(
     sourceType === 'remote_url' &&
     item.playable === true &&
     Boolean(safeAudioUrl) &&
-    !(typeof item.durationSec === 'number' && Number.isFinite(item.durationSec) && item.durationSec > 0 && item.durationSec < MIN_FULL_LENGTH_DURATION_SEC);
+    hasTrustedRemoteDuration;
 
   return {
     id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `sr_hist_item_${Date.now()}`,
@@ -590,10 +604,8 @@ export function sanitizeHistoryTrackSnapshot(
     artist: typeof item.artist === 'string' && item.artist.trim() ? item.artist.trim() : 'Unknown Artist',
     ...(typeof item.album === 'string' && item.album.trim() ? { album: item.album.trim() } : {}),
     requester: typeof item.requester === 'string' && item.requester.trim() ? item.requester.trim() : 'Viewer',
-    durationSec:
-      typeof item.durationSec === 'number' && Number.isFinite(item.durationSec) && item.durationSec > 0
-        ? Math.round(item.durationSec)
-        : 0,
+    durationSec: cleanDurationSec,
+    ...(cleanDurationSource ? { durationSource: cleanDurationSource } : {}),
     requestedAt:
       typeof item.requestedAt === 'number' && Number.isFinite(item.requestedAt) && item.requestedAt > 0
         ? Math.round(item.requestedAt)
@@ -859,14 +871,17 @@ export class SongRequestEngine {
         ) {
           return;
         }
-        const duration =
-          Number.isFinite(audio.duration) && audio.duration > 0
-            ? Math.round(audio.duration)
-            : this.state.currentTrack.durationSec;
-        const confirmedTrack: SongRequestItem =
-          duration > 0 && duration !== this.state.currentTrack.durationSec
-            ? { ...this.state.currentTrack, durationSec: duration }
-            : this.state.currentTrack;
+        const hasConfirmedDuration = Number.isFinite(audio.duration) && audio.duration > 0;
+        const duration = hasConfirmedDuration
+          ? Math.round(audio.duration)
+          : this.state.currentTrack.durationSec;
+        const confirmedTrack: SongRequestItem = hasConfirmedDuration
+          ? {
+              ...this.state.currentTrack,
+              durationSec: duration,
+              durationSource: 'media_player_prepared',
+            }
+          : this.state.currentTrack;
         if (this.activePlaybackSessionId) {
           this.recordSessionHistory(
             confirmedTrack,
@@ -1115,10 +1130,17 @@ export class SongRequestEngine {
         break;
       case 'playing': {
         this.startNativePositionPoll();
-        const updatedTrack =
-          active && durSec > 0 && durSec !== active.durationSec
-            ? { ...active, durationSec: durSec }
-            : active;
+        const hasConfirmedDuration =
+          typeof ev.durationMs === 'number' && Number.isFinite(ev.durationMs) && ev.durationMs > 0;
+        const updatedTrack = active
+          ? hasConfirmedDuration
+            ? {
+                ...active,
+                durationSec: Math.round(ev.durationMs! / 1000),
+                durationSource: 'media_player_prepared' as const,
+              }
+            : active
+          : undefined;
         if (updatedTrack && this.activePlaybackSessionId) {
           this.recordSessionHistory(updatedTrack, 'playing', undefined, this.activePlaybackSessionId);
         }
@@ -1544,8 +1566,16 @@ export class SongRequestEngine {
         ? 'Local'
         : 'Stream';
 
+    const hasTrustedRemoteDuration =
+      track.durationSource === 'provider_metadata' &&
+      typeof track.durationSec === 'number' &&
+      Number.isFinite(track.durationSec) &&
+      track.durationSec >= MIN_FULL_LENGTH_DURATION_SEC;
     const playable =
-      track.provider !== 'itunes_preview' && track.playable && track.status === 'playable';
+      track.provider !== 'itunes_preview' &&
+      track.playable &&
+      track.status === 'playable' &&
+      (isLocal || hasTrustedRemoteDuration);
 
     return {
       id: `sr_${track.provider}_${track.providerTrackId}_${Date.now()}`,
@@ -1554,6 +1584,7 @@ export class SongRequestEngine {
       ...(track.album ? { album: track.album } : {}),
       requester,
       durationSec: track.durationSec || 0,
+      ...(track.durationSource ? { durationSource: track.durationSource } : {}),
       requestedAt: Date.now(),
       sourceType,
       provider: track.provider,
@@ -2433,14 +2464,20 @@ export class SongRequestEngine {
         return false;
       }
 
-      const confirmedDurSec =
-        confirmResult.durationMs && confirmResult.durationMs > 0
-          ? Math.round(confirmResult.durationMs / 1000)
-          : activeItem.durationSec || 0;
-      const confirmedTrack: SongRequestItem =
-        confirmedDurSec > 0 && confirmedDurSec !== activeItem.durationSec
-          ? { ...activeItem, durationSec: confirmedDurSec }
-          : activeItem;
+      const hasConfirmedDuration =
+        typeof confirmResult.durationMs === 'number' &&
+        Number.isFinite(confirmResult.durationMs) &&
+        confirmResult.durationMs > 0;
+      const confirmedDurSec = hasConfirmedDuration
+        ? Math.round(confirmResult.durationMs! / 1000)
+        : activeItem.durationSec || 0;
+      const confirmedTrack: SongRequestItem = hasConfirmedDuration
+        ? {
+            ...activeItem,
+            durationSec: confirmedDurSec,
+            durationSource: 'media_player_prepared',
+          }
+        : activeItem;
 
       if (this.activePlaybackSessionId === sessionId) {
         this.recordSessionHistory(confirmedTrack, 'playing', undefined, sessionId);
@@ -2522,14 +2559,18 @@ export class SongRequestEngine {
         }
         return false;
       }
-      const actualDur =
-        Number.isFinite(this.audioElement.duration) && this.audioElement.duration > 0
-          ? Math.round(this.audioElement.duration)
-          : activeItem.durationSec || 0;
-      const confirmedTrack: SongRequestItem =
-        actualDur > 0 && actualDur !== activeItem.durationSec
-          ? { ...activeItem, durationSec: actualDur }
-          : activeItem;
+      const hasConfirmedDuration =
+        Number.isFinite(this.audioElement.duration) && this.audioElement.duration > 0;
+      const actualDur = hasConfirmedDuration
+        ? Math.round(this.audioElement.duration)
+        : activeItem.durationSec || 0;
+      const confirmedTrack: SongRequestItem = hasConfirmedDuration
+        ? {
+            ...activeItem,
+            durationSec: actualDur,
+            durationSource: 'media_player_prepared',
+          }
+        : activeItem;
       if (this.activePlaybackSessionId === sessionId) {
         this.recordSessionHistory(confirmedTrack, 'playing', undefined, sessionId);
       }
@@ -3360,14 +3401,21 @@ export class SongRequestEngine {
     const updatedHistory = this.state.history.map((entry, idx) => {
       if (idx !== existingIndex) return entry;
       const nextDuration = item.durationSec > 0 ? item.durationSec : entry.durationSec;
+      const nextDurationSource = item.durationSource || entry.trackSnapshot.durationSource;
+      const snapshotNeedsUpdate =
+        (nextDuration > 0 && nextDuration !== entry.trackSnapshot.durationSec) ||
+        (nextDurationSource && nextDurationSource !== entry.trackSnapshot.durationSource);
       return {
         ...entry,
         status,
         durationSec: nextDuration,
-        trackSnapshot:
-          nextDuration > 0 && nextDuration !== entry.trackSnapshot.durationSec
-            ? { ...entry.trackSnapshot, durationSec: nextDuration }
-            : entry.trackSnapshot,
+        trackSnapshot: snapshotNeedsUpdate
+          ? {
+              ...entry.trackSnapshot,
+              ...(nextDuration > 0 ? { durationSec: nextDuration } : {}),
+              ...(nextDurationSource ? { durationSource: nextDurationSource } : {}),
+            }
+          : entry.trackSnapshot,
         updatedAt: now,
         ...(status === 'error' && errorMessage ? { errorMessage } : { errorMessage: undefined }),
       };

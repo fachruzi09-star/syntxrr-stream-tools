@@ -350,15 +350,21 @@ export class BackendMusicCatalogAdapter implements MusicCatalogAdapter {
 
   private mapDtoToTrack(dto: BackendMusicTrackDto): NormalizedTrack {
     const durationSec =
-      Number.isFinite(dto.durationSec) && (dto.durationSec ?? 0) > 0 ? Math.round(dto.durationSec!) : 0;
-    const isShortClip = durationSec > 0 && durationSec < MIN_FULL_LENGTH_DURATION_SEC;
+      typeof dto.durationSec === 'number' && Number.isFinite(dto.durationSec) && dto.durationSec > 0
+        ? Math.round(dto.durationSec)
+        : 0;
+    const hasKnownDuration = durationSec > 0;
+    const isShortClip = hasKnownDuration && durationSec < MIN_FULL_LENGTH_DURATION_SEC;
+    const hasValidDuration = hasKnownDuration && durationSec >= MIN_FULL_LENGTH_DURATION_SEC;
     const validStreamUrl =
-      !isShortClip && dto.playable && dto.audioUrl && isPlayableAudioStreamUrl(dto.audioUrl, dto.mimeType)
+      hasValidDuration && dto.playable && dto.audioUrl && isPlayableAudioStreamUrl(dto.audioUrl, dto.mimeType)
         ? dto.audioUrl.trim()
         : undefined;
     const commercialCleared = dto.commercialCleared === true;
     const status: CanonicalTrackStatus = isShortClip
       ? 'rejected_by_policy'
+      : !hasKnownDuration
+      ? 'metadata_only'
       : validStreamUrl
       ? commercialCleared
         ? 'playable'
@@ -368,7 +374,7 @@ export class BackendMusicCatalogAdapter implements MusicCatalogAdapter {
       : dto.availability === 'unavailable'
       ? 'unavailable'
       : 'metadata_only';
-    const playable = status === 'playable' && Boolean(validStreamUrl);
+    const playable = status === 'playable' && Boolean(validStreamUrl) && hasValidDuration;
     const attributionText =
       dto.attributionText ||
       `${dto.title} — ${dto.artist} (${dto.licenseName || 'Licensed Broadcast Audio'})`;
@@ -381,7 +387,7 @@ export class BackendMusicCatalogAdapter implements MusicCatalogAdapter {
       artist: dto.artist.trim() || 'Unknown Artist',
       album: dto.album?.trim() || undefined,
       durationSec,
-      durationSource: durationSec > 0 ? 'provider_metadata' : 'unknown',
+      durationSource: hasKnownDuration ? 'provider_metadata' : 'unknown',
       coverArtUrl: dto.coverArtUrl,
       externalUrl: dto.externalUrl,
       playbackSource: validStreamUrl && playable
@@ -400,11 +406,15 @@ export class BackendMusicCatalogAdapter implements MusicCatalogAdapter {
         ? 'available'
         : status === 'rejected_by_policy'
         ? 'policy_blocked'
+        : status === 'metadata_only'
+        ? 'metadata_only'
         : dto.availability || 'unavailable',
       status,
       playable,
       unavailabilityReason: isShortClip
         ? `Durasi trek ${durationSec} detik kurang dari minimum full-length (${MIN_FULL_LENGTH_DURATION_SEC} detik).`
+        : !hasKnownDuration
+        ? 'Durasi trek backend tidak tersedia dari metadata sehingga tidak diputar pada siaran LIVE.'
         : dto.unavailabilityReason,
     };
   }
@@ -509,6 +519,21 @@ export class BackendMusicCatalogAdapter implements MusicCatalogAdapter {
         reason: 'Trek tidak memiliki clearance hak siar komersial.',
       };
     }
+    if (
+      track.durationSource !== 'provider_metadata' ||
+      !Number.isFinite(track.durationSec) ||
+      track.durationSec < MIN_FULL_LENGTH_DURATION_SEC
+    ) {
+      return {
+        allowed: false,
+        status: track.durationSec > 0 ? 'rejected_by_policy' : 'metadata_only',
+        commercialCleared: true,
+        reason:
+          track.durationSec > 0
+            ? `Durasi trek (${track.durationSec} detik) kurang dari minimum ${MIN_FULL_LENGTH_DURATION_SEC} detik.`
+            : 'Durasi trek tidak diketahui dari metadata provider.',
+      };
+    }
     if (!isPlayableAudioStreamUrl(track.playbackSource?.audioUrl, track.playbackSource?.mimeType)) {
       return {
         allowed: false,
@@ -547,7 +572,7 @@ export class BackendMusicCatalogAdapter implements MusicCatalogAdapter {
 interface JamendoApiTrack {
   id: string;
   name: string;
-  duration?: number;
+  duration?: number | string;
   artist_name?: string;
   album_name?: string;
   album_image?: string;
@@ -557,10 +582,10 @@ interface JamendoApiTrack {
   shareurl?: string;
   license_ccurl?: string;
   licenses?: {
-    ccnc?: boolean;
-    ccnd?: boolean;
-    ccsa?: boolean;
-    cczero?: boolean;
+    ccnc?: unknown;
+    ccnd?: unknown;
+    ccsa?: unknown;
+    cczero?: unknown;
   };
 }
 
@@ -594,29 +619,51 @@ export class JamendoCatalogAdapter implements MusicCatalogAdapter {
     raw: JamendoApiTrack,
     context: MusicCatalogContext
   ): NormalizedTrack {
-    const licenseUrl = (raw.license_ccurl || '').toLowerCase();
+    const trimmedLicenseUrl = typeof raw.license_ccurl === 'string' ? raw.license_ccurl.trim() : '';
+    const lowerUrl = trimmedLicenseUrl.toLowerCase();
+    const hasLicensesObj =
+      typeof raw.licenses === 'object' && raw.licenses !== null && !Array.isArray(raw.licenses);
+    const isNcFlag =
+      hasLicensesObj &&
+      (raw.licenses!.ccnc === true || raw.licenses!.ccnc === 'true' || raw.licenses!.ccnc === 1);
+    const isNdFlag =
+      hasLicensesObj &&
+      (raw.licenses!.ccnd === true || raw.licenses!.ccnd === 'true' || raw.licenses!.ccnd === 1);
+    const isCczeroTrue = hasLicensesObj && raw.licenses!.cczero === true;
+
     const isNonCommercial =
-      raw.licenses?.ccnc === true ||
-      licenseUrl.includes('-nc') ||
-      licenseUrl.includes('/by-nc');
+      isNcFlag || lowerUrl.includes('-nc') || lowerUrl.includes('/by-nc');
     const isNoDerivatives =
-      raw.licenses?.ccnd === true ||
-      licenseUrl.includes('-nd') ||
-      licenseUrl.includes('/by-nd');
+      isNdFlag || lowerUrl.includes('-nd') || lowerUrl.includes('/by-nd');
+
+    const urlClassification = trimmedLicenseUrl
+      ? classifyCommercialCcLicenseUrl(trimmedLicenseUrl)
+      : null;
+
+    // Jika license_ccurl ada, URL harus lolos validasi ketat; cczero===true hanya berlaku jika license_ccurl kosong.
+    const ccClearedByMetadata =
+      !isNonCommercial &&
+      !isNoDerivatives &&
+      (trimmedLicenseUrl ? Boolean(urlClassification?.cleared) : isCczeroTrue);
+
     const isCommercialCleared =
-      Boolean(context.jamendoCommercialLicensed) ||
-      (!isNonCommercial &&
-        !isNoDerivatives &&
-        (Boolean(raw.licenses?.cczero) || isCommercialClearedLicenseUrl(raw.license_ccurl)));
+      context.jamendoCommercialLicensed === true || ccClearedByMetadata;
+
     const durationSec =
-      Number.isFinite(raw.duration) && (raw.duration ?? 0) > 0 ? Math.round(raw.duration!) : 0;
-    const isShortClip = durationSec > 0 && durationSec < MIN_FULL_LENGTH_DURATION_SEC;
+      typeof raw.duration === 'number' && Number.isFinite(raw.duration) && raw.duration > 0
+        ? Math.round(raw.duration)
+        : 0;
+    const hasKnownDuration = durationSec > 0;
+    const isShortClip = hasKnownDuration && durationSec < MIN_FULL_LENGTH_DURATION_SEC;
+    const hasValidDuration = hasKnownDuration && durationSec >= MIN_FULL_LENGTH_DURATION_SEC;
     const audioUrl =
-      !isShortClip && raw.audio && isPlayableAudioStreamUrl(raw.audio, 'audio/mpeg')
+      isCommercialCleared && hasValidDuration && raw.audio && isPlayableAudioStreamUrl(raw.audio, 'audio/mpeg')
         ? raw.audio
         : undefined;
     const status: CanonicalTrackStatus = !isCommercialCleared || isShortClip
       ? 'rejected_by_policy'
+      : !hasKnownDuration
+      ? 'metadata_only'
       : audioUrl
       ? 'playable'
       : 'unavailable';
@@ -627,10 +674,16 @@ export class JamendoCatalogAdapter implements MusicCatalogAdapter {
       ? 'CC BY-NC (Non-Commercial)'
       : isNoDerivatives
       ? 'CC BY-ND (No Derivatives)'
+      : urlClassification?.kind === 'pdm'
+      ? 'Public Domain Mark 1.0'
       : !isCommercialCleared
       ? 'Unrecognized / Unverified CC License'
-      : raw.licenses?.cczero
+      : urlClassification?.kind === 'cc0' || (isCczeroTrue && !trimmedLicenseUrl)
       ? 'CC0 Public Domain'
+      : urlClassification?.kind === 'cc_by'
+      ? 'CC BY (Jamendo)'
+      : urlClassification?.kind === 'cc_by_sa'
+      ? 'CC BY-SA (Jamendo)'
       : 'Jamendo / Creative Commons Commercial';
     const attributionText = `${title} — ${artist} (${licenseName} · Jamendo)`;
 
@@ -642,7 +695,7 @@ export class JamendoCatalogAdapter implements MusicCatalogAdapter {
       artist,
       album: raw.album_name?.trim() || undefined,
       durationSec,
-      durationSource: durationSec > 0 ? 'provider_metadata' : 'unknown',
+      durationSource: hasKnownDuration ? 'provider_metadata' : 'unknown',
       coverArtUrl: raw.album_image || raw.image || undefined,
       externalUrl: raw.shareurl || undefined,
       playbackSource: status === 'playable' && audioUrl
@@ -651,14 +704,20 @@ export class JamendoCatalogAdapter implements MusicCatalogAdapter {
       attribution: attributionText,
       licenseInfo: {
         licenseName,
-        licenseUrl: raw.license_ccurl,
+        licenseUrl: trimmedLicenseUrl || undefined,
         commercialCleared: isCommercialCleared,
         isPreviewClip: isShortClip || undefined,
         attributionRequired: true,
         attributionText,
       },
       availability:
-        status === 'playable' ? 'available' : status === 'rejected_by_policy' ? 'policy_blocked' : 'unavailable',
+        status === 'playable'
+          ? 'available'
+          : status === 'rejected_by_policy'
+          ? 'policy_blocked'
+          : status === 'metadata_only'
+          ? 'metadata_only'
+          : 'unavailable',
       status,
       playable: status === 'playable',
       unavailabilityReason: isShortClip
@@ -668,7 +727,11 @@ export class JamendoCatalogAdapter implements MusicCatalogAdapter {
           ? 'Trek Jamendo berlisensi No-Derivatives (CC-ND) tidak dapat disinkronkan ke siaran tanpa lisensi komersial.'
           : isNonCommercial
           ? 'Trek Jamendo berlisensi Non-Commercial (CC-NC) ditolak untuk siaran komersial.'
-          : 'URL lisensi Jamendo tidak masuk daftar CC komersial terverifikasi (CC0 / CC BY / CC BY-SA).'
+          : urlClassification?.kind === 'pdm'
+          ? 'Public Domain Mark (PDM 1.0) bukan lisensi CC komersial terverifikasi.'
+          : 'URL atau metadata lisensi Jamendo tidak masuk daftar CC komersial terverifikasi (CC0 / CC BY / CC BY-SA).'
+        : !hasKnownDuration
+        ? 'Durasi trek Jamendo tidak tersedia dari metadata sehingga tidak diputar pada siaran LIVE.'
         : !audioUrl
         ? 'URL stream Jamendo tidak tersedia.'
         : undefined,
@@ -754,6 +817,37 @@ export class JamendoCatalogAdapter implements MusicCatalogAdapter {
         reason: 'Lisensi Non-Commercial tidak diperbolehkan tanpa perjanjian B2B Jamendo Licensing.',
       };
     }
+    if (track.licenseInfo.licenseUrl && !isCommercialClearedLicenseUrl(track.licenseInfo.licenseUrl)) {
+      return {
+        allowed: false,
+        status: 'rejected_by_policy',
+        commercialCleared: false,
+        reason: 'URL lisensi Jamendo tidak lolos validasi CC komersial resmi.',
+      };
+    }
+    if (
+      track.durationSource !== 'provider_metadata' ||
+      !Number.isFinite(track.durationSec) ||
+      track.durationSec < MIN_FULL_LENGTH_DURATION_SEC
+    ) {
+      return {
+        allowed: false,
+        status: track.durationSec > 0 ? 'rejected_by_policy' : 'metadata_only',
+        commercialCleared: true,
+        reason:
+          track.durationSec > 0
+            ? `Durasi trek Jamendo (${track.durationSec} detik) kurang dari minimum ${MIN_FULL_LENGTH_DURATION_SEC} detik.`
+            : 'Durasi trek Jamendo tidak diketahui dari metadata.',
+      };
+    }
+    if (!isPlayableAudioStreamUrl(track.playbackSource?.audioUrl, track.playbackSource?.mimeType)) {
+      return {
+        allowed: false,
+        status: 'unavailable',
+        commercialCleared: true,
+        reason: 'URL stream Jamendo tidak tersedia atau tidak valid.',
+      };
+    }
     return { allowed: true, status: 'playable', commercialCleared: true };
   }
 
@@ -778,20 +872,127 @@ export class JamendoCatalogAdapter implements MusicCatalogAdapter {
 // ============================================================================
 // 3. Internet Archive Open CC / Public Domain Music Adapter (Zero-Key Public)
 // ============================================================================
-const ALLOWED_COMMERCIAL_CC_URL_PREFIXES = [
-  'creativecommons.org/publicdomain/zero/1.0',
-  'creativecommons.org/publicdomain/mark/1.0',
-  'creativecommons.org/licenses/by/',
-  'creativecommons.org/licenses/by-sa/',
+export type CommercialCcLicenseKind = 'cc0' | 'cc_by' | 'cc_by_sa' | 'pdm' | 'rejected';
+
+const CANONICAL_CC_LICENSE_PATTERNS: Array<{
+  kind: 'cc0' | 'cc_by' | 'cc_by_sa' | 'pdm';
+  label: string;
+  pattern: RegExp;
+}> = [
+  {
+    kind: 'cc0',
+    label: 'CC0 Public Domain',
+    pattern: /^\/publicdomain\/zero\/1\.0\/?$/i,
+  },
+  {
+    kind: 'cc_by',
+    label: 'CC BY',
+    pattern: /^\/licenses\/by\/(1\.0|2\.0|2\.1|2\.5|3\.0|4\.0)\/?$/i,
+  },
+  {
+    kind: 'cc_by_sa',
+    label: 'CC BY-SA',
+    pattern: /^\/licenses\/by-sa\/(1\.0|2\.0|2\.1|2\.5|3\.0|4\.0)\/?$/i,
+  },
+  {
+    kind: 'pdm',
+    label: 'Public Domain Mark 1.0',
+    pattern: /^\/publicdomain\/mark\/1\.0\/?$/i,
+  },
 ];
 
-export function isCommercialClearedLicenseUrl(rawLicenseUrl: string | undefined | null): boolean {
-  if (typeof rawLicenseUrl !== 'string' || !rawLicenseUrl.trim()) return false;
-  const lower = rawLicenseUrl.toLowerCase();
-  if (lower.includes('by-nc') || lower.includes('-nc') || lower.includes('-nd')) {
-    return false;
+export function classifyCommercialCcLicenseUrl(
+  rawLicenseUrl: string | undefined | null
+): { cleared: boolean; kind: CommercialCcLicenseKind; label: string } {
+  if (typeof rawLicenseUrl !== 'string') {
+    return { cleared: false, kind: 'rejected', label: 'Unverified License' };
   }
-  return ALLOWED_COMMERCIAL_CC_URL_PREFIXES.some((prefix) => lower.includes(prefix));
+  const trimmed = rawLicenseUrl.trim();
+  if (!trimmed) {
+    return { cleared: false, kind: 'rejected', label: 'Unverified License' };
+  }
+  if (/[\s\\?#%]/.test(trimmed) || trimmed.includes('..')) {
+    return { cleared: false, kind: 'rejected', label: 'Unrecognized / Unverified CC License' };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { cleared: false, kind: 'rejected', label: 'Unrecognized / Unverified CC License' };
+  }
+
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.hostname.toLowerCase() !== 'creativecommons.org' ||
+    parsed.host.toLowerCase() !== 'creativecommons.org' ||
+    parsed.port !== '' ||
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    parsed.search !== '' ||
+    parsed.hash !== ''
+  ) {
+    return { cleared: false, kind: 'rejected', label: 'Unrecognized / Unverified CC License' };
+  }
+
+  const pathname = parsed.pathname;
+  if (!pathname || pathname.includes('//')) {
+    return { cleared: false, kind: 'rejected', label: 'Unrecognized / Unverified CC License' };
+  }
+
+  for (const entry of CANONICAL_CC_LICENSE_PATTERNS) {
+    if (entry.pattern.test(pathname)) {
+      if (entry.kind === 'pdm') {
+        return { cleared: false, kind: 'pdm', label: entry.label };
+      }
+      return { cleared: true, kind: entry.kind, label: entry.label };
+    }
+  }
+
+  return { cleared: false, kind: 'rejected', label: 'Unrecognized / Unverified CC License' };
+}
+
+export function isCommercialClearedLicenseUrl(rawLicenseUrl: string | undefined | null): boolean {
+  return classifyCommercialCcLicenseUrl(rawLicenseUrl).cleared;
+}
+
+export function parseArchiveDurationSeconds(raw: unknown): number {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0;
+  }
+  if (typeof raw !== 'string') return 0;
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const val = Number(trimmed);
+    return Number.isFinite(val) && val > 0 ? Math.round(val) : 0;
+  }
+
+  const parts = trimmed.split(':');
+  if (parts.length === 2) {
+    if (!/^\d+$/.test(parts[0]) || !/^\d+(?:\.\d+)?$/.test(parts[1])) return 0;
+    const mins = Number(parts[0]);
+    const secs = Number(parts[1]);
+    if (!Number.isFinite(mins) || !Number.isFinite(secs) || secs >= 60) return 0;
+    const total = mins * 60 + secs;
+    return Number.isFinite(total) && total > 0 ? Math.round(total) : 0;
+  }
+
+  if (parts.length === 3) {
+    if (!/^\d+$/.test(parts[0]) || !/^\d+$/.test(parts[1]) || !/^\d+(?:\.\d+)?$/.test(parts[2])) {
+      return 0;
+    }
+    const hrs = Number(parts[0]);
+    const mins = Number(parts[1]);
+    const secs = Number(parts[2]);
+    if (!Number.isFinite(hrs) || !Number.isFinite(mins) || !Number.isFinite(secs)) return 0;
+    if (mins >= 60 || secs >= 60) return 0;
+    const total = hrs * 3600 + mins * 60 + secs;
+    return Number.isFinite(total) && total > 0 ? Math.round(total) : 0;
+  }
+
+  return 0;
 }
 
 interface ArchiveSearchDoc {
@@ -804,7 +1005,8 @@ interface ArchiveSearchDoc {
 interface ArchiveFileMeta {
   name?: string;
   format?: string;
-  length?: string;
+  length?: string | number;
+  size?: string | number;
   title?: string;
   artist?: string;
 }
@@ -825,7 +1027,7 @@ export class InternetArchiveMusicAdapter implements MusicCatalogAdapter {
       supportsPlayableAudio: true,
       requiresCommercialLicense: false,
       statusText: enabled
-        ? 'Aktif (CC0 / CC BY / CC BY-SA / Public Domain)'
+        ? 'Aktif (CC0 / CC BY / CC BY-SA)'
         : 'Nonaktif (opsional fallback CC bebas royalti)',
     };
   }
@@ -842,7 +1044,7 @@ export class InternetArchiveMusicAdapter implements MusicCatalogAdapter {
         const searchUrl = new URL('https://archive.org/advancedsearch.php');
         searchUrl.searchParams.set(
           'q',
-          `mediatype:(audio) AND (${termQuery}) AND (licenseurl:(*licenses/by/* OR *publicdomain/zero* OR *licenses/by-sa* OR *publicdomain/mark*))`
+          `mediatype:(audio) AND (${termQuery}) AND (licenseurl:(*licenses/by/* OR *publicdomain/zero* OR *licenses/by-sa*))`
         );
         searchUrl.searchParams.set('fl[]', 'identifier,title,creator,licenseurl');
         searchUrl.searchParams.set('rows', '8');
@@ -862,11 +1064,11 @@ export class InternetArchiveMusicAdapter implements MusicCatalogAdapter {
         docs = await fetchDocs(relaxedTerm);
       }
 
-      const eligibleDocs = docs
-        .filter((doc) => doc?.identifier && doc?.title && isCommercialClearedLicenseUrl(doc.licenseurl))
+      const candidateDocs = docs
+        .filter((doc) => doc?.identifier && doc?.title)
         .slice(0, 6);
       const settled = await Promise.all(
-        eligibleDocs.map((doc) =>
+        candidateDocs.map((doc) =>
           this.fetchArchiveItemAsTrack(doc.identifier!, query, doc, context).catch(() => null)
         )
       );
@@ -892,23 +1094,30 @@ export class InternetArchiveMusicAdapter implements MusicCatalogAdapter {
           title?: string;
           creator?: string | string[];
           licenseurl?: string;
+          runtime?: string | number;
           subject?: string | string[];
         };
         files?: ArchiveFileMeta[];
       };
 
-      const licenseUrl = metaJson?.metadata?.licenseurl || docHint?.licenseurl;
-      if (!isCommercialClearedLicenseUrl(licenseUrl)) return null;
+      const licenseUrl = (metaJson?.metadata?.licenseurl || docHint?.licenseurl || '').trim();
+      const licenseClass = classifyCommercialCcLicenseUrl(licenseUrl);
 
       const files = Array.isArray(metaJson?.files) ? metaJson.files : [];
+      const audioFiles = files.filter(
+        (f) => typeof f.name === 'string' && /\.(ogg|m4a|flac|mp3|wav|aac|opus)$/i.test(f.name)
+      );
       const audioFile =
-        files.find((f) => typeof f.name === 'string' && /\.mp3$/i.test(f.name) && (f.format || '').toLowerCase().includes('mp3')) ||
-        files.find((f) => typeof f.name === 'string' && /\.(ogg|m4a|flac|mp3)$/i.test(f.name));
+        audioFiles.find(
+          (f) => /\.mp3$/i.test(f.name!) && (f.format || '').toLowerCase().includes('mp3')
+        ) ||
+        audioFiles.find((f) => /\.(ogg|m4a|flac|mp3)$/i.test(f.name!)) ||
+        audioFiles[0];
       if (!audioFile?.name) return null;
 
       const rawCreator = metaJson?.metadata?.creator ?? docHint?.creator;
       const artist = Array.isArray(rawCreator)
-        ? String(rawCreator[0] || 'CC Creator')
+        ? String(rawCreator[0] || 'CC Creator').trim() || 'CC Creator'
         : String(rawCreator || 'CC Creator').trim();
       const title = String(audioFile.title || metaJson?.metadata?.title || docHint?.title || identifier).trim();
 
@@ -930,17 +1139,36 @@ export class InternetArchiveMusicAdapter implements MusicCatalogAdapter {
       const audioUrl = `https://archive.org/download/${encodeURIComponent(identifier)}/${encodedFileName}`;
       if (!isPlayableAudioStreamUrl(audioUrl, 'audio/mpeg')) return null;
 
-      const durSec = Number(audioFile.length);
-      if (Number.isFinite(durSec) && durSec > 0 && durSec < MIN_FULL_LENGTH_DURATION_SEC) {
-        return null;
-      }
-      const normalizedDuration = Number.isFinite(durSec) && durSec > 0 ? Math.round(durSec) : 0;
-      const licenseName = licenseUrl?.toLowerCase().includes('zero')
-        ? 'CC0 Public Domain'
-        : licenseUrl?.toLowerCase().includes('by-sa')
-        ? 'CC BY-SA (Open CC)'
-        : 'CC BY (Open CC)';
+      // Jangan pernah menggunakan field ukuran byte (`size` / `item_size`) sebagai durasi.
+      const fileDurationSec = parseArchiveDurationSeconds(audioFile.length);
+      const runtimeDurationSec =
+        fileDurationSec === 0 && audioFiles.length === 1
+          ? parseArchiveDurationSeconds(metaJson?.metadata?.runtime)
+          : 0;
+      const normalizedDuration = fileDurationSec > 0 ? fileDurationSec : runtimeDurationSec;
+      const hasKnownDuration = normalizedDuration > 0;
+      const isShortClip = hasKnownDuration && normalizedDuration < MIN_FULL_LENGTH_DURATION_SEC;
+      const hasValidDuration = hasKnownDuration && normalizedDuration >= MIN_FULL_LENGTH_DURATION_SEC;
+
+      const licenseName =
+        licenseClass.kind === 'cc0'
+          ? 'CC0 Public Domain'
+          : licenseClass.kind === 'cc_by_sa'
+          ? 'CC BY-SA (Open CC)'
+          : licenseClass.kind === 'cc_by'
+          ? 'CC BY (Open CC)'
+          : licenseClass.kind === 'pdm'
+          ? 'Public Domain Mark 1.0'
+          : 'Unrecognized / Unverified CC License';
       const attributionText = `${title} — ${artist} (${licenseName} · Internet Archive)`;
+      const externalUrl = `https://archive.org/details/${encodeURIComponent(identifier)}`;
+
+      const status: CanonicalTrackStatus = !licenseClass.cleared || isShortClip
+        ? 'rejected_by_policy'
+        : !hasKnownDuration
+        ? 'metadata_only'
+        : 'playable';
+      const playable = status === 'playable' && licenseClass.cleared && hasValidDuration;
 
       return {
         trackId: `archive_${identifier}`,
@@ -949,24 +1177,40 @@ export class InternetArchiveMusicAdapter implements MusicCatalogAdapter {
         title,
         artist,
         durationSec: normalizedDuration,
-        durationSource: normalizedDuration > 0 ? 'provider_metadata' : 'unknown',
-        externalUrl: `https://archive.org/details/${encodeURIComponent(identifier)}`,
-        playbackSource: {
-          audioUrl,
-          mimeType: audioFile.name.toLowerCase().endsWith('.ogg') ? 'audio/ogg' : 'audio/mpeg',
-          streamVerified: false,
-        },
+        durationSource: hasKnownDuration ? 'provider_metadata' : 'unknown',
+        externalUrl,
+        playbackSource: playable
+          ? {
+              audioUrl,
+              mimeType: audioFile.name.toLowerCase().endsWith('.ogg') ? 'audio/ogg' : 'audio/mpeg',
+              streamVerified: false,
+            }
+          : undefined,
         attribution: attributionText,
         licenseInfo: {
           licenseName,
           licenseUrl: licenseUrl || undefined,
-          commercialCleared: true,
+          commercialCleared: licenseClass.cleared,
+          isPreviewClip: isShortClip || undefined,
           attributionRequired: true,
           attributionText,
         },
-        availability: 'available',
-        status: 'playable',
-        playable: true,
+        availability: playable
+          ? 'available'
+          : status === 'rejected_by_policy'
+          ? 'policy_blocked'
+          : 'metadata_only',
+        status,
+        playable,
+        unavailabilityReason: !licenseClass.cleared
+          ? licenseClass.kind === 'pdm'
+            ? 'Public Domain Mark (PDM 1.0) bukan lisensi CC0/CC BY/CC BY-SA yang terverifikasi komersial sehingga tidak diputar pada siaran LIVE.'
+            : 'URL lisensi Internet Archive tidak masuk daftar CC komersial terverifikasi (CC0 / CC BY / CC BY-SA).'
+          : isShortClip
+          ? `Durasi audio Internet Archive (${normalizedDuration} detik) kurang dari minimum full-length (${MIN_FULL_LENGTH_DURATION_SEC} detik).`
+          : !hasKnownDuration
+          ? 'Durasi audio Internet Archive tidak tersedia dari metadata sehingga tidak diputar pada siaran LIVE.'
+          : undefined,
       };
     } catch {
       return null;
@@ -984,11 +1228,11 @@ export class InternetArchiveMusicAdapter implements MusicCatalogAdapter {
     context: MusicCatalogContext
   ): Promise<PlayableSourceResolution> {
     const track = await this.getTrackDetails(trackId, context);
-    if (!track?.playbackSource?.audioUrl) {
+    if (!track || !track.playable || !track.playbackSource?.audioUrl || !this.validatePlaybackRights(track).allowed) {
       return {
         resolved: false,
-        status: 'unavailable',
-        reason: 'Sumber audio Open CC tidak ditemukan atau tidak memenuhi lisensi.',
+        status: track?.status || 'unavailable',
+        reason: track?.unavailabilityReason || 'Sumber audio Open CC tidak memenuhi lisensi atau durasi minimum.',
       };
     }
     return {
@@ -1005,7 +1249,30 @@ export class InternetArchiveMusicAdapter implements MusicCatalogAdapter {
         allowed: false,
         status: 'rejected_by_policy',
         commercialCleared: false,
-        reason: 'Lisensi bukan CC0 / CC BY / CC BY-SA.',
+        reason: 'Lisensi bukan CC0 / CC BY / CC BY-SA resmi.',
+      };
+    }
+    if (
+      track.durationSource !== 'provider_metadata' ||
+      !Number.isFinite(track.durationSec) ||
+      track.durationSec < MIN_FULL_LENGTH_DURATION_SEC
+    ) {
+      return {
+        allowed: false,
+        status: track.durationSec > 0 ? 'rejected_by_policy' : 'metadata_only',
+        commercialCleared: true,
+        reason:
+          track.durationSec > 0
+            ? `Durasi trek (${track.durationSec} detik) kurang dari minimum ${MIN_FULL_LENGTH_DURATION_SEC} detik.`
+            : 'Durasi trek Internet Archive tidak tersedia pada metadata.',
+      };
+    }
+    if (!isPlayableAudioStreamUrl(track.playbackSource?.audioUrl, track.playbackSource?.mimeType)) {
+      return {
+        allowed: false,
+        status: 'unavailable',
+        commercialCleared: true,
+        reason: 'URL stream Internet Archive tidak tersedia atau tidak valid.',
       };
     }
     return { allowed: true, status: 'playable', commercialCleared: true };
@@ -1078,40 +1345,45 @@ export class WikimediaCommonsMusicAdapter implements MusicCatalogAdapter {
   private resolveWikimediaLicense(
     licenseUrl?: string,
     licenseShort?: string
-  ): { cleared: boolean; label: string } {
+  ): { cleared: boolean; kind: CommercialCcLicenseKind; label: string } {
     const trimmedUrl = (licenseUrl || '').trim();
+    const trimmedShort = (licenseShort || '').trim();
     const lowerUrl = trimmedUrl.toLowerCase();
-    const lowerShort = (licenseShort || '').toLowerCase();
+    const lowerShort = trimmedShort.toLowerCase();
     if (
       lowerUrl.includes('-nc') ||
       lowerUrl.includes('-nd') ||
       lowerShort.includes('-nc') ||
-      lowerShort.includes('-nd')
+      lowerShort.includes('-nd') ||
+      lowerShort.includes('non-commercial') ||
+      lowerShort.includes('noncommercial') ||
+      lowerShort.includes('no-derivatives') ||
+      lowerShort.includes('noderivatives')
     ) {
-      return { cleared: false, label: licenseShort || 'Restricted CC' };
+      return { cleared: false, kind: 'rejected', label: trimmedShort || 'Restricted CC' };
     }
-    if (trimmedUrl) {
-      if (isCommercialClearedLicenseUrl(trimmedUrl)) {
-        const label = lowerUrl.includes('zero')
-          ? 'CC0 Public Domain'
-          : lowerUrl.includes('by-sa')
-          ? 'CC BY-SA'
-          : lowerUrl.includes('publicdomain/mark')
-          ? 'Public Domain'
-          : 'CC BY';
-        return { cleared: true, label };
-      }
-      return { cleared: false, label: licenseShort || 'Unrecognized CC License URL' };
+
+    // LicenseUrl resmi adalah syarat wajib clearance komersial; LicenseShortName hanya metadata tampilan.
+    if (!trimmedUrl) {
+      return {
+        cleared: false,
+        kind: 'rejected',
+        label: trimmedShort || 'Unverified License (Missing LicenseUrl)',
+      };
     }
-    if (
-      lowerShort.includes('cc0') ||
-      lowerShort.includes('public domain') ||
-      lowerShort === 'pd' ||
-      /\bcc[- ]by([- ]sa)?\b/i.test(lowerShort)
-    ) {
-      return { cleared: true, label: licenseShort || 'Open CC / Public Domain' };
+
+    const urlClass = classifyCommercialCcLicenseUrl(trimmedUrl);
+    if (urlClass.kind === 'pdm') {
+      return { cleared: false, kind: 'pdm', label: 'Public Domain Mark 1.0' };
     }
-    return { cleared: false, label: licenseShort || 'Unverified License' };
+    if (urlClass.cleared) {
+      return { cleared: true, kind: urlClass.kind, label: urlClass.label };
+    }
+    return {
+      cleared: false,
+      kind: 'rejected',
+      label: trimmedShort || 'Unrecognized / Unverified CC License URL',
+    };
   }
 
   async search(query: string, context: MusicCatalogContext): Promise<NormalizedTrack[]> {
@@ -1150,35 +1422,48 @@ export class WikimediaCommonsMusicAdapter implements MusicCatalogAdapter {
         if (!rawUrl || !isPlayableAudioStreamUrl(rawUrl, mimeType)) continue;
         if (/\.(mid|midi)$/i.test(rawUrl)) continue;
 
-        const rawDur = Number(info?.duration);
-        const durationSec = Number.isFinite(rawDur) && rawDur > 0 ? Math.round(rawDur) : 0;
-        if (durationSec > 0 && durationSec < MIN_FULL_LENGTH_DURATION_SEC) {
-          continue;
-        }
-
-        const meta = info?.extmetadata;
-        const lic = this.resolveWikimediaLicense(
-          meta?.LicenseUrl?.value,
-          meta?.LicenseShortName?.value
-        );
-        if (!lic.cleared) continue;
-
         const fileLabel = (page.title || '')
           .replace(/^File:/i, '')
           .replace(/\.[a-z0-9]{2,5}$/i, '')
           .replace(/[_-]+/g, ' ')
           .trim();
-        const title = stripHtmlTags(meta?.ObjectName?.value) || fileLabel || 'Wikimedia Audio';
-        const artist = stripHtmlTags(meta?.Artist?.value) || 'Wikimedia Commons';
+        const title = stripHtmlTags(info?.extmetadata?.ObjectName?.value) || fileLabel || 'Wikimedia Audio';
+        const artist = stripHtmlTags(info?.extmetadata?.Artist?.value) || 'Wikimedia Commons';
 
         const hayTokens = new Set(tokenizeCatalogText(`${title} ${artist}`));
         const overlap = tokens.filter((t) => hayTokens.has(t)).length;
         if (tokens.length >= 2 && overlap < Math.ceil(tokens.length * 0.5)) continue;
         if (tokens.length === 1 && overlap === 0) continue;
 
+        const rawDur = typeof info?.duration === 'number' ? info.duration : Number(info?.duration);
+        const durationSec = Number.isFinite(rawDur) && rawDur > 0 ? Math.round(rawDur) : 0;
+        const hasKnownDuration = durationSec > 0;
+        const isShortClip = hasKnownDuration && durationSec < MIN_FULL_LENGTH_DURATION_SEC;
+        const hasValidDuration = hasKnownDuration && durationSec >= MIN_FULL_LENGTH_DURATION_SEC;
+        const durationSource: NormalizedTrack['durationSource'] = hasKnownDuration
+          ? 'provider_metadata'
+          : 'unknown';
+
+        const meta = info?.extmetadata;
+        const lic = this.resolveWikimediaLicense(
+          meta?.LicenseUrl?.value,
+          meta?.LicenseShortName?.value
+        );
+
         const attributionText = `${title} — ${artist} (${lic.label} · Wikimedia Commons)`;
         const pageId = String(page.pageid || encodeURIComponent(fileLabel));
         const licenseUrlClean = meta?.LicenseUrl?.value?.trim() || undefined;
+        const externalUrl = `https://commons.wikimedia.org/wiki/${encodeURIComponent(
+          (page.title || '').replace(/ /g, '_')
+        )}`;
+
+        const status: CanonicalTrackStatus = !lic.cleared || isShortClip
+          ? 'rejected_by_policy'
+          : !hasKnownDuration
+          ? 'metadata_only'
+          : 'playable';
+        const playable = status === 'playable' && lic.cleared && hasValidDuration;
+
         results.push({
           trackId: `wikimedia_${pageId}`,
           provider: 'wikimedia_commons',
@@ -1186,26 +1471,42 @@ export class WikimediaCommonsMusicAdapter implements MusicCatalogAdapter {
           title,
           artist,
           durationSec,
-          durationSource: durationSec > 0 ? 'provider_metadata' : 'unknown',
-          externalUrl: `https://commons.wikimedia.org/wiki/${encodeURIComponent(
-            (page.title || '').replace(/ /g, '_')
-          )}`,
-          playbackSource: {
-            audioUrl: rawUrl,
-            mimeType: mimeType.startsWith('audio/') ? mimeType : 'audio/ogg',
-            streamVerified: false,
-          },
+          durationSource,
+          externalUrl,
+          playbackSource: playable
+            ? {
+                audioUrl: rawUrl,
+                mimeType: mimeType.startsWith('audio/') ? mimeType : 'audio/ogg',
+                streamVerified: false,
+              }
+            : undefined,
           attribution: attributionText,
           licenseInfo: {
             licenseName: `${lic.label} (Wikimedia Commons)`,
             licenseUrl: licenseUrlClean,
-            commercialCleared: true,
+            commercialCleared: lic.cleared,
+            isPreviewClip: isShortClip || undefined,
             attributionRequired: true,
             attributionText,
           },
-          availability: 'available',
-          status: 'playable',
-          playable: true,
+          availability: playable
+            ? 'available'
+            : status === 'rejected_by_policy'
+            ? 'policy_blocked'
+            : 'metadata_only',
+          status,
+          playable,
+          unavailabilityReason: !lic.cleared
+            ? lic.kind === 'pdm'
+              ? 'Public Domain Mark (PDM 1.0) bukan lisensi CC0/CC BY/CC BY-SA yang terverifikasi komersial.'
+              : !licenseUrlClean
+              ? 'Wikimedia Commons tidak menyertakan LicenseUrl resmi (LicenseShortName saja tidak cukup untuk clearance playback).'
+              : 'URL lisensi Wikimedia Commons tidak masuk daftar CC komersial resmi (CC0 / CC BY / CC BY-SA).'
+            : isShortClip
+            ? `Durasi audio Wikimedia (${durationSec} detik) kurang dari minimum full-length (${MIN_FULL_LENGTH_DURATION_SEC} detik).`
+            : !hasKnownDuration
+            ? 'Durasi audio Wikimedia Commons tidak tersedia pada metadata sehingga tidak diputar pada siaran LIVE.'
+            : undefined,
         });
       }
       return results;
@@ -1229,14 +1530,38 @@ export class WikimediaCommonsMusicAdapter implements MusicCatalogAdapter {
   }
 
   validatePlaybackRights(track: NormalizedTrack): RightsValidationResult {
-    return track.licenseInfo.commercialCleared
-      ? { allowed: true, status: 'playable', commercialCleared: true }
-      : {
-          allowed: false,
-          status: 'rejected_by_policy',
-          commercialCleared: false,
-          reason: 'Lisensi Wikimedia bukan CC0 / CC BY / CC BY-SA.',
-        };
+    if (!track.licenseInfo.commercialCleared || !isCommercialClearedLicenseUrl(track.licenseInfo.licenseUrl)) {
+      return {
+        allowed: false,
+        status: 'rejected_by_policy',
+        commercialCleared: false,
+        reason: 'Lisensi Wikimedia bukan URL CC0 / CC BY / CC BY-SA resmi.',
+      };
+    }
+    if (
+      track.durationSource !== 'provider_metadata' ||
+      !Number.isFinite(track.durationSec) ||
+      track.durationSec < MIN_FULL_LENGTH_DURATION_SEC
+    ) {
+      return {
+        allowed: false,
+        status: track.durationSec > 0 ? 'rejected_by_policy' : 'metadata_only',
+        commercialCleared: true,
+        reason:
+          track.durationSec > 0
+            ? `Durasi trek Wikimedia (${track.durationSec} detik) kurang dari minimum ${MIN_FULL_LENGTH_DURATION_SEC} detik.`
+            : 'Durasi trek Wikimedia Commons tidak tersedia pada metadata.',
+      };
+    }
+    if (!isPlayableAudioStreamUrl(track.playbackSource?.audioUrl, track.playbackSource?.mimeType)) {
+      return {
+        allowed: false,
+        status: 'unavailable',
+        commercialCleared: true,
+        reason: 'URL stream Wikimedia Commons tidak tersedia atau tidak valid.',
+      };
+    }
+    return { allowed: true, status: 'playable', commercialCleared: true };
   }
 
   getAttribution(track: NormalizedTrack): string {

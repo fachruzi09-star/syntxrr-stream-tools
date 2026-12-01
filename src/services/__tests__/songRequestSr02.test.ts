@@ -318,7 +318,7 @@ async function runTests(): Promise<void> {
     assertEqual(ndTrack?.playable, false, '4e: CC-ND track is NOT playable');
     assertEqual(okTrack?.status, 'playable', '4c: CC BY track is playable');
 
-    // 5. Open CC Internet Archive fallback
+    // 5. Open CC Internet Archive fallback (PDM rejected vs CC0 playable)
     const iaAdapter = new InternetArchiveMusicAdapter();
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -332,6 +332,12 @@ async function runTests(): Promise<void> {
                   title: 'Moonlight Study',
                   creator: 'Public Composer',
                   licenseurl: 'https://creativecommons.org/publicdomain/mark/1.0/',
+                },
+                {
+                  identifier: 'cc0_piano_02',
+                  title: 'Moonlight Study CC0',
+                  creator: 'Open Composer',
+                  licenseurl: 'https://creativecommons.org/publicdomain/zero/1.0/',
                 },
               ],
             },
@@ -347,12 +353,25 @@ async function runTests(): Promise<void> {
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
       }
+      if (url.includes('metadata/cc0_piano_02')) {
+        return new Response(
+          JSON.stringify({
+            files: [{ name: 'moonlight_cc0.mp3', format: 'VBR MP3', length: '190' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
       throw new Error(`Unexpected IA fetch: ${url}`);
     }) as typeof fetch;
 
     const iaTracks = await iaAdapter.search('Moonlight Study', { enableOpenCcCatalog: true });
-    assertEqual(iaTracks.length, 1, '5a: Internet Archive finds CC track');
-    assertEqual(iaTracks[0].playable, true, '5b: Internet Archive MP3 stream marked playable');
+    const iaPdm = iaTracks.find((t) => t.providerTrackId === 'pd_piano_01');
+    const iaCc0 = iaTracks.find((t) => t.providerTrackId === 'cc0_piano_02');
+    assertEqual(iaPdm?.playable, false, '5a: Public Domain Mark 1.0 is NOT playable');
+    assertEqual(iaPdm?.licenseInfo.commercialCleared, false, '5b: PDM 1.0 is NOT commercialCleared');
+    assertEqual(iaPdm?.licenseInfo.licenseName, 'Public Domain Mark 1.0', '5c: PDM is labeled honestly (not CC0)');
+    assertEqual(iaCc0?.playable, true, '5d: Internet Archive CC0 MP3 stream marked playable');
+    assertEqual(iaCc0?.licenseInfo.commercialCleared, true, '5e: Internet Archive CC0 is commercialCleared');
 
     // 6. Local Authorized Catalog lazy search (zero Blob read during search)
     let blobReadsDuringSearch = 0;
@@ -576,6 +595,28 @@ async function runTests(): Promise<void> {
       }),
       false,
       '15c: spotify_metadata and open.spotify.com URL never treated as playable'
+    );
+    assertEqual(
+      isPlayableSongRequestItem({
+        provider: 'internet_archive',
+        sourceType: 'remote_url',
+        playable: true,
+        durationSec: 0,
+        audioUrl: 'https://archive.org/download/unknown_dur/track.mp3',
+      }),
+      false,
+      '15d: remote_url with durationSec=0 is rejected from playback'
+    );
+    assertEqual(
+      isPlayableSongRequestItem({
+        provider: 'internet_archive',
+        sourceType: 'remote_url',
+        playable: true,
+        durationSec: 45,
+        audioUrl: 'https://archive.org/download/valid_dur/track.mp3',
+      }),
+      true,
+      '15e: remote_url with durationSec >= 45s is accepted'
     );
 
     // 16: LocalAudioEngine setVolume unmutes previously muted element cleanly
