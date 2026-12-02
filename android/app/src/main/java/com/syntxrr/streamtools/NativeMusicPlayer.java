@@ -36,6 +36,7 @@ public class NativeMusicPlayer {
     private static final String TAG = "NativeMusicPlayer";
     private static final String MEDIA_SESSION_TAG = "SYNTXRR_SongRequest";
     private static final int MAX_BASE64_DECODED_BYTES = 25 * 1024 * 1024; // 25 MB safety limit
+    public static final long MAX_MINIMUM_DURATION_MS = 3_600_000L; // 1 hour upper bound
 
     public interface OnMusicEventListener {
         void onMusicState(
@@ -97,10 +98,11 @@ public class NativeMusicPlayer {
     private String mTrackId = "";
     private String mTitle = "";
     private String mArtist = "";
-    private String mStatus = "idle"; // idle | preparing | playing | paused | completed | stopped | error
+    private String mStatus = "idle"; // idle | preparing | buffering | playing | paused | completed | stopped | error
     @Nullable
     private String mLastError = null;
     private boolean mPrepared = false;
+    private boolean mBuffering = false;
     private long mDurationMs = 0L;
     private float mVolume = 0.85f;
     private float mLastNonZeroVolume = 0.85f;
@@ -189,8 +191,19 @@ public class NativeMusicPlayer {
             @NonNull String sourceUri,
             float volume
     ) {
+        return playUri(trackId, title, artist, sourceUri, volume, 0L);
+    }
+
+    public boolean playUri(
+            @NonNull String trackId,
+            @NonNull String title,
+            @NonNull String artist,
+            @NonNull String sourceUri,
+            float volume,
+            long minimumDurationMs
+    ) {
         synchronized (mLock) {
-            return startPlaybackInternal(trackId, title, artist, sourceUri, null, null, volume);
+            return startPlaybackInternal(trackId, title, artist, sourceUri, null, null, volume, minimumDurationMs);
         }
     }
 
@@ -202,8 +215,20 @@ public class NativeMusicPlayer {
             @Nullable String mimeType,
             float volume
     ) {
+        return playBase64(trackId, title, artist, base64Audio, mimeType, volume, 0L);
+    }
+
+    public boolean playBase64(
+            @NonNull String trackId,
+            @NonNull String title,
+            @NonNull String artist,
+            @NonNull String base64Audio,
+            @Nullable String mimeType,
+            float volume,
+            long minimumDurationMs
+    ) {
         synchronized (mLock) {
-            return startPlaybackInternal(trackId, title, artist, null, base64Audio, mimeType, volume);
+            return startPlaybackInternal(trackId, title, artist, null, base64Audio, mimeType, volume, minimumDurationMs);
         }
     }
 
@@ -214,9 +239,11 @@ public class NativeMusicPlayer {
             @Nullable String sourceUri,
             @Nullable String base64Audio,
             @Nullable String mimeType,
-            float volume
+            float volume,
+            long minimumDurationMs
     ) {
         final int generation = ++mSessionGeneration;
+        final long enforcedMinimumDurationMs = sanitizeMinimumDurationMs(minimumDurationMs);
         releaseMediaPlayerOnlyLocked();
         cleanupTempFileLocked();
 
@@ -232,6 +259,7 @@ public class NativeMusicPlayer {
         }
         mLastError = null;
         mPrepared = false;
+        mBuffering = false;
         mDurationMs = 0L;
         mStatus = "preparing";
 
@@ -283,9 +311,20 @@ public class NativeMusicPlayer {
                         return;
                     }
                     try {
-                        mPrepared = true;
                         int dur = player.getDuration();
-                        mDurationMs = dur > 0 ? dur : 0L;
+                        long actualDurationMs = dur > 0 ? (long) dur : 0L;
+                        if (shouldRejectForMinimumDuration(actualDurationMs, enforcedMinimumDurationMs)) {
+                            long minSec = Math.max(1L, Math.round(enforcedMinimumDurationMs / 1000.0));
+                            long actualSec = Math.max(1L, Math.round(actualDurationMs / 1000.0));
+                            setErrorLocked(
+                                    trackId,
+                                    "Durasi audio aktual terlalu pendek (" + actualSec + " detik < minimum " + minSec + " detik)."
+                            );
+                            return;
+                        }
+                        mPrepared = true;
+                        mBuffering = false;
+                        mDurationMs = actualDurationMs;
                         player.start();
                         mStatus = "playing";
                         mLastError = null;
@@ -298,11 +337,40 @@ public class NativeMusicPlayer {
                 }
             });
 
+            mp.setOnInfoListener((player, what, extra) -> {
+                synchronized (mLock) {
+                    if (generation != mSessionGeneration || mMediaPlayer != player || !mPrepared) {
+                        return false;
+                    }
+                    if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
+                        if (!"paused".equals(mStatus) && !"completed".equals(mStatus)
+                                && !"stopped".equals(mStatus) && !"error".equals(mStatus)) {
+                            mBuffering = true;
+                            mStatus = "buffering";
+                            updateMediaSessionLocked(PlaybackState.STATE_BUFFERING, getSafePositionLocked());
+                            emitStateLocked();
+                        }
+                        return true;
+                    }
+                    if (what == MediaPlayer.MEDIA_INFO_BUFFERING_END) {
+                        mBuffering = false;
+                        if ("buffering".equals(mStatus)) {
+                            mStatus = "playing";
+                            updateMediaSessionLocked(PlaybackState.STATE_PLAYING, getSafePositionLocked());
+                            emitStateLocked();
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+            });
+
             mp.setOnCompletionListener(player -> {
                 synchronized (mLock) {
                     if (generation != mSessionGeneration || mMediaPlayer != player) {
                         return;
                     }
+                    mBuffering = false;
                     mStatus = "completed";
                     mLastError = null;
                     long finalPos = mDurationMs > 0 ? mDurationMs : 0L;
@@ -354,6 +422,7 @@ public class NativeMusicPlayer {
                 if (mMediaPlayer.isPlaying()) {
                     mMediaPlayer.pause();
                 }
+                mBuffering = false;
                 mStatus = "paused";
                 updateMediaSessionLocked(PlaybackState.STATE_PAUSED, getSafePositionLocked());
                 updateCompanionStatusLocked(false);
@@ -375,6 +444,7 @@ public class NativeMusicPlayer {
                 if (!mMediaPlayer.isPlaying()) {
                     mMediaPlayer.start();
                 }
+                mBuffering = false;
                 mStatus = "playing";
                 mLastError = null;
                 updateMediaSessionLocked(PlaybackState.STATE_PLAYING, getSafePositionLocked());
@@ -395,6 +465,7 @@ public class NativeMusicPlayer {
             releaseMediaPlayerOnlyLocked();
             cleanupTempFileLocked();
             mPrepared = false;
+            mBuffering = false;
             mDurationMs = 0L;
             mLastError = null;
             mStatus = "stopped";
@@ -461,7 +532,8 @@ public class NativeMusicPlayer {
     public MusicSnapshot getStatus() {
         synchronized (mLock) {
             boolean playing = false;
-            if (mMediaPlayer != null && mPrepared) {
+            if (mMediaPlayer != null && mPrepared && !mBuffering && !"paused".equals(mStatus)
+                    && !"completed".equals(mStatus) && !"stopped".equals(mStatus) && !"error".equals(mStatus)) {
                 try {
                     playing = mMediaPlayer.isPlaying();
                 } catch (Exception ignored) {
@@ -509,6 +581,7 @@ public class NativeMusicPlayer {
                 mMediaSession = null;
             }
             mPrepared = false;
+            mBuffering = false;
             mStatus = "idle";
             mTrackId = "";
             mTitle = "";
@@ -567,6 +640,7 @@ public class NativeMusicPlayer {
         releaseMediaPlayerOnlyLocked();
         cleanupTempFileLocked();
         mPrepared = false;
+        mBuffering = false;
         mStatus = "error";
         mLastError = message;
         mTrackId = trackId;
@@ -624,7 +698,14 @@ public class NativeMusicPlayer {
         }
         final String trackId = mTrackId;
         final String status = mStatus;
-        final boolean isPlayingFinal = playing || "playing".equals(status);
+        final boolean isPlayingFinal =
+                !mBuffering
+                        && !"buffering".equals(status)
+                        && !"paused".equals(status)
+                        && !"completed".equals(status)
+                        && !"stopped".equals(status)
+                        && !"error".equals(status)
+                        && (playing || "playing".equals(status));
         final long pos = getSafePositionLocked();
         final long dur = mDurationMs;
         final String err = mLastError;
@@ -647,6 +728,34 @@ public class NativeMusicPlayer {
                 Log.w(TAG, "Gagal emit transport command: " + e.getMessage());
             }
         }
+    }
+
+    public static long sanitizeMinimumDurationMs(double rawMs) {
+        if (Double.isNaN(rawMs) || Double.isInfinite(rawMs) || rawMs <= 0.0) {
+            return 0L;
+        }
+        if (rawMs >= (double) MAX_MINIMUM_DURATION_MS) {
+            return MAX_MINIMUM_DURATION_MS;
+        }
+        return Math.round(rawMs);
+    }
+
+    public static long sanitizeMinimumDurationMs(long rawMs) {
+        if (rawMs <= 0L) {
+            return 0L;
+        }
+        return Math.min(rawMs, MAX_MINIMUM_DURATION_MS);
+    }
+
+    public static boolean shouldRejectForMinimumDuration(long actualDurationMs, long minimumDurationMs) {
+        long safeMinimumMs = sanitizeMinimumDurationMs(minimumDurationMs);
+        if (safeMinimumMs <= 0L) {
+            return false;
+        }
+        if (actualDurationMs <= 0L) {
+            return false;
+        }
+        return actualDurationMs < safeMinimumMs;
     }
 
     private static float clampVolume(float v) {

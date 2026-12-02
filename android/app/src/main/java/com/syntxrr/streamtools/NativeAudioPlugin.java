@@ -288,13 +288,17 @@ public class NativeAudioPlugin extends Plugin {
         String mimeType = call.getString("mimeType", "audio/mpeg");
         Double volumeObj = call.getDouble("volume", 0.85);
         float volume = volumeObj != null ? volumeObj.floatValue() : 0.85f;
+        Double minDurationObj = call.getDouble("minimumDurationMs", 0.0);
+        long minimumDurationMs = NativeMusicPlayer.sanitizeMinimumDurationMs(
+                minDurationObj != null ? minDurationObj : 0.0
+        );
 
         NativeMusicPlayer player = getMusicPlayer();
         boolean accepted;
         if (base64Audio != null && !base64Audio.trim().isEmpty()) {
-            accepted = player.playBase64(trackId.trim(), title, artist, base64Audio, mimeType, volume);
+            accepted = player.playBase64(trackId.trim(), title, artist, base64Audio, mimeType, volume, minimumDurationMs);
         } else if (sourceUri != null && !sourceUri.trim().isEmpty()) {
-            accepted = player.playUri(trackId.trim(), title, artist, sourceUri.trim(), volume);
+            accepted = player.playUri(trackId.trim(), title, artist, sourceUri.trim(), volume, minimumDurationMs);
         } else {
             JSObject ret = new JSObject();
             ret.put("success", false);

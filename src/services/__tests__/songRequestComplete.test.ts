@@ -18,6 +18,9 @@ import {
 } from '../musicCatalogProviders';
 import {
   SongRequestEngine,
+  PLAYBACK_STALL_THRESHOLD_MS,
+  PLAYBACK_BUFFERING_TIMEOUT_MS,
+  HTML5_METADATA_WAIT_TIMEOUT_MS,
   classifyLiveTransportStatus,
   songRequestEngine,
   isPlayableSongRequestItem,
@@ -25,7 +28,13 @@ import {
   type NativeAudioBridgeAdapter,
   type SongRequestItem,
 } from '../songRequestEngine';
-import type { MusicStateEvent, MusicStatusResult, MusicTransportEvent } from '../nativeAudioBridge';
+import {
+  MAX_MINIMUM_DURATION_MS,
+  sanitizeMinimumDurationMs,
+  type MusicStateEvent,
+  type MusicStatusResult,
+  type MusicTransportEvent,
+} from '../nativeAudioBridge';
 import { streamEventBus } from '../eventBus';
 
 let assertions = 0;
@@ -2158,6 +2167,933 @@ async function runTests(): Promise<void> {
       '14j1: App.tsx passes full TikTok connector state to handleLiveTransportStatus instead of collapsing transient states to false'
     );
 
+    // =========================================================================
+    // 15. Stage 2: Playback Reliability, Watchdogs & Full-Track Enforcement
+    // =========================================================================
+
+    // 15a. Bridge boundary sanitization for minimumDurationMs
+    assertEqual(sanitizeMinimumDurationMs(undefined), 0, '15a1: undefined minimumDurationMs defaults to 0');
+    assertEqual(sanitizeMinimumDurationMs(NaN), 0, '15a2: NaN minimumDurationMs sanitized to 0');
+    assertEqual(sanitizeMinimumDurationMs(Infinity), 0, '15a3: Infinity minimumDurationMs sanitized to 0');
+    assertEqual(sanitizeMinimumDurationMs(-1500), 0, '15a4: negative minimumDurationMs clamped to 0');
+    assertEqual(sanitizeMinimumDurationMs(45_000), 45_000, '15a5: 45000ms minimumDurationMs preserved');
+    assertEqual(
+      sanitizeMinimumDurationMs(MAX_MINIMUM_DURATION_MS * 10),
+      MAX_MINIMUM_DURATION_MS,
+      '15a6: excessive minimumDurationMs clamped to MAX_MINIMUM_DURATION_MS'
+    );
+
+    const makeRemoteItem = (id: string, title: string, url: string, durSec = 180): SongRequestItem => ({
+      id,
+      title,
+      artist: 'Stage2 Artist',
+      requester: 'viewer_s2',
+      durationSec: durSec,
+      durationSource: 'provider_metadata',
+      requestedAt: 1_700_000_000_000,
+      sourceType: 'remote_url',
+      provider: 'jamendo',
+      providerTrackId: id,
+      playable: true,
+      audioUrl: url,
+      platform: 'Jamendo',
+      licenseType: 'CC-BY-4.0',
+      commercialCleared: true,
+    });
+
+    const makeLocalItem = (id: string, title: string, assetId: string, durSec = 18): SongRequestItem => ({
+      id,
+      title,
+      artist: 'Local Studio',
+      requester: 'streamer',
+      durationSec: durSec,
+      durationSource: 'provider_metadata',
+      requestedAt: 1_700_000_000_000,
+      sourceType: 'authorized_local_asset',
+      provider: 'local_authorized',
+      providerTrackId: id,
+      playable: true,
+      localAssetId: assetId,
+      platform: 'Local',
+    });
+
+    const createDeterministicClock = (initialMs = 1_700_000_000_000) => {
+      let nowMs = initialMs;
+      let nextId = 1;
+      interface ScheduledTimer {
+        id: number;
+        fireAt: number;
+        intervalMs: number | null;
+        cb: (...args: unknown[]) => void;
+        args: unknown[];
+      }
+      const timers = new Map<number, ScheduledTimer>();
+      const origDateNow = Date.now;
+      const origSetTimeout = globalThis.setTimeout;
+      const origClearTimeout = globalThis.clearTimeout;
+      const origSetInterval = globalThis.setInterval;
+      const origClearInterval = globalThis.clearInterval;
+
+      const flushMicrotasks = async () => {
+        for (let i = 0; i < 20; i += 1) {
+          await Promise.resolve();
+        }
+      };
+
+      const install = () => {
+        Date.now = () => nowMs;
+        (globalThis as Record<string, unknown>).setTimeout = (
+          cb: (...args: unknown[]) => void,
+          delay = 0,
+          ...args: unknown[]
+        ) => {
+          const id = nextId++;
+          timers.set(id, {
+            id,
+            fireAt: nowMs + Math.max(0, Number(delay) || 0),
+            intervalMs: null,
+            cb,
+            args,
+          });
+          return id as unknown as ReturnType<typeof setTimeout>;
+        };
+        (globalThis as Record<string, unknown>).clearTimeout = (id: unknown) => {
+          timers.delete(Number(id));
+        };
+        (globalThis as Record<string, unknown>).setInterval = (
+          cb: (...args: unknown[]) => void,
+          delay = 1000,
+          ...args: unknown[]
+        ) => {
+          const id = nextId++;
+          const intervalMs = Math.max(1, Number(delay) || 1);
+          timers.set(id, {
+            id,
+            fireAt: nowMs + intervalMs,
+            intervalMs,
+            cb,
+            args,
+          });
+          return id as unknown as ReturnType<typeof setInterval>;
+        };
+        (globalThis as Record<string, unknown>).clearInterval = (id: unknown) => {
+          timers.delete(Number(id));
+        };
+      };
+
+      const restore = () => {
+        timers.clear();
+        Date.now = origDateNow;
+        globalThis.setTimeout = origSetTimeout;
+        globalThis.clearTimeout = origClearTimeout;
+        globalThis.setInterval = origSetInterval;
+        globalThis.clearInterval = origClearInterval;
+      };
+
+      const advanceBy = async (ms: number) => {
+        const target = nowMs + Math.max(0, ms);
+        let guard = 0;
+        while (guard < 5000) {
+          guard += 1;
+          let earliest: ScheduledTimer | null = null;
+          for (const t of timers.values()) {
+            if (t.fireAt <= target && (!earliest || t.fireAt < earliest.fireAt || (t.fireAt === earliest.fireAt && t.id < earliest.id))) {
+              earliest = t;
+            }
+          }
+          if (!earliest) {
+            nowMs = target;
+            await flushMicrotasks();
+            break;
+          }
+          nowMs = earliest.fireAt;
+          if (earliest.intervalMs !== null) {
+            earliest.fireAt = nowMs + earliest.intervalMs;
+          } else {
+            timers.delete(earliest.id);
+          }
+          earliest.cb(...earliest.args);
+          await flushMicrotasks();
+        }
+      };
+
+      const activeTimerCount = () => timers.size;
+      const setNow = (ms: number) => {
+        nowMs = ms;
+      };
+
+      return { install, restore, advanceBy, flushMicrotasks, activeTimerCount, setNow, now: () => nowMs };
+    };
+
+    // -------------------------------------------------------------------------
+    // 15b. Native post-start error, duplicate errors, late errors, waterfall,
+    //      empty queue, duration checks, stall & buffering watchdogs
+    // -------------------------------------------------------------------------
+    const s2Clock = createDeterministicClock();
+    s2Clock.install();
+    try {
+      const s2NativeBridge = new MockNativeAudioBridge();
+      const minimumDurationSeen: Array<{ trackId: string; minimumDurationMs?: number }> = [];
+      let s2AutoPlayMode: 'auto_playing' | 'manual' | 'reject_short_30s' | 'accept_exact_45s' | 'unknown_duration' =
+        'auto_playing';
+
+      s2NativeBridge.onPlayMusicTrackHandler = async (options) => {
+        minimumDurationSeen.push({
+          trackId: options.trackId,
+          minimumDurationMs: (options as { minimumDurationMs?: number }).minimumDurationMs,
+        });
+        if (s2AutoPlayMode === 'manual') {
+          return { success: true, trackId: options.trackId, status: 'preparing', isNative: true };
+        }
+        if (s2AutoPlayMode === 'reject_short_30s') {
+          const minMs = (options as { minimumDurationMs?: number }).minimumDurationMs || 0;
+          const actualMs = 30_000;
+          if (minMs > 0 && actualMs < minMs) {
+            queueMicrotask(() => {
+              s2NativeBridge.emitMusicState({
+                trackId: options.trackId,
+                status: 'error',
+                isPlaying: false,
+                positionMs: 0,
+                durationMs: 0,
+                errorMessage: 'Durasi audio aktual terlalu pendek (30 detik < minimum 45 detik).',
+                timestamp: s2Clock.now(),
+              });
+            });
+            return { success: true, trackId: options.trackId, status: 'preparing', isNative: true };
+          }
+        }
+        if (s2AutoPlayMode === 'accept_exact_45s') {
+          queueMicrotask(() => {
+            s2NativeBridge.emitMusicState({
+              trackId: options.trackId,
+              status: 'playing',
+              isPlaying: true,
+              positionMs: 0,
+              durationMs: 45_000,
+              timestamp: s2Clock.now(),
+            });
+          });
+          return { success: true, trackId: options.trackId, status: 'preparing', isNative: true };
+        }
+        if (s2AutoPlayMode === 'unknown_duration') {
+          queueMicrotask(() => {
+            s2NativeBridge.emitMusicState({
+              trackId: options.trackId,
+              status: 'playing',
+              isPlaying: true,
+              positionMs: 0,
+              durationMs: 0,
+              timestamp: s2Clock.now(),
+            });
+          });
+          return { success: true, trackId: options.trackId, status: 'preparing', isNative: true };
+        }
+        queueMicrotask(() => {
+          s2NativeBridge.emitMusicState({
+            trackId: options.trackId,
+            status: 'playing',
+            isPlaying: true,
+            positionMs: 0,
+            durationMs: 180_000,
+            timestamp: s2Clock.now(),
+          });
+        });
+        return { success: true, trackId: options.trackId, status: 'preparing', isNative: true };
+      };
+
+      const s2NativeEngine = new SongRequestEngine(
+        new MusicCatalogOrchestrator(),
+        {
+          nativeBridge: s2NativeBridge,
+          nativePrepareTimeoutMs: 500,
+        }
+      );
+
+      try {
+        s2NativeEngine.handleLiveTransportStatus({
+          state: 'connected_direct',
+          roomStatus: 'live',
+          roomId: 'room_s2_native',
+          username: 'host_s2',
+          timestampMs: s2Clock.now(),
+        });
+
+        // Test 1: Native track A starts; track B is queued; emit native error for A after prepare waiter resolved
+        const nA = makeRemoteItem('s2_nat_a', 'Native Track A', 'https://cdn.example.com/s2/a.mp3', 180);
+        const nB = makeRemoteItem('s2_nat_b', 'Native Track B', 'https://cdn.example.com/s2/b.mp3', 180);
+        const nC = makeRemoteItem('s2_nat_c', 'Native Track C', 'https://cdn.example.com/s2/c.mp3', 180);
+
+        await s2NativeEngine.enqueueAndPlayItem(nA);
+        await s2NativeEngine.enqueueAndPlayItem(nB);
+        await s2NativeEngine.enqueueAndPlayItem(nC);
+        assertEqual(s2NativeEngine.getState().currentTrack?.id, 's2_nat_a', '15b1: Track A playing');
+        assertEqual(s2NativeEngine.getState().queue.length, 2, '15b2: B and C queued');
+        const playCallsBeforeErr = s2NativeBridge.playCalls.length;
+
+        s2NativeBridge.emitMusicState({
+          trackId: 's2_nat_a',
+          status: 'error',
+          isPlaying: false,
+          positionMs: 12_000,
+          durationMs: 180_000,
+          errorMessage: 'MediaPlayer died mid-stream',
+          timestamp: s2Clock.now(),
+        });
+        // Test 3: Duplicate error callback for the same playback generation must NOT advance twice
+        s2NativeBridge.emitMusicState({
+          trackId: 's2_nat_a',
+          status: 'error',
+          isPlaying: false,
+          positionMs: 12_000,
+          durationMs: 180_000,
+          errorMessage: 'Duplicate MediaPlayer error',
+          timestamp: s2Clock.now() + 1,
+        });
+        await s2Clock.flushMicrotasks();
+
+        assertEqual(s2NativeEngine.getState().currentTrack?.id, 's2_nat_b', '15b3: B starts automatically after A post-start error');
+        assertEqual(s2NativeEngine.getState().queue.length, 1, '15b4: C remains queued (did NOT double-advance)');
+        assertEqual(s2NativeEngine.getState().queue[0].id, 's2_nat_c', '15b5: FIFO order preserved');
+        assertEqual(s2NativeBridge.playCalls.length, playCallsBeforeErr + 1, '15b6: B started exactly once');
+        assertEqual(s2NativeEngine.getState().isLiveChatConnected, true, '15b7: LIVE session stays connected');
+
+        // Test 4: Late error from Track A must NOT interrupt Track B after B has started
+        const playCallsBeforeLateErr = s2NativeBridge.playCalls.length;
+        s2NativeBridge.emitMusicState({
+          trackId: 's2_nat_a',
+          status: 'error',
+          isPlaying: false,
+          positionMs: 12_000,
+          durationMs: 180_000,
+          errorMessage: 'Very late error from A',
+          timestamp: s2Clock.now(),
+        });
+        await s2Clock.flushMicrotasks();
+        assertEqual(s2NativeEngine.getState().currentTrack?.id, 's2_nat_b', '15b8: late error from A does not interrupt B');
+        assertEqual(s2NativeBridge.playCalls.length, playCallsBeforeLateErr, '15b9: no extra play calls from late A error');
+
+        // Test 6: Normal 'completed' event still advances FIFO exactly once (B -> C)
+        s2NativeBridge.emitMusicState({
+          trackId: 's2_nat_b',
+          status: 'completed',
+          isPlaying: false,
+          positionMs: 180_000,
+          durationMs: 180_000,
+          timestamp: s2Clock.now(),
+        });
+        await s2Clock.flushMicrotasks();
+        assertEqual(s2NativeEngine.getState().currentTrack?.id, 's2_nat_c', '15b10: normal completed advances B -> C once');
+        assertEqual(s2NativeEngine.getState().queue.length, 0, '15b11: queue now empty');
+
+        // Test 7: With empty queue, failure leaves no falsely active track and reports useful error
+        s2NativeBridge.emitMusicState({
+          trackId: 's2_nat_c',
+          status: 'error',
+          isPlaying: false,
+          positionMs: 5_000,
+          durationMs: 180_000,
+          errorMessage: 'Stream dropped on C',
+          timestamp: s2Clock.now(),
+        });
+        await s2Clock.flushMicrotasks();
+        assertEqual(s2NativeEngine.getState().currentTrack, null, '15b12: empty queue failure clears currentTrack');
+        assertEqual(s2NativeEngine.getState().isPlaying, false, '15b13: empty queue failure sets isPlaying=false');
+        assertEqual(s2NativeEngine.getState().playbackStatus, 'error', '15b14: empty queue failure sets status=error');
+        assert(
+          (s2NativeEngine.getState().lastError || '').includes('Stream dropped on C'),
+          '15b15: empty queue failure retains diagnostic errorMessage'
+        );
+
+        // Test 5: Prepare-time error continues existing candidate waterfall and does NOT trigger post-start queue advance
+        await s2NativeEngine.stop();
+        const queuedSentinel = makeRemoteItem('s2_sentinel', 'Queued Sentinel', 'https://cdn.example.com/s2/sentinel.mp3', 180);
+        // Set up orchestrator with 2 playable candidates: cand1 fails prepare, cand2 succeeds
+        const waterfallBridge = new MockNativeAudioBridge();
+        waterfallBridge.onPlayMusicTrackHandler = async (options) => {
+          if (options.trackId.includes('cand_bad')) {
+            queueMicrotask(() => {
+              waterfallBridge.emitMusicState({
+                trackId: options.trackId,
+                status: 'error',
+                isPlaying: false,
+                positionMs: 0,
+                durationMs: 0,
+                errorMessage: 'Prepare failed on candidate 1',
+                timestamp: s2Clock.now(),
+              });
+            });
+          } else {
+            queueMicrotask(() => {
+              waterfallBridge.emitMusicState({
+                trackId: options.trackId,
+                status: 'playing',
+                isPlaying: true,
+                positionMs: 0,
+                durationMs: 200_000,
+                timestamp: s2Clock.now(),
+              });
+            });
+          }
+          return { success: true, trackId: options.trackId, status: 'preparing', isNative: true };
+        };
+        const wfOrch = new MusicCatalogOrchestrator();
+        wfOrch.getProviderStatuses = () => [
+          {
+            id: 'jamendo',
+            name: 'Jamendo',
+            kind: 'licensed_playable',
+            configured: true,
+            enabled: true,
+            supportsPlayableAudio: true,
+            requiresCommercialLicense: false,
+            statusText: 'ok',
+          },
+        ];
+        const wfTracks = [
+          {
+            trackId: 'jam_cand_bad_1',
+            provider: 'jamendo' as const,
+            providerTrackId: 'cand_bad_1',
+            title: 'Bad Candidate',
+            artist: 'Artist 1',
+            durationSec: 180,
+            durationSource: 'provider_metadata' as const,
+            attribution: 'Bad Candidate — Artist 1',
+            availability: 'available' as const,
+            playable: true,
+            status: 'playable' as const,
+            playbackSource: { type: 'remote_url' as const, audioUrl: 'https://cdn.example.com/wf/bad.mp3', mimeType: 'audio/mpeg' },
+            licenseInfo: { licenseName: 'CC-BY-4.0', commercialCleared: true, attributionRequired: false, attributionText: 'CC-BY-4.0', isPreviewClip: false },
+          },
+          {
+            trackId: 'jam_cand_good_2',
+            provider: 'jamendo' as const,
+            providerTrackId: 'cand_good_2',
+            title: 'Good Candidate',
+            artist: 'Artist 2',
+            durationSec: 200,
+            durationSource: 'provider_metadata' as const,
+            attribution: 'Good Candidate — Artist 2',
+            availability: 'available' as const,
+            playable: true,
+            status: 'playable' as const,
+            playbackSource: { type: 'remote_url' as const, audioUrl: 'https://cdn.example.com/wf/good.mp3', mimeType: 'audio/mpeg' },
+            licenseInfo: { licenseName: 'CC-BY-4.0', commercialCleared: true, attributionRequired: false, attributionText: 'CC-BY-4.0', isPreviewClip: false },
+          },
+        ];
+        wfOrch.searchCatalog = async () => ({
+          bestTrack: wfTracks[0],
+          bestPlayable: wfTracks[0],
+          bestMetadataReference: null,
+          tracks: wfTracks,
+          providerStatuses: wfOrch.getProviderStatuses({}),
+        });
+        const wfEngine = new SongRequestEngine(wfOrch, { nativeBridge: waterfallBridge, nativePrepareTimeoutMs: 500 });
+        try {
+          wfEngine.configureContext({ catalogContext: { verifyRemoteStreamAvailability: false } });
+          wfEngine.setQueue([queuedSentinel]);
+          // Make idle without wiping queue so handlePlayCommand executes waterfall while queuedSentinel sits in queue? Wait: queue is non-empty but currentTrack is null -> isIdle is true!
+          const wfRes = await wfEngine.handlePlayCommand('viewer_wf', 'Waterfall Test', false);
+          assertEqual(wfRes.success, true, '15b16: prepare-time waterfall falls back to candidate 2');
+          assert(
+            (wfEngine.getState().currentTrack?.providerTrackId || '') === 'cand_good_2',
+            '15b17: candidate 2 started via waterfall'
+          );
+          assertEqual(wfEngine.getState().queue.length, 1, '15b18: prepare-time error did NOT double-advance queuedSentinel');
+          assertEqual(wfEngine.getState().queue[0].id, 's2_sentinel', '15b19: queuedSentinel untouched by prepare-time error');
+        } finally {
+          wfEngine.destroy();
+        }
+
+        // Test 8 & 9 & 12: Native remote duration enforcement (30s rejected, 45s accepted, unknown falls back)
+        s2AutoPlayMode = 'reject_short_30s';
+        minimumDurationSeen.length = 0;
+        const shortRemote = makeRemoteItem('s2_short_30', 'Misleading Metadata', 'https://cdn.example.com/s2/short30.mp3', 180);
+        const shortRes = await s2NativeEngine.playItem(shortRemote);
+        assertEqual(shortRes, false, '15c1: remote native track with actual 30s rejected before MediaPlayer starts');
+        assertEqual(
+          minimumDurationSeen.find((x) => x.trackId === 's2_short_30')?.minimumDurationMs,
+          45_000,
+          '15c2: remote native track receives minimumDurationMs=45000'
+        );
+
+        s2AutoPlayMode = 'accept_exact_45s';
+        const exactRemote = makeRemoteItem('s2_exact_45', 'Exact 45s Track', 'https://cdn.example.com/s2/exact45.mp3', 180);
+        const exactRes = await s2NativeEngine.playItem(exactRemote);
+        assertEqual(exactRes, true, '15c3: remote native track with actual 45s accepted');
+        assertEqual(s2NativeEngine.getState().durationSec, 45, '15c4: exact 45s duration recorded');
+
+        s2AutoPlayMode = 'unknown_duration';
+        const unknownDurRemote = makeRemoteItem('s2_unk_dur', 'Unknown Actual Duration', 'https://cdn.example.com/s2/unk.mp3', 190);
+        const unkRes = await s2NativeEngine.playItem(unknownDurRemote);
+        assertEqual(unkRes, true, '15c5: native unknown actual duration falls back to valid provider metadata');
+        assertEqual(s2NativeEngine.getState().durationSec, 190, '15c6: provider metadata duration 190s preserved');
+
+        // Test 13 (Native): Authorized local asset gets minimumDurationMs=0 (exempt from remote 45s minimum)
+        s2AutoPlayMode = 'auto_playing';
+        const localOrch = new MusicCatalogOrchestrator();
+        localOrch.resolvePlayableSource = async () => ({
+          resolved: true,
+          status: 'playable',
+          mimeType: 'audio/mpeg',
+          blob: new Blob(['LOCAL_AUDIO_BYTES'], { type: 'audio/mpeg' }),
+        });
+        const localNativeBridge = new MockNativeAudioBridge();
+        let localMinDurArg: number | undefined;
+        localNativeBridge.onPlayMusicTrackHandler = async (opts) => {
+          localMinDurArg = (opts as { minimumDurationMs?: number }).minimumDurationMs;
+          queueMicrotask(() => {
+            localNativeBridge.emitMusicState({
+              trackId: opts.trackId,
+              status: 'playing',
+              isPlaying: true,
+              positionMs: 0,
+              durationMs: 18_000,
+              timestamp: s2Clock.now(),
+            });
+          });
+          return { success: true, trackId: opts.trackId, status: 'preparing', isNative: true };
+        };
+        const localNativeEngine = new SongRequestEngine(localOrch, { nativeBridge: localNativeBridge });
+        try {
+          const localNativeTrack = makeLocalItem('s2_loc_nat', 'Local Jingle 18s', 'asset_18s', 18);
+          const locStarted = await localNativeEngine.playItem(localNativeTrack);
+          assertEqual(locStarted, true, '15c7: native authorized local 18s asset allowed');
+          assertEqual(localMinDurArg, 0, '15c8: native authorized local asset sends minimumDurationMs=0');
+        } finally {
+          localNativeEngine.destroy();
+        }
+
+        // Test 14: Advancing native position prevents a stall failure across > 15s
+        s2AutoPlayMode = 'auto_playing';
+        const nAdv = makeRemoteItem('s2_nat_adv', 'Advancing Track', 'https://cdn.example.com/s2/adv.mp3', 180);
+        const nAdvNext = makeRemoteItem('s2_nat_adv_next', 'Adv Next', 'https://cdn.example.com/s2/adv_next.mp3', 180);
+        await s2NativeEngine.stop();
+        await s2NativeEngine.enqueueAndPlayItem(nAdv);
+        await s2NativeEngine.enqueueAndPlayItem(nAdvNext);
+        for (let step = 1; step <= 5; step += 1) {
+          s2NativeBridge.currentStatus = {
+            ...s2NativeBridge.currentStatus,
+            trackId: 's2_nat_adv',
+            status: 'playing',
+            isPlaying: true,
+            positionMs: step * 5000,
+            durationMs: 180_000,
+          };
+          await s2Clock.advanceBy(5000);
+        }
+        assertEqual(s2NativeEngine.getState().currentTrack?.id, 's2_nat_adv', '15d1: advancing native position prevents stall over 25s');
+        assertEqual(s2NativeEngine.getState().queue.length, 1, '15d2: queued track waits while position advances');
+
+        // Test 15: Native position unchanged past PLAYBACK_STALL_THRESHOLD_MS (15s) fails & advances once
+        await s2Clock.advanceBy(PLAYBACK_STALL_THRESHOLD_MS + 1000);
+        assertEqual(s2NativeEngine.getState().currentTrack?.id, 's2_nat_adv_next', '15d3: native stall >15s fails active track and advances once');
+        assertEqual(s2NativeEngine.getState().queue.length, 0, '15d4: queue advanced exactly once on native stall');
+
+        // Test 16 & 17: Native buffering start -> buffering, buffering end -> playing before deadline
+        const nBuf = s2NativeEngine.getState().currentTrack!;
+        const nBufNext = makeRemoteItem('s2_nat_buf_next', 'After Buffering', 'https://cdn.example.com/s2/buf_next.mp3', 180);
+        await s2NativeEngine.enqueueAndPlayItem(nBufNext);
+
+        s2NativeBridge.emitMusicState({
+          trackId: nBuf.id,
+          status: 'buffering',
+          isPlaying: false,
+          positionMs: 10_000,
+          durationMs: 180_000,
+          timestamp: s2Clock.now(),
+        });
+        assertEqual(s2NativeEngine.getState().playbackStatus, 'buffering', '15e1: native buffering start sets playbackStatus=buffering');
+        assertEqual(s2NativeEngine.getState().isPlaying, false, '15e2: buffering sets isPlaying=false');
+
+        // Advance 20s (< 30s buffering deadline) — must stay on same track and NOT fail
+        await s2Clock.advanceBy(20_000);
+        assertEqual(s2NativeEngine.getState().currentTrack?.id, nBuf.id, '15e3: buffering < 30s does not fail track');
+        assertEqual(s2NativeEngine.getState().playbackStatus, 'buffering', '15e4: poll preserves buffering state');
+
+        s2NativeBridge.emitMusicState({
+          trackId: nBuf.id,
+          status: 'playing',
+          isPlaying: true,
+          positionMs: 11_000,
+          durationMs: 180_000,
+          timestamp: s2Clock.now(),
+        });
+        assertEqual(s2NativeEngine.getState().playbackStatus, 'playing', '15e5: MEDIA_INFO_BUFFERING_END restores playing');
+        assertEqual(s2NativeEngine.getState().currentTrack?.id, nBuf.id, '15e6: recovered track remains active');
+        assertEqual(s2NativeEngine.getState().queue.length, 1, '15e7: buffering recovery does not consume queue');
+
+        // Test 18: Native buffering exceeding PLAYBACK_BUFFERING_TIMEOUT_MS (30s) advances once
+        s2NativeBridge.emitMusicState({
+          trackId: nBuf.id,
+          status: 'buffering',
+          isPlaying: false,
+          positionMs: 11_000,
+          durationMs: 180_000,
+          timestamp: s2Clock.now(),
+        });
+        await s2Clock.advanceBy(PLAYBACK_BUFFERING_TIMEOUT_MS + 1000);
+        assertEqual(s2NativeEngine.getState().currentTrack?.id, 's2_nat_buf_next', '15e8: buffering > 30s fails and advances once');
+        assertEqual(s2NativeEngine.getState().queue.length, 0, '15e9: queue advanced exactly once on buffering timeout');
+
+        // Test 21 & 22 (Native): Intentional pause does NOT trigger watchdog; resume restarts watchdog
+        const nPauseNext = makeRemoteItem('s2_nat_pause_next', 'After Pause Resume', 'https://cdn.example.com/s2/pnext.mp3', 180);
+        await s2NativeEngine.enqueueAndPlayItem(nPauseNext);
+        await s2NativeEngine.pause();
+        assertEqual(s2NativeEngine.getState().playbackStatus, 'paused', '15f1: intentional native pause sets paused');
+        await s2Clock.advanceBy(60_000);
+        assertEqual(s2NativeEngine.getState().currentTrack?.id, 's2_nat_buf_next', '15f2: 60s intentional pause never triggers watchdog');
+        assertEqual(s2NativeEngine.getState().queue.length, 1, '15f3: queue untouched during pause');
+
+        await s2NativeEngine.resume();
+        assertEqual(s2NativeEngine.getState().playbackStatus, 'playing', '15f4: resume restores playing');
+        // Now stall after resume for 15s -> watchdog restarted by resume() must fail & advance!
+        await s2Clock.advanceBy(PLAYBACK_STALL_THRESHOLD_MS + 1000);
+        assertEqual(s2NativeEngine.getState().currentTrack?.id, 's2_nat_pause_next', '15f5: resumed native watchdog detects subsequent stall');
+
+        // Test 25: LIVE session termination during buffering cancels watchdog & never starts queued track
+        const nLiveEndQ = makeRemoteItem('s2_live_end_q', 'Should Not Start', 'https://cdn.example.com/s2/no.mp3', 180);
+        await s2NativeEngine.enqueueAndPlayItem(nLiveEndQ);
+        s2NativeBridge.emitMusicState({
+          trackId: 's2_nat_pause_next',
+          status: 'buffering',
+          isPlaying: false,
+          positionMs: 2_000,
+          durationMs: 180_000,
+          timestamp: s2Clock.now(),
+        });
+        const playsAtLiveEnd = s2NativeBridge.playCalls.length;
+        s2NativeEngine.handleLiveTransportStatus({
+          state: 'waiting_for_live',
+          roomStatus: 'not_live',
+          errorCode: 'LIVE_ENDED',
+          roomId: 'room_s2_native',
+          username: 'host_s2',
+          timestampMs: s2Clock.now(),
+        });
+        await s2Clock.advanceBy(PLAYBACK_BUFFERING_TIMEOUT_MS + 5_000);
+        assertEqual(s2NativeEngine.getState().currentTrack, null, '15f6: LIVE_ENDED during buffering keeps currentTrack=null');
+        assertEqual(s2NativeBridge.playCalls.length, playsAtLiveEnd, '15f7: cancelled buffering watchdog never starts another track');
+      } finally {
+        s2NativeEngine.destroy();
+      }
+
+      // -----------------------------------------------------------------------
+      // 15c. HTML5 Audio: post-start errors, duration enforcement, waiting/stalled
+      //      recovery, timeouts, pause/resume/reset watchdog cleanup, stale guards
+      // -----------------------------------------------------------------------
+      class Stage2MockHtmlAudio {
+        public static nextDurationSec = 180;
+        public static nextReadyState = 1;
+        public static playCalls: string[] = [];
+        public static failPlayUrls = new Set<string>();
+        public static lastInstance: Stage2MockHtmlAudio | null = null;
+
+        public preload = 'metadata';
+        public volume = 1;
+        public src = '';
+        public paused = true;
+        public ended = false;
+        public currentTime = 0;
+        public duration = Stage2MockHtmlAudio.nextDurationSec;
+        public readyState = Stage2MockHtmlAudio.nextReadyState;
+        public error: { code: number } | null = null;
+        private listeners: Map<string, Set<() => void>> = new Map();
+
+        constructor() {
+          Stage2MockHtmlAudio.lastInstance = this;
+        }
+
+        addEventListener(event: string, cb: () => void): void {
+          const set = this.listeners.get(event) || new Set();
+          set.add(cb);
+          this.listeners.set(event, set);
+        }
+
+        removeEventListener(event: string, cb: () => void): void {
+          this.listeners.get(event)?.delete(cb);
+        }
+
+        listenerCount(event: string): number {
+          return this.listeners.get(event)?.size || 0;
+        }
+
+        removeAttribute(attr: string): void {
+          if (attr === 'src') this.src = '';
+        }
+
+        load(): void {
+          this.ended = false;
+          this.error = null;
+          this.currentTime = 0;
+          this.duration = Stage2MockHtmlAudio.nextDurationSec;
+          this.readyState = Stage2MockHtmlAudio.nextReadyState;
+        }
+
+        async play(): Promise<void> {
+          if (!this.src || Stage2MockHtmlAudio.failPlayUrls.has(this.src)) {
+            this.error = { code: 4 };
+            throw new Error(`HTML5 play failure for ${this.src}`);
+          }
+          Stage2MockHtmlAudio.playCalls.push(this.src);
+          this.paused = false;
+          this.emit('playing');
+        }
+
+        pause(): void {
+          this.paused = true;
+        }
+
+        emit(event: string): void {
+          if (event === 'playing') {
+            this.paused = false;
+          }
+          const cbs = Array.from(this.listeners.get(event) || []);
+          for (const cb of cbs) {
+            cb();
+          }
+        }
+      }
+
+      (globalThis as { Audio?: unknown }).Audio = Stage2MockHtmlAudio;
+      const html5LocalOrch = new MusicCatalogOrchestrator();
+      html5LocalOrch.resolvePlayableSource = async () => ({
+        resolved: true,
+        status: 'playable',
+        mimeType: 'audio/mpeg',
+        blob: new Blob(['HTML5_LOCAL_BYTES'], { type: 'audio/mpeg' }),
+      });
+
+      const origCreateObjUrl = URL.createObjectURL;
+      const origRevokeObjUrl = URL.revokeObjectURL;
+      URL.createObjectURL = (() => 'blob:stage2-local-12s') as typeof URL.createObjectURL;
+      URL.revokeObjectURL = (() => {}) as typeof URL.revokeObjectURL;
+
+      const s2HtmlEngine = new SongRequestEngine(html5LocalOrch);
+      try {
+        s2HtmlEngine.handleLiveTransportStatus({
+          state: 'connected_direct',
+          roomStatus: 'live',
+          roomId: 'room_s2_html5',
+          username: 'host_html5',
+          timestampMs: s2Clock.now(),
+        });
+
+        const htmlAudio = Stage2MockHtmlAudio.lastInstance!;
+        assert(Boolean(htmlAudio), '15g0: Stage2MockHtmlAudio created');
+
+        // Test 2: HTML5 track A starts; track B queued; emit Audio error after start -> B starts once
+        Stage2MockHtmlAudio.playCalls = [];
+        Stage2MockHtmlAudio.nextDurationSec = 180;
+        Stage2MockHtmlAudio.nextReadyState = 1;
+        const hA = makeRemoteItem('s2_h_a', 'HTML5 A', 'https://cdn.example.com/h5/a.mp3', 180);
+        const hB = makeRemoteItem('s2_h_b', 'HTML5 B', 'https://cdn.example.com/h5/b.mp3', 180);
+        await s2HtmlEngine.enqueueAndPlayItem(hA);
+        await s2HtmlEngine.enqueueAndPlayItem(hB);
+        assertEqual(s2HtmlEngine.getState().currentTrack?.id, 's2_h_a', '15g1: HTML5 A playing');
+
+        htmlAudio.error = { code: 3 };
+        htmlAudio.emit('error');
+        // Duplicate error callback
+        htmlAudio.emit('error');
+        await s2Clock.flushMicrotasks();
+        assertEqual(s2HtmlEngine.getState().currentTrack?.id, 's2_h_b', '15g2: HTML5 post-start error advances A -> B once');
+        assertEqual(s2HtmlEngine.getState().queue.length, 0, '15g3: duplicate HTML5 error did not double-advance');
+        assertEqual(
+          Stage2MockHtmlAudio.playCalls.filter((u) => u === 'https://cdn.example.com/h5/b.mp3').length,
+          1,
+          '15g4: HTML5 B play() called once'
+        );
+
+        // Test 10: HTML5 remote track with known actual duration < 45s rejected BEFORE audio.play()
+        await s2HtmlEngine.stop();
+        Stage2MockHtmlAudio.playCalls = [];
+        Stage2MockHtmlAudio.nextDurationSec = 29;
+        Stage2MockHtmlAudio.nextReadyState = 1;
+        const hShort = makeRemoteItem('s2_h_short', 'Short 29s HTML5', 'https://cdn.example.com/h5/short29.mp3', 180);
+        const hShortRes = await s2HtmlEngine.playItem(hShort);
+        assertEqual(hShortRes, false, '15g5: HTML5 remote actual duration 29s rejected');
+        assertEqual(Stage2MockHtmlAudio.playCalls.length, 0, '15g6: audio.play() NOT called for <45s remote track');
+
+        // Also test async metadata arrival via loadedmetadata (<45s rejected before play)
+        Stage2MockHtmlAudio.nextDurationSec = NaN;
+        Stage2MockHtmlAudio.nextReadyState = 0;
+        const hAsyncShort = makeRemoteItem('s2_h_ashort', 'Async Short 40s', 'https://cdn.example.com/h5/ashort40.mp3', 180);
+        const asyncShortPromise = s2HtmlEngine.playItem(hAsyncShort);
+        await s2Clock.flushMicrotasks();
+        htmlAudio.duration = 40;
+        htmlAudio.readyState = 1;
+        htmlAudio.emit('loadedmetadata');
+        const asyncShortRes = await asyncShortPromise;
+        assertEqual(asyncShortRes, false, '15g7: HTML5 async loadedmetadata <45s rejected');
+        assertEqual(Stage2MockHtmlAudio.playCalls.length, 0, '15g8: audio.play() NOT called when async loadedmetadata <45s');
+        assertEqual(htmlAudio.listenerCount('loadedmetadata'), 0, '15g9: metadata listeners cleaned up');
+
+        // Test 11: HTML5 remote track with actual duration >= 45s allowed
+        Stage2MockHtmlAudio.nextDurationSec = 45;
+        Stage2MockHtmlAudio.nextReadyState = 1;
+        const hExact45 = makeRemoteItem('s2_h_45', 'Exact 45s HTML5', 'https://cdn.example.com/h5/exact45.mp3', 180);
+        const h45Res = await s2HtmlEngine.playItem(hExact45);
+        assertEqual(h45Res, true, '15g10: HTML5 remote actual duration 45s allowed');
+        assertEqual(Stage2MockHtmlAudio.playCalls.length, 1, '15g11: audio.play() called for 45s track');
+
+        // Later durationchange revealing <45s stops source & fails through guarded failure path
+        const hAfterShort = makeRemoteItem('s2_h_after_short', 'Recovered Next', 'https://cdn.example.com/h5/rec_next.mp3', 180);
+        await s2HtmlEngine.enqueueAndPlayItem(hAfterShort);
+        Stage2MockHtmlAudio.nextDurationSec = 180;
+        htmlAudio.duration = 25;
+        htmlAudio.emit('durationchange');
+        await s2Clock.flushMicrotasks();
+        assertEqual(s2HtmlEngine.getState().currentTrack?.id, 's2_h_after_short', '15g12: late durationchange <45s fails & advances to next');
+
+        // Test 12 (HTML5): Unknown actual duration after bounded metadata wait preserves provider-metadata fallback & reports unavailable
+        await s2HtmlEngine.stop();
+        Stage2MockHtmlAudio.playCalls = [];
+        Stage2MockHtmlAudio.nextDurationSec = NaN;
+        Stage2MockHtmlAudio.nextReadyState = 0;
+        const hUnkDur = makeRemoteItem('s2_h_unk', 'Unknown HTML5 Duration', 'https://cdn.example.com/h5/unk.mp3', 215);
+        const unkPromise = s2HtmlEngine.playItem(hUnkDur);
+        await s2Clock.flushMicrotasks();
+        await s2Clock.advanceBy(HTML5_METADATA_WAIT_TIMEOUT_MS + 10);
+        const hUnkRes = await unkPromise;
+        assertEqual(hUnkRes, true, '15g13: HTML5 bounded metadata timeout falls back to valid provider metadata');
+        assertEqual(s2HtmlEngine.getState().durationSec, 215, '15g14: provider metadata duration 215s preserved');
+        assert(
+          s2HtmlEngine.getState().recentAnnouncements.some((a) => a.includes('Durasi aktual')),
+          '15g15: announces that actual browser duration was unavailable'
+        );
+        assertEqual(htmlAudio.listenerCount('loadedmetadata'), 0, '15g16: timeout cleans up metadata listener');
+
+        // Test 13 (HTML5): Authorized local asset retains exemption even when duration is 12s (<45s)
+        Stage2MockHtmlAudio.nextDurationSec = 12;
+        Stage2MockHtmlAudio.nextReadyState = 1;
+        const hLocalShort = makeLocalItem('s2_h_loc_12', 'Local 12s Clip', 'local_clip_12', 12);
+        const hLocRes = await s2HtmlEngine.playItem(hLocalShort);
+        assertEqual(hLocRes, true, '15g17: HTML5 authorized local 12s asset exempted from 45s remote minimum');
+
+        // Test 19: HTML5 waiting/stalled followed by playing (and advancing timeupdate) recovers without advancing queue
+        Stage2MockHtmlAudio.nextDurationSec = 180;
+        Stage2MockHtmlAudio.nextReadyState = 1;
+        const hStallTest = makeRemoteItem('s2_h_stall', 'HTML5 Recoverable', 'https://cdn.example.com/h5/rec.mp3', 180);
+        const hStallNext = makeRemoteItem('s2_h_stall_next', 'HTML5 Queued Next', 'https://cdn.example.com/h5/rec2.mp3', 180);
+        await s2HtmlEngine.stop();
+        await s2HtmlEngine.enqueueAndPlayItem(hStallTest);
+        await s2HtmlEngine.enqueueAndPlayItem(hStallNext);
+
+        htmlAudio.emit('waiting');
+        assertEqual(s2HtmlEngine.getState().playbackStatus, 'buffering', '15h1: waiting sets buffering');
+        await s2Clock.advanceBy(10_000);
+        htmlAudio.emit('stalled');
+        await s2Clock.advanceBy(10_000);
+        assertEqual(s2HtmlEngine.getState().currentTrack?.id, 's2_h_stall', '15h2: waiting/stalled < 30s does not fail');
+        htmlAudio.currentTime = 4;
+        htmlAudio.emit('playing');
+        assertEqual(s2HtmlEngine.getState().playbackStatus, 'playing', '15h3: returning playing recovers from waiting/stalled');
+        assertEqual(s2HtmlEngine.getState().queue.length, 1, '15h4: recovery does not advance queue');
+
+        // Advance timeupdate resets stall timer cleanly
+        await s2Clock.advanceBy(10_000);
+        htmlAudio.currentTime = 14;
+        htmlAudio.emit('timeupdate');
+        await s2Clock.advanceBy(10_000);
+        assertEqual(s2HtmlEngine.getState().currentTrack?.id, 's2_h_stall', '15h5: advancing timeupdate prevents 15s stall timeout');
+
+        // Test 20: HTML5 buffering timeout (30s) advances once
+        htmlAudio.emit('stalled');
+        await s2Clock.advanceBy(PLAYBACK_BUFFERING_TIMEOUT_MS + 1000);
+        assertEqual(s2HtmlEngine.getState().currentTrack?.id, 's2_h_stall_next', '15h6: HTML5 buffering timeout >30s advances once');
+        assertEqual(s2HtmlEngine.getState().queue.length, 0, '15h7: queue advanced once on HTML5 buffering timeout');
+
+        // Test 22 (HTML5): pause disables watchdog; resume restarts watchdog
+        const hResumeNext = makeRemoteItem('s2_h_res_next', 'After HTML5 Resume', 'https://cdn.example.com/h5/res2.mp3', 180);
+        await s2HtmlEngine.enqueueAndPlayItem(hResumeNext);
+        await s2HtmlEngine.pause();
+        await s2Clock.advanceBy(60_000);
+        assertEqual(s2HtmlEngine.getState().currentTrack?.id, 's2_h_stall_next', '15h8: HTML5 pause stops watchdog');
+        await s2HtmlEngine.resume();
+        assertEqual(s2HtmlEngine.getState().playbackStatus, 'playing', '15h9: HTML5 resume restarts playback');
+        await s2Clock.advanceBy(PLAYBACK_STALL_THRESHOLD_MS + 1000);
+        assertEqual(s2HtmlEngine.getState().currentTrack?.id, 's2_h_res_next', '15h10: resumed HTML5 watchdog fires on subsequent stall');
+
+        // Test 23 & 24: Session reset, stop, and track change clean up all old watchdogs; stale watchdog cannot affect newer track
+        const hTrackNew = makeRemoteItem('s2_h_new', 'New Track', 'https://cdn.example.com/h5/new.mp3', 180);
+        await s2HtmlEngine.playItem(hTrackNew);
+        await s2HtmlEngine.stop();
+        assertEqual(s2Clock.activeTimerCount(), 0, '15i1: stop() cleans up all watchdog timers');
+
+        await s2HtmlEngine.playItem(hTrackNew);
+        s2HtmlEngine.handleLiveTransportStatus({
+          state: 'disconnected',
+          roomId: 'room_s2_html5',
+          username: 'host_html5',
+          timestampMs: s2Clock.now(),
+        });
+        assertEqual(s2Clock.activeTimerCount(), 0, '15i2: session reset cleans up all watchdog timers');
+
+        // Test 24: Stale private watchdog callback rejected on track/generation mismatch
+        s2HtmlEngine.handleLiveTransportStatus({
+          state: 'connected_direct',
+          roomStatus: 'live',
+          roomId: 'room_s2_html5',
+          username: 'host_html5',
+          timestampMs: s2Clock.now(),
+        });
+        const hCurrent = makeRemoteItem('s2_h_curr', 'Current Track', 'https://cdn.example.com/h5/curr.mp3', 180);
+        const hQueuedGuard = makeRemoteItem('s2_h_guard', 'Should Stay Queued', 'https://cdn.example.com/h5/guard.mp3', 180);
+        await s2HtmlEngine.playItem(hCurrent);
+        await s2HtmlEngine.enqueueAndPlayItem(hQueuedGuard);
+        const internal = s2HtmlEngine as unknown as {
+          handleActivePlaybackFailure: (p: {
+            trackId: string;
+            playbackGeneration: number;
+            sessionGeneration: number;
+            errorMessage: string;
+          }) => Promise<void>;
+          playbackGeneration: number;
+          sessionGeneration: number;
+        };
+        await internal.handleActivePlaybackFailure({
+          trackId: 's2_h_curr',
+          playbackGeneration: internal.playbackGeneration - 1,
+          sessionGeneration: internal.sessionGeneration,
+          errorMessage: 'Stale watchdog callback',
+        });
+        assertEqual(s2HtmlEngine.getState().currentTrack?.id, 's2_h_curr', '15i3: stale playbackGeneration watchdog cannot stop current track');
+        assertEqual(s2HtmlEngine.getState().queue.length, 1, '15i4: stale watchdog does not advance queue');
+      } finally {
+        s2HtmlEngine.destroy();
+        URL.createObjectURL = origCreateObjUrl;
+        URL.revokeObjectURL = origRevokeObjUrl;
+        (globalThis as { Audio?: unknown }).Audio = MockHtmlAudio;
+      }
+    } finally {
+      s2Clock.restore();
+    }
+
+    // 15d. Android NativeMusicPlayer & NativeAudioPlugin contract verification
+    const nativeMusicPlayerJava = readFileSync(
+      join(process.cwd(), 'android/app/src/main/java/com/syntxrr/streamtools/NativeMusicPlayer.java'),
+      'utf8'
+    );
+    const nativeAudioPluginJava = readFileSync(
+      join(process.cwd(), 'android/app/src/main/java/com/syntxrr/streamtools/NativeAudioPlugin.java'),
+      'utf8'
+    );
+    assert(
+      nativeMusicPlayerJava.includes('MediaPlayer.MEDIA_INFO_BUFFERING_START') &&
+        nativeMusicPlayerJava.includes('MediaPlayer.MEDIA_INFO_BUFFERING_END') &&
+        nativeMusicPlayerJava.includes('shouldRejectForMinimumDuration') &&
+        nativeMusicPlayerJava.includes('sanitizeMinimumDurationMs'),
+      '15j1: NativeMusicPlayer.java enforces pre-start minimum duration and OnInfoListener buffering events'
+    );
+    assert(
+      nativeAudioPluginJava.includes('minimumDurationMs') &&
+        nativeAudioPluginJava.includes('player.playBase64') &&
+        nativeAudioPluginJava.includes('player.playUri'),
+      '15j2: NativeAudioPlugin.java sanitizes and passes minimumDurationMs to both Base64 and URI playback paths'
+    );
+
     console.log(`songRequestComplete.test.ts: PASS (${assertions} assertions)`);
   } finally {
     globalThis.fetch = originalFetch;
@@ -2166,7 +3102,7 @@ async function runTests(): Promise<void> {
   }
 }
 
-void runTests().catch((err) => {
+await runTests().catch((err) => {
   console.error(err);
   process.exit(1);
 });

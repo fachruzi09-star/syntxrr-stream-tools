@@ -66,11 +66,21 @@ export interface TtsEventData {
 export type NativeMusicStatusValue =
   | 'idle'
   | 'preparing'
+  | 'buffering'
   | 'playing'
   | 'paused'
   | 'completed'
   | 'stopped'
   | 'error';
+
+export const MAX_MINIMUM_DURATION_MS = 3_600_000;
+
+export function sanitizeMinimumDurationMs(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  return Math.min(MAX_MINIMUM_DURATION_MS, Math.round(value));
+}
 
 export interface PlayMusicTrackOptions {
   trackId: string;
@@ -80,6 +90,7 @@ export interface PlayMusicTrackOptions {
   base64Audio?: string;
   mimeType?: string;
   volume?: number; // 0.0 - 1.0
+  minimumDurationMs?: number;
 }
 
 export interface PlayMusicTrackResult {
@@ -468,7 +479,11 @@ export async function playMusicTrack(options: PlayMusicTrackOptions): Promise<Pl
     };
   }
   try {
-    const res = await NativeAudio.playMusicTrack(options);
+    const sanitizedMinimumDurationMs = sanitizeMinimumDurationMs(options.minimumDurationMs);
+    const res = await NativeAudio.playMusicTrack({
+      ...options,
+      minimumDurationMs: sanitizedMinimumDurationMs,
+    });
     return {
       success: !!res?.success,
       trackId: res?.trackId ?? options.trackId,
