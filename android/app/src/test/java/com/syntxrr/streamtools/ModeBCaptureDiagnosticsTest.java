@@ -133,8 +133,9 @@ public final class ModeBCaptureDiagnosticsTest {
         diagnostics.recordVirtualDisplayCreated(7L, 720, 1280);
 
         AtomicBoolean stopping = new AtomicBoolean(false);
+        AtomicBoolean firstFrameDelivered = new AtomicBoolean(false);
 
-        // 1. FrameForwarder throws -> arrival is still recorded once, glFrameCallbackSubmitted remains false
+        // 1. FrameForwarder throws while not stopping -> arrival recorded once, glFrameCallbackSubmitted=false, exception propagates
         assertThrows(RuntimeException.class, () -> ModeBScreenCaptureVideoSource.dispatchSurfaceFrame(
                 null,
                 7L,
@@ -147,28 +148,41 @@ public final class ModeBCaptureDiagnosticsTest {
         assertEquals(1L, afterThrow.capturedFrameCount);
         assertEquals(1710000001000L, afterThrow.firstFrameArrivedAtMs);
         assertFalse(afterThrow.glFrameCallbackSubmitted);
+        assertFalse(firstFrameDelivered.get());
 
-        // 2. FrameForwarder returns false -> arrival increments once, glFrameCallbackSubmitted remains false
-        assertTrue(ModeBScreenCaptureVideoSource.dispatchSurfaceFrame(
+        // 2. FrameForwarder returns false -> arrival increments once, glFrameCallbackSubmitted=false, dispatch returns false & blocks readiness
+        boolean declinedDispatch = ModeBScreenCaptureVideoSource.dispatchSurfaceFrame(
                 null,
                 7L,
                 frame -> false,
                 diagnostics,
                 1710000001033L,
-                stopping));
+                stopping);
+        assertFalse(declinedDispatch);
+        assertFalse(ModeBScreenCaptureVideoSource.tryClaimFirstFrameDelivery(
+                declinedDispatch, false, true, 7L, 7L, firstFrameDelivered));
+        assertFalse(firstFrameDelivered.get());
         ModeBCaptureDiagnostics.Snapshot afterDeclined = diagnostics.snapshot();
         assertTrue(afterDeclined.surfaceFrameArrived);
         assertEquals(2L, afterDeclined.capturedFrameCount);
         assertFalse(afterDeclined.glFrameCallbackSubmitted);
 
-        // 3. FrameForwarder returns true -> capturedFrameCount increments once (not twice) and glFrameCallbackSubmitted becomes true
-        assertTrue(ModeBScreenCaptureVideoSource.dispatchSurfaceFrame(
+        // 3. Subsequent frame where FrameForwarder returns true -> count increments once, GL submitted=true, dispatch=true, readiness satisfied
+        boolean acceptedDispatch = ModeBScreenCaptureVideoSource.dispatchSurfaceFrame(
                 null,
                 7L,
                 frame -> true,
                 diagnostics,
                 1710000001066L,
-                stopping));
+                stopping);
+        assertTrue(acceptedDispatch);
+        assertTrue(ModeBScreenCaptureVideoSource.tryClaimFirstFrameDelivery(
+                acceptedDispatch, false, true, 7L, 7L, firstFrameDelivered));
+        assertTrue(firstFrameDelivered.get());
+        // Already delivered once -> second successful callback does not re-trigger first-frame delivery
+        assertFalse(ModeBScreenCaptureVideoSource.tryClaimFirstFrameDelivery(
+                true, false, true, 7L, 7L, firstFrameDelivered));
+
         ModeBCaptureDiagnostics.Snapshot afterSubmitted = diagnostics.snapshot();
         assertTrue(afterSubmitted.surfaceFrameArrived);
         assertEquals(3L, afterSubmitted.capturedFrameCount);
@@ -184,5 +198,17 @@ public final class ModeBCaptureDiagnosticsTest {
         diagnostics.recordSurfaceFrameArrived(7L, 1710000001100L);
         diagnostics.recordGlFrameCallbackSubmitted(7L);
         assertEquals(4L, diagnostics.snapshot().capturedFrameCount);
+
+        // 5. FrameForwarder throws while stopping -> arrival still recorded once, exception suppressed, dispatch returns false
+        stopping.set(true);
+        boolean stoppingDispatch = ModeBScreenCaptureVideoSource.dispatchSurfaceFrame(
+                null,
+                7L,
+                frame -> { throw new RuntimeException("gl_stopping"); },
+                diagnostics,
+                1710000001133L,
+                stopping);
+        assertFalse(stoppingDispatch);
+        assertEquals(5L, diagnostics.snapshot().capturedFrameCount);
     }
 }

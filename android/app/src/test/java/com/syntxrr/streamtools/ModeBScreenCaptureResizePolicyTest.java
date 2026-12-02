@@ -7,6 +7,8 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
 import org.junit.Test;
 
 public final class ModeBScreenCaptureResizePolicyTest {
@@ -317,6 +319,40 @@ public final class ModeBScreenCaptureResizePolicyTest {
         assertEquals(576, coordinator.getAppliedDisplayHeight());
         assertEquals(1, diagnostics.snapshot().resizedCount);
         assertEquals(1280, diagnostics.snapshot().capturedWidth);
+    }
+
+    @Test
+    public void directFirstFrameReadinessBlocksDeclinedGlAndIsolatesProjectionGenerations() {
+        ModeBCaptureDiagnostics diagnostics = new ModeBCaptureDiagnostics();
+        diagnostics.recordPermissionAndEngine(
+                true, 2L, ModeBCaptureEnginePolicy.Engine.DIRECT_SCREEN_SOURCE, true);
+        diagnostics.recordVirtualDisplayCreated(2L, 720, 1280);
+
+        AtomicBoolean stopping = new AtomicBoolean(false);
+        AtomicBoolean firstFrameDelivered = new AtomicBoolean(false);
+
+        // Frame arrived while GL forwarder returned false -> must NOT mark firstFrameDelivered
+        boolean firstAttempt = ModeBScreenCaptureVideoSource.dispatchSurfaceFrame(
+                null, 2L, frame -> false, diagnostics, 1710000002000L, stopping);
+        assertFalse(firstAttempt);
+        assertFalse(ModeBScreenCaptureVideoSource.tryClaimFirstFrameDelivery(
+                firstAttempt, false, true, 2L, 2L, firstFrameDelivered));
+        assertFalse(firstFrameDelivered.get());
+
+        // Old generation (1L) cannot satisfy readiness for current generation (2L)
+        assertFalse(ModeBScreenCaptureVideoSource.tryClaimFirstFrameDelivery(
+                true, false, true, 1L, 2L, firstFrameDelivered));
+        assertFalse(firstFrameDelivered.get());
+
+        // Subsequent valid frame on current generation (2L) satisfies readiness cleanly
+        boolean recoveredAttempt = ModeBScreenCaptureVideoSource.dispatchSurfaceFrame(
+                null, 2L, frame -> true, diagnostics, 1710000002033L, stopping);
+        assertTrue(recoveredAttempt);
+        assertTrue(ModeBScreenCaptureVideoSource.tryClaimFirstFrameDelivery(
+                recoveredAttempt, false, true, 2L, 2L, firstFrameDelivered));
+        assertTrue(firstFrameDelivered.get());
+        assertTrue(diagnostics.snapshot().glFrameCallbackSubmitted);
+        assertEquals(2L, diagnostics.snapshot().capturedFrameCount);
     }
 }
 

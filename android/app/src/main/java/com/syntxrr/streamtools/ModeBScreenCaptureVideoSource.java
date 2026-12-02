@@ -228,22 +228,26 @@ final class ModeBScreenCaptureVideoSource extends VideoSource {
                         callbackGeneration, projectionGeneration)) return;
             }
 
-            if (!dispatchSurfaceFrame(
+            boolean dispatched = dispatchSurfaceFrame(
                     frame,
                     callbackGeneration,
                     frameForwarder,
                     captureDiagnostics,
                     System.currentTimeMillis(),
-                    stopping)) {
+                    stopping);
+            if (!dispatched) {
                 return;
             }
 
             final boolean deliverFirstFrame;
             synchronized (lock) {
-                deliverFirstFrame = ModeBProjectionFramePolicy.shouldAcceptFrame(
-                        stopping.get(), mediaProjection != null && virtualDisplay != null,
-                        callbackGeneration, projectionGeneration)
-                        && firstFrameDelivered.compareAndSet(false, true);
+                deliverFirstFrame = tryClaimFirstFrameDelivery(
+                        true,
+                        stopping.get(),
+                        mediaProjection != null && virtualDisplay != null,
+                        callbackGeneration,
+                        projectionGeneration,
+                        firstFrameDelivered);
             }
             if (deliverFirstFrame && firstFrameCallback != null) {
                 firstFrameCallback.onFirstFrame(callbackGeneration);
@@ -251,6 +255,19 @@ final class ModeBScreenCaptureVideoSource extends VideoSource {
         } finally {
             frameCallbackGate.exit();
         }
+    }
+
+    static boolean tryClaimFirstFrameDelivery(boolean dispatched,
+                                              boolean stopping,
+                                              boolean projectionAttached,
+                                              long callbackGeneration,
+                                              long currentGeneration,
+                                              AtomicBoolean firstFrameDeliveredFlag) {
+        return dispatched
+                && ModeBProjectionFramePolicy.shouldAcceptFrame(
+                        stopping, projectionAttached, callbackGeneration, currentGeneration)
+                && firstFrameDeliveredFlag != null
+                && firstFrameDeliveredFlag.compareAndSet(false, true);
     }
 
     static boolean dispatchSurfaceFrame(SurfaceTexture frame,
@@ -264,7 +281,10 @@ final class ModeBScreenCaptureVideoSource extends VideoSource {
         }
         try {
             boolean glCallbackSubmitted = frameForwarder != null && frameForwarder.onFrameAvailable(frame);
-            if (glCallbackSubmitted && diagnostics != null) {
+            if (!glCallbackSubmitted) {
+                return false;
+            }
+            if (diagnostics != null) {
                 diagnostics.recordGlFrameCallbackSubmitted(callbackGeneration);
             }
             return true;
