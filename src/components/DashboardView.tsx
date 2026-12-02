@@ -27,14 +27,10 @@ import {
   Radio,
   Layers,
   ShieldAlert,
-  CheckCircle2,
   AlertTriangle,
   Play,
   Square,
-  ExternalLink,
   Sliders,
-  Eye,
-  EyeOff,
   Loader2,
   Smartphone,
   Link2,
@@ -46,15 +42,9 @@ import {
 } from 'lucide-react';
 import {
   isNativeAndroid,
-  checkOverlayPermission,
-  requestOverlayPermission,
-  checkNotificationPermission,
-  checkMicPermission,
-  showFloatingHud,
-  hideFloatingHud,
-  isFloatingHudVisible,
   onFloatingHudClick,
 } from '../services/nativeCompanionBridge';
+import type { PermissionSnapshot } from '../services/permissionLifecycle';
 
 interface DashboardViewProps {
   settings: AppSettings;
@@ -67,6 +57,12 @@ interface DashboardViewProps {
   modeBStatus?: ModeBStreamSnapshot;
   isModeBActionPending?: boolean;
   modeBNotificationWarning?: string | null;
+  isHudVisible?: boolean;
+  isStartGatePending?: boolean;
+  permissionGateNotice?: string | null;
+  permissionSnapshot?: PermissionSnapshot | null;
+  onRefreshPermissionSnapshot?: () => Promise<PermissionSnapshot>;
+  onOpenPermissionSetup?: () => void;
   onStartModeBStream?: () => Promise<void> | void;
   onStopModeBStream?: () => Promise<void> | void;
   onRequestModeBReshare?: () => Promise<void> | void;
@@ -161,6 +157,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   modeBStatus = DEFAULT_MODE_B_STATUS,
   isModeBActionPending = false,
   modeBNotificationWarning = null,
+  isHudVisible = false,
+  isStartGatePending = false,
+  permissionGateNotice = null,
+  permissionSnapshot = null,
+  onRefreshPermissionSnapshot,
+  onOpenPermissionSetup,
   onStartModeBStream,
   onStopModeBStream,
   onRequestModeBReshare,
@@ -190,72 +192,42 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [startSessionDialog, setStartSessionDialog] = useState<'unlinked' | 'linked' | null>(null);
   const [isSessionActionPending, setIsSessionActionPending] = useState(false);
   const [sessionValidationError, setSessionValidationError] = useState<string | null>(null);
-
-  // Native Floating HUD State (Mode A)
-  const [isHudVisible, setIsHudVisible] = useState(false);
-  const [isOverlayGranted, setIsOverlayGranted] = useState(false);
-  const [overlayChecked, setOverlayChecked] = useState(false);
-  const [isHudActionPending, setIsHudActionPending] = useState(false);
-  const [hudFeedback, setHudFeedback] = useState<{
-    type: 'success' | 'error' | 'info';
-    message: string;
-  } | null>(null);
   const [lastHudClickTime, setLastHudClickTime] = useState<string | null>(null);
-
-  // Real Android Device Permission Readiness State
-  const [notifPermission, setNotifPermission] = useState<CheckedPermissionState>('unchecked');
-  const [micPermission, setMicPermission] = useState<CheckedPermissionState>('unchecked');
   const [isReadinessChecking, setIsReadinessChecking] = useState(false);
 
-  const refreshHudStatus = useCallback(async () => {
-    try {
-      const [hudRes, overlayRes] = await Promise.all([
-        isFloatingHudVisible(),
-        checkOverlayPermission(),
-      ]);
-      setIsHudVisible(!!hudRes?.isVisible);
-      setIsOverlayGranted(!!overlayRes?.granted);
-      setOverlayChecked(true);
-    } catch (err) {
-      console.warn('Gagal membaca status HUD:', err);
-    }
-  }, []);
+  const overlayChecked = permissionSnapshot !== null;
+  const isOverlayGranted = permissionSnapshot?.overlay === 'granted';
+  const notifPermission: CheckedPermissionState =
+    permissionSnapshot === null
+      ? 'unchecked'
+      : permissionSnapshot.notifications === 'web_only'
+      ? 'web_only'
+      : permissionSnapshot.notifications === 'granted'
+      ? 'granted'
+      : 'denied';
+  const micPermission: CheckedPermissionState =
+    permissionSnapshot === null
+      ? 'unchecked'
+      : permissionSnapshot.microphone === 'web_only'
+      ? 'web_only'
+      : permissionSnapshot.microphone === 'granted'
+      ? 'granted'
+      : 'denied';
 
   const handleRunReadinessCheck = useCallback(async () => {
+    if (!onRefreshPermissionSnapshot) return;
     setIsReadinessChecking(true);
     try {
-      if (!isNativeAndroid()) {
-        setOverlayChecked(true);
-        setIsOverlayGranted(false);
-        setNotifPermission('web_only');
-        setMicPermission('web_only');
-        return;
-      }
-
-      const [overlayRes, notifRes, micRes, hudRes] = await Promise.all([
-        checkOverlayPermission(),
-        checkNotificationPermission(),
-        checkMicPermission(),
-        isFloatingHudVisible(),
-      ]);
-      setOverlayChecked(true);
-      setIsOverlayGranted(!!overlayRes?.granted);
-      setNotifPermission(notifRes?.granted ? 'granted' : 'denied');
-      setMicPermission(micRes?.granted ? 'granted' : 'denied');
-      setIsHudVisible(!!hudRes?.isVisible);
+      await onRefreshPermissionSnapshot();
     } catch (err) {
       console.warn('Gagal memeriksa kesiapan izin perangkat:', err);
     } finally {
       setIsReadinessChecking(false);
     }
-  }, []);
+  }, [onRefreshPermissionSnapshot]);
 
   useEffect(() => {
     let isSubscribed = true;
-    if (isModeA) {
-      void refreshHudStatus();
-    }
-
     let listenerHandle: { remove?: () => Promise<void> | void } | null = null;
 
     async function setupClickListener() {
@@ -268,24 +240,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             second: '2-digit',
           });
           setLastHudClickTime(timeStr);
-          setHudFeedback({
-            type: 'info',
-            message: `Bubble HUD disentuh pada layar HP (${timeStr}).`,
-          });
-          window.setTimeout(() => {
-            if (isSubscribed) {
-              setHudFeedback(null);
-            }
-          }, 4000);
         });
       } catch (err) {
         console.warn('Error setting up HUD click listener:', err);
       }
     }
 
-    if (isModeA) {
-      void setupClickListener();
-    }
+    void setupClickListener();
 
     return () => {
       isSubscribed = false;
@@ -293,108 +254,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         void listenerHandle.remove();
       }
     };
-  }, [isModeA, refreshHudStatus]);
-
-  const handleShowHud = async () => {
-    setIsHudActionPending(true);
-    setHudFeedback(null);
-    try {
-      const permRes = await checkOverlayPermission();
-      setIsOverlayGranted(!!permRes.granted);
-      setOverlayChecked(true);
-
-      if (!permRes.granted && isNativeAndroid()) {
-        setHudFeedback({
-          type: 'error',
-          message:
-            'Izin Tampilkan di Atas Aplikasi Lain (SYSTEM_ALERT_WINDOW) belum aktif. Buka pengaturan izin overlay terlebih dahulu.',
-        });
-        setIsHudActionPending(false);
-        return;
-      }
-
-      const res = await showFloatingHud({
-        sizeDp: settings.hudButtonSize ?? 48,
-        opacity: settings.hudOpacity ?? 92,
-        position: settings.hudPosition === 'left' ? 'left' : 'right',
-      });
-      if (res.success || res.isVisible) {
-        setIsHudVisible(true);
-        setHudFeedback({
-          type: 'success',
-          message: res.message || 'Floating HUD berhasil ditampilkan di atas layar.',
-        });
-      } else {
-        setHudFeedback({
-          type: 'error',
-          message: res.message || 'Gagal menampilkan Floating HUD.',
-        });
-      }
-    } catch (err: unknown) {
-      setHudFeedback({
-        type: 'error',
-        message:
-          err instanceof Error
-            ? err.message
-            : 'Terjadi kesalahan saat memanggil Floating HUD.',
-      });
-    } finally {
-      setIsHudActionPending(false);
-    }
-  };
-
-  const handleHideHud = async () => {
-    setIsHudActionPending(true);
-    setHudFeedback(null);
-    try {
-      const res = await hideFloatingHud();
-      setIsHudVisible(false);
-      setHudFeedback({
-        type: 'success',
-        message: res.message || 'Floating HUD telah disembunyikan.',
-      });
-    } catch (err: unknown) {
-      setHudFeedback({
-        type: 'error',
-        message:
-          err instanceof Error ? err.message : 'Gagal menyembunyikan Floating HUD.',
-      });
-    } finally {
-      setIsHudActionPending(false);
-    }
-  };
-
-  const handleRequestOverlay = async () => {
-    try {
-      setHudFeedback({
-        type: 'info',
-        message: 'Membuka pengaturan izin sistem Android...',
-      });
-      const res = await requestOverlayPermission();
-      if (res.openedSettings) {
-        setHudFeedback({
-          type: 'info',
-          message:
-            'Aktifkan toggle "Izinkan ditampilkan di atas aplikasi lain", lalu kembali ke SYNTXRR STREAM.',
-        });
-      } else if (res.message) {
-        setHudFeedback({
-          type: 'info',
-          message: res.message,
-        });
-      }
-    } catch (err: unknown) {
-      setHudFeedback({
-        type: 'error',
-        message:
-          err instanceof Error
-            ? err.message
-            : 'Gagal membuka halaman pengaturan izin.',
-      });
-    }
-  };
+  }, []);
 
   const handlePressStartSession = () => {
+    if (isSessionActionPending || isStartGatePending) return;
     setSessionValidationError(null);
     if (hasValidTargetUsername) {
       setStartSessionDialog('linked');
@@ -415,7 +278,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     setIsSessionActionPending(true);
     try {
       await onStartModeAWithConnection?.();
-      await refreshHudStatus();
     } finally {
       setIsSessionActionPending(false);
     }
@@ -427,7 +289,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     setIsSessionActionPending(true);
     try {
       await onStartModeAWithoutConnection?.();
-      await refreshHudStatus();
     } finally {
       setIsSessionActionPending(false);
     }
@@ -437,7 +298,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     setIsSessionActionPending(true);
     try {
       await onStopModeASession?.();
-      await refreshHudStatus();
     } finally {
       setIsSessionActionPending(false);
     }
@@ -529,6 +389,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     actionLabel?: string;
     onAction?: () => void;
   } | null = (() => {
+    if (permissionGateNotice) {
+      return {
+        severity: 'warn',
+        title: isEnglish ? 'LIVE Permission Gate' : 'Gerbang Izin Mulai LIVE',
+        detail: permissionGateNotice,
+        actionLabel: onOpenPermissionSetup
+          ? isEnglish
+            ? 'Review Permissions'
+            : 'Tinjau Izin'
+          : undefined,
+        onAction: onOpenPermissionSetup,
+      };
+    }
+
     if (isModeA) {
       if (sessionValidationError) {
         return {
@@ -546,15 +420,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           detail: tiktokStatus.message || 'Gagal menyambung ke room LIVE TikTok.',
           actionLabel: isEnglish ? 'Check Connection' : 'Periksa Koneksi',
           onAction: () => onOpenTikTokConnection?.(),
-        };
-      }
-      if (isNative && overlayChecked && !isOverlayGranted) {
-        return {
-          severity: 'warn',
-          title: t('dash.overlayWarningTitle'),
-          detail: t('dash.overlayWarningDesc'),
-          actionLabel: t('dash.openOverlayPerm'),
-          onAction: () => void handleRequestOverlay(),
         };
       }
       if (modeASessionMode === 'without_live_connection') {
@@ -667,7 +532,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   }> = [
     {
       id: 'overlay',
-      label: 'Overlay (Mode A)',
+      label: isEnglish ? 'Overlay (Mode A & B)' : 'Overlay (Mode A & B)',
       value: !isNative
         ? isEnglish
           ? 'APK only'
@@ -681,8 +546,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           ? 'Granted'
           : 'Diizinkan'
         : isEnglish
-        ? 'Not granted'
-        : 'Belum aktif',
+        ? 'Requires Settings'
+        : 'Perlu Setelan',
       tone: !isNative
         ? 'neutral'
         : !overlayChecked
@@ -1075,23 +940,29 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   {!isModeASessionActive ? (
                     <button
                       type="button"
-                      disabled={isSessionActionPending}
+                      disabled={isSessionActionPending || isStartGatePending}
                       onClick={handlePressStartSession}
                       className="btn-press min-h-[44px] px-5 py-2.5 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] text-[var(--app-accent-ink)] text-xs font-bold inline-flex items-center justify-center gap-2 disabled:opacity-50"
                     >
-                      {isSessionActionPending ? (
+                      {isSessionActionPending || isStartGatePending ? (
                         <Loader2 className="w-4 h-4 animate-spin shrink-0" />
                       ) : (
                         <Play className="w-4 h-4 shrink-0" />
                       )}
                       <span>
-                        {isEnglish ? 'Start Companion Session' : 'Mulai Sesi Companion'}
+                        {isStartGatePending
+                          ? isEnglish
+                            ? 'Checking Permissions…'
+                            : 'Memeriksa Izin…'
+                          : isEnglish
+                          ? 'Start Companion Session'
+                          : 'Mulai Sesi Companion'}
                       </span>
                     </button>
                   ) : (
                     <button
                       type="button"
-                      disabled={isSessionActionPending}
+                      disabled={isSessionActionPending || isStartGatePending}
                       onClick={() => void handleStopSession()}
                       className="btn-press min-h-[44px] px-5 py-2.5 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-2 disabled:opacity-50"
                       style={{
@@ -1402,161 +1273,139 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </button>
           </section>
 
-          {/* Docked Mode Utility Panel (Floating HUD for Mode A / Audio Source for Mode B) */}
-          {isModeA ? (
-            <section className="rounded-2xl bg-[var(--app-surface)] border border-[var(--app-border)] p-3.5 sm:p-4 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Layers className="w-4 h-4 text-[var(--app-accent-text)] shrink-0" />
-                  <h3 className="font-display text-sm font-bold text-[var(--app-text)] truncate">
-                    {t('dash.hudTitle')}
-                  </h3>
-                </div>
-                <span
-                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg border text-[11px] font-semibold shrink-0"
-                  style={
-                    isHudVisible
-                      ? {
-                          color: 'var(--app-ok)',
-                          backgroundColor: 'var(--app-ok-soft)',
-                          borderColor: 'color-mix(in srgb, var(--app-ok) 36%, transparent)',
-                        }
-                      : {
-                          color: 'var(--app-text-muted)',
-                          backgroundColor: 'var(--app-surface-muted)',
-                          borderColor: 'var(--app-border)',
-                        }
-                  }
-                >
+          {/* Automatic Floating HUD Lifecycle Card (Mode A & Mode B) */}
+          {(() => {
+            const hudDisabledInSettings = settings.hudEnabled === false;
+            const hudModeBBadge =
+              modeBStatus.status === 'reshare_waiting' || modeBStatus.status === 'resharing'
+                ? isEnglish
+                  ? 'Active · Waiting Reshare'
+                  : 'Aktif · Menunggu Reshare'
+                : modeBStatus.status === 'host_wait'
+                ? isEnglish
+                  ? 'Active · Host Wait Screen'
+                  : 'Aktif · Layar Tunggu Host'
+                : modeBStatus.status === 'connecting' || modeBStatus.status === 'starting'
+                ? isEnglish
+                  ? 'Active · Reconnecting RTMP'
+                  : 'Aktif · Menyambung RTMP'
+                : isHudVisible
+                ? isEnglish
+                  ? 'Active on Screen'
+                  : 'HUD Aktif di Layar'
+                : isEnglish
+                ? 'Auto-Starts on LIVE'
+                : 'Otomatis Saat LIVE';
+
+            const hudStatusLabel = hudDisabledInSettings
+              ? isEnglish
+                ? 'Disabled in Settings'
+                : 'Nonaktif di Pengaturan'
+              : isStartGatePending
+              ? isEnglish
+                ? 'Checking Permissions…'
+                : 'Memeriksa Izin…'
+              : isModeA
+              ? isHudVisible
+                ? t('dash.hudActive')
+                : isEnglish
+                ? 'Auto-Starts on LIVE'
+                : 'Otomatis Saat LIVE'
+              : isModeBBusy || isHudVisible
+              ? hudModeBBadge
+              : isEnglish
+              ? 'Auto-Starts on LIVE'
+              : 'Otomatis Saat LIVE';
+
+            const hudBadgeTone: SemanticTone = hudDisabledInSettings
+              ? 'off'
+              : isHudVisible || (!isModeA && isModeBBusy)
+              ? 'ok'
+              : isStartGatePending
+              ? 'warn'
+              : 'off';
+            const hudBadgeStyle = getToneStyle(hudBadgeTone);
+
+            const hudLifecycleNote = hudDisabledInSettings
+              ? isEnglish
+                ? 'Floating HUD is turned off in Settings. Turn it back on in Settings > Floating HUD if you want automatic overlay controls during LIVE.'
+                : 'Floating HUD dimatikan di Pengaturan. Aktifkan lagi di Pengaturan > Floating HUD jika ingin kontrol overlay otomatis saat LIVE.'
+              : isModeA
+              ? isHudVisible
+                ? isEnglish
+                  ? 'Floating HUD started automatically with Mode A Companion and will hide when you stop the session.'
+                  : 'Floating HUD aktif otomatis bersama Mode A Companion dan akan bersembunyi saat sesi dihentikan.'
+                : isEnglish
+                ? 'Floating HUD starts automatically after Companion starts (Overlay permission verified at Start LIVE) and hides automatically when stopped.'
+                : 'Floating HUD muncul otomatis setelah Sesi Companion dimulai (izin Overlay diverifikasi saat Mulai) dan otomatis tutup saat berhenti.'
+              : isModeBBusy || isHudVisible
+              ? isEnglish
+                ? 'Floating HUD stays visible while Mode B is starting, live, waiting on host screen, reconnecting, or waiting for reshare, and hides when broadcast ends.'
+                : 'Floating HUD tetap aktif selama Mode B live, layar tunggu, reconnect, atau menunggu reshare, lalu otomatis tutup saat siaran berakhir.'
+              : isEnglish
+              ? 'Floating HUD starts automatically once native Mode B Go Live begins and hides automatically when broadcast ends.'
+              : 'Floating HUD muncul otomatis saat Go Live Mode B diterima Android dan otomatis bersembunyi ketika siaran berhenti.';
+
+            return (
+              <section className="rounded-2xl bg-[var(--app-surface)] border border-[var(--app-border)] p-3.5 sm:p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Layers className="w-4 h-4 text-[var(--app-accent-text)] shrink-0" />
+                    <h3 className="font-display text-sm font-bold text-[var(--app-text)] truncate">
+                      {isEnglish ? 'Automatic Floating HUD' : 'Floating HUD Otomatis'}
+                    </h3>
+                  </div>
                   <span
-                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg border text-[11px] font-semibold shrink-0"
                     style={{
-                      backgroundColor: isHudVisible
-                        ? 'var(--app-ok)'
-                        : 'var(--app-text-muted)',
+                      color: hudBadgeStyle.color,
+                      backgroundColor: hudBadgeStyle.backgroundColor,
+                      borderColor: hudBadgeStyle.borderColor,
                     }}
-                  />
-                  <span>{isHudVisible ? t('dash.hudActive') : t('dash.hudInactive')}</span>
-                </span>
-              </div>
-
-              <div className="grid grid-cols-3 gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handleShowHud()}
-                  disabled={isHudActionPending || isHudVisible}
-                  className={`btn-press min-h-[44px] px-2.5 sm:px-3.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-1.5 ${
-                    isHudVisible
-                      ? 'bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-[var(--app-text-muted)] cursor-not-allowed'
-                      : 'bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] text-[var(--app-accent-ink)]'
-                  }`}
-                >
-                  {isHudActionPending ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                  ) : (
-                    <Eye className="w-3.5 h-3.5 shrink-0" />
-                  )}
-                  <span className="truncate">{t('dash.showHud')}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => void handleHideHud()}
-                  disabled={isHudActionPending || !isHudVisible}
-                  className="btn-press min-h-[44px] px-2.5 sm:px-3.5 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1.5 disabled:cursor-not-allowed"
-                  style={
-                    !isHudVisible
-                      ? {
-                          backgroundColor: 'var(--app-surface-muted)',
-                          borderColor: 'var(--app-border)',
-                          color: 'var(--app-text-muted)',
-                        }
-                      : {
-                          backgroundColor: 'var(--app-error-soft)',
-                          borderColor: 'color-mix(in srgb, var(--app-error) 50%, transparent)',
-                          color: 'var(--app-error)',
-                        }
-                  }
-                >
-                  <EyeOff className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">{t('dash.hideHud')}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => void refreshHudStatus()}
-                  disabled={isHudActionPending}
-                  className="btn-press min-h-[44px] px-2.5 sm:px-3.5 rounded-xl bg-[var(--app-surface-muted)] hover:bg-[var(--app-surface-hover)] border border-[var(--app-border-strong)] text-xs font-semibold text-[var(--app-text)] inline-flex items-center justify-center gap-1.5"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5 text-[var(--app-text-muted)] shrink-0" />
-                  <span className="truncate">{t('dash.checkNativeStatus')}</span>
-                </button>
-              </div>
-
-              {!isOverlayGranted && isNative && (
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs pt-0.5">
-                  <span style={{ color: 'var(--app-warn)' }}>
-                    Izin SYSTEM_ALERT_WINDOW belum aktif untuk overlay di atas TikTok.
+                  >
+                    <span
+                      className="w-1.5 h-1.5 rounded-full shrink-0"
+                      style={{ backgroundColor: hudBadgeStyle.dotColor }}
+                    />
+                    <span>{hudStatusLabel}</span>
                   </span>
+                </div>
+
+                <p className="text-xs text-[var(--app-text-secondary)] leading-relaxed">
+                  {hudLifecycleNote}
+                </p>
+
+                <div className="pt-2 border-t border-[var(--app-border)] text-[11px] flex flex-wrap items-center justify-between gap-2 text-[var(--app-text-muted)]">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <Smartphone className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate font-mono-num">
+                      {lastHudClickTime
+                        ? `Sentuhan bubble terdeteksi (${lastHudClickTime})`
+                        : `${settings.hudButtonSize ?? 48}dp · ${settings.hudOpacity ?? 92}% · ${
+                            (settings.hudPosition ?? 'right') === 'left'
+                              ? isEnglish
+                                ? 'Left'
+                                : 'Kiri'
+                              : isEnglish
+                              ? 'Right'
+                              : 'Kanan'
+                          }`}
+                    </span>
+                  </div>
                   <button
                     type="button"
-                    onClick={() => void handleRequestOverlay()}
-                    className="btn-press min-h-[44px] px-2 text-xs font-semibold text-[var(--app-accent-text)] hover:underline inline-flex items-center gap-1"
+                    onClick={() => onNavigate('settings')}
+                    className="btn-press min-h-[36px] px-2.5 rounded-lg text-[11px] font-semibold text-[var(--app-accent-text)] hover:bg-[var(--app-accent-soft)] inline-flex items-center shrink-0"
                   >
-                    <span>{t('dash.openOverlayPerm')}</span>
-                    <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                    {isEnglish ? 'HUD Appearance' : 'Tampilan HUD'}
                   </button>
                 </div>
-              )}
+              </section>
+            );
+          })()}
 
-              {hudFeedback && (() => {
-                const fbStyle =
-                  hudFeedback.type === 'success'
-                    ? getToneStyle('ok')
-                    : hudFeedback.type === 'error'
-                    ? getToneStyle('error')
-                    : getToneStyle('neutral');
-                return (
-                  <div
-                    role="status"
-                    aria-live="polite"
-                    className="anim-pop-in p-2.5 rounded-xl border text-xs flex items-center gap-2"
-                    style={{
-                      backgroundColor: fbStyle.backgroundColor,
-                      borderColor: fbStyle.borderColor,
-                      color:
-                        hudFeedback.type === 'info'
-                          ? 'var(--app-text-secondary)'
-                          : fbStyle.color,
-                    }}
-                  >
-                    {hudFeedback.type === 'success' ? (
-                      <CheckCircle2 className="w-4 h-4 shrink-0" />
-                    ) : hudFeedback.type === 'error' ? (
-                      <AlertTriangle className="w-4 h-4 shrink-0" />
-                    ) : (
-                      <Smartphone className="w-4 h-4 shrink-0 text-[var(--app-accent-text)]" />
-                    )}
-                    <span className="flex-1 min-w-0 break-words">{hudFeedback.message}</span>
-                  </div>
-                );
-              })()}
-
-              <div className="pt-2 border-t border-[var(--app-border)] text-[11px] flex flex-wrap items-center justify-between gap-1.5 text-[var(--app-text-muted)]">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <Smartphone className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">
-                    {lastHudClickTime
-                      ? `Sentuhan bubble terdeteksi (${lastHudClickTime})`
-                      : 'Ketuk bubble di HP untuk uji respons native bridge'}
-                  </span>
-                </div>
-                {!isNative && (
-                  <span className="text-[10px]">Preview web · overlay native aktif di APK</span>
-                )}
-              </div>
-            </section>
-          ) : (
+          {/* Mode B Broadcast Audio Source Card */}
+          {!isModeA && (
             <section className="rounded-2xl bg-[var(--app-surface)] border border-[var(--app-border)] p-3.5 sm:p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="font-display text-sm font-bold text-[var(--app-text)] flex items-center gap-2">
@@ -1687,9 +1536,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
 
             <div className="pt-1 border-t border-[var(--app-border)] flex items-center justify-between gap-2">
-              <span className="text-[10px] text-[var(--app-text-muted)] truncate">
-                {isEnglish ? 'Verified runtime status only' : 'Status izin & runtime aktual'}
-              </span>
+              {onOpenPermissionSetup ? (
+                <button
+                  type="button"
+                  onClick={onOpenPermissionSetup}
+                  className="btn-press min-h-[44px] px-2 -ml-2 rounded-lg text-xs font-semibold text-[var(--app-text-secondary)] hover:bg-[var(--app-surface-hover)] inline-flex items-center shrink-0"
+                >
+                  {isEnglish ? 'Setup Wizard' : 'Panduan Izin'}
+                </button>
+              ) : (
+                <span className="text-[10px] text-[var(--app-text-muted)] truncate">
+                  {isEnglish ? 'Verified runtime status only' : 'Status izin & runtime aktual'}
+                </span>
+              )}
               <button
                 type="button"
                 onClick={() => onNavigate('settings')}

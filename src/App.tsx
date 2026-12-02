@@ -93,16 +93,13 @@ import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 import { StatusBar, Style } from '@capacitor/status-bar';
 import {
-  checkOverlayPermission,
   hideFloatingHud,
+  isFloatingHudVisible,
   onFloatingHudClick,
   onHudCommand,
   onHudPanelChanged,
   onHudResync,
   pushHudState,
-  showFloatingHud,
-  startCompanion,
-  stopCompanion,
   isCompanionRunning,
 } from './services/nativeCompanionBridge';
 import {
@@ -123,10 +120,21 @@ import {
   createModeBLifecycleCoordinator,
   executeOperatingModeSwitch,
   isModeBSessionActive,
-  prepareAndStartModeBStream,
-  stopModeBStreamAndWaitForCleanup,
   type ModeBLifecycleCoordinator,
 } from './services/modeBController';
+import {
+  checkAllPermissionsSnapshot,
+  createDefaultPermissionBridgeAdapter,
+  createLivePermissionAndHudCoordinator,
+  isCameraPermissionNeededForConfig,
+  markPermissionOnboardingCompleted,
+  runSequentialPermissionSetup,
+  shouldShowFirstLaunchPermissionSetup,
+  type LivePermissionAndHudCoordinator,
+  type OnboardingSetupStep,
+  type PermissionSnapshot,
+  type PermissionStatusKind,
+} from './services/permissionLifecycle';
 import type { HudChatTab, HudPanelId, HudStateModel } from './services/nativeCompanionBridge';
 import { FloatingHudPanel } from './components/FloatingHudPanel';
 import type { HudMixerKey } from './components/FloatingHudPanel';
@@ -259,9 +267,27 @@ export default function App() {
     DEFAULT_TIKTOK_ACCOUNT_STATE
   );
   const [modeASessionMode, setModeASessionMode] = useState<ModeASessionMode>('inactive');
+  const modeASessionModeRef = useRef<ModeASessionMode>('inactive');
   const [openTikTokSettingsNonce, setOpenTikTokSettingsNonce] = useState(0);
   const tiktokAccountRef = useRef<TikTokAccountState>(DEFAULT_TIKTOK_ACCOUNT_STATE);
   const settingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
+
+  // Unified Permission Gate + Automatic Floating HUD Lifecycle State
+  const permissionAdapterRef = useRef(createDefaultPermissionBridgeAdapter());
+  const liveLifecycleCoordinatorRef = useRef<LivePermissionAndHudCoordinator | null>(null);
+  if (!liveLifecycleCoordinatorRef.current) {
+    liveLifecycleCoordinatorRef.current = createLivePermissionAndHudCoordinator(
+      permissionAdapterRef.current,
+    );
+  }
+  const getLiveCoordinator = () => liveLifecycleCoordinatorRef.current!;
+  const [isHudVisible, setIsHudVisible] = useState(false);
+  const [isStartGatePending, setIsStartGatePending] = useState(false);
+  const [permissionGateNotice, setPermissionGateNotice] = useState<string | null>(null);
+  const [permissionSnapshot, setPermissionSnapshot] = useState<PermissionSnapshot | null>(null);
+  const [isPermissionOnboardingOpen, setIsPermissionOnboardingOpen] = useState(false);
+  const [onboardingBusyStep, setOnboardingBusyStep] = useState<OnboardingSetupStep | null>(null);
+  const [onboardingNotes, setOnboardingNotes] = useState<string[]>([]);
 
   // Mode B Standalone RTMP Encoder State (single source of truth synced with native streamState)
   const INITIAL_MODE_B_STATUS: ModeBStreamSnapshot = {
@@ -305,6 +331,10 @@ export default function App() {
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
+
+  useEffect(() => {
+    modeASessionModeRef.current = modeASessionMode;
+  }, [modeASessionMode]);
 
   // Music Center State (HTML5 local audio + Queue + Song Requests)
   const [songRequests, setSongRequests] = useState<SongRequest[]>(DEFAULT_SONG_REQUESTS);
@@ -491,6 +521,20 @@ export default function App() {
 
         // Apply saved theme immediately on startup
         applyTheme(savedSettings.theme || DEFAULT_APP_THEME);
+
+        // Initial honest permission check + first-launch permission setup gate
+        const initialCameraNeeded = isCameraPermissionNeededForConfig({
+          operatingMode: hydratedSettings.operatingMode,
+          elements: sanitizedElements,
+          activePreset: activePresetFromStorage,
+        });
+        const initialSnap = await checkAllPermissionsSnapshot(permissionAdapterRef.current, {
+          cameraNeededInScene: initialCameraNeeded,
+        });
+        setPermissionSnapshot(initialSnap);
+        if (shouldShowFirstLaunchPermissionSetup()) {
+          setIsPermissionOnboardingOpen(true);
+        }
       } catch (err) {
         console.error('Error loading data from IndexedDB:', err);
       } finally {
@@ -738,7 +782,12 @@ export default function App() {
   // Android Native Hardware Back Button Handling (Capacitor)
   useEffect(() => {
     const backListenerPromise = CapApp.addListener('backButton', () => {
-      // 1. If confirmation modal, mode modal, or alert is open, dismiss it
+      // 1. If permission setup, confirmation modal, mode modal, or alert is open, dismiss it
+      if (isPermissionOnboardingOpen) {
+        markPermissionOnboardingCompleted({ skipped: true });
+        setIsPermissionOnboardingOpen(false);
+        return;
+      }
       if (pendingConfirmModal) {
         setPendingConfirmModal(null);
         return;
@@ -769,7 +818,7 @@ export default function App() {
     return () => {
       backListenerPromise.then((handle) => handle.remove()).catch(() => {});
     };
-  }, [pendingConfirmModal, isModeModalOpen, activeFloatingAlert, activeNav, legacySubview]);
+  }, [isPermissionOnboardingOpen, pendingConfirmModal, isModeModalOpen, activeFloatingAlert, activeNav, legacySubview]);
 
   const activePreset = presets.find((p) => p.id === activePresetId) || presets[0] || null;
   const isModeBSelected = isModeBOperatingMode(settings.operatingMode);
@@ -779,6 +828,9 @@ export default function App() {
 
   // Mode Selection with safe Mode A <-> Mode B isolation and user confirmation
   const applyModeSwitch = async (targetMode: OperatingMode) => {
+    getLiveCoordinator().clearPendingOperation();
+    setIsStartGatePending(false);
+    setPermissionGateNotice(null);
     const actionResult = await getModeBCoordinator().runExclusiveAction('Perpindahan Mode', async () => {
       const switchOutcome = await executeOperatingModeSwitch({
         currentMode: settingsRef.current.operatingMode,
@@ -897,26 +949,139 @@ export default function App() {
     await applyModeSwitch(normalizedMode);
   };
 
-  // Mode B RTMP Actions (Single source of truth)
+  const refreshPermissionSnapshotNow = useCallback(async () => {
+    const currentPreset =
+      presetsRef.current.find((p) => p.id === activePresetIdRef.current) ||
+      presetsRef.current[0] ||
+      null;
+    const cameraNeededInScene = isCameraPermissionNeededForConfig({
+      operatingMode: settingsRef.current.operatingMode,
+      elements: studioElementsRef.current,
+      activePreset: currentPreset,
+    });
+    const snap = await checkAllPermissionsSnapshot(permissionAdapterRef.current, {
+      cameraNeededInScene,
+    });
+    setPermissionSnapshot(snap);
+    return snap;
+  }, []);
+
+  const buildStartLiveParams = (
+    kind: 'mode_a_with_connection' | 'mode_a_without_connection' | 'mode_b_stream',
+  ) => {
+    const currentSettings = settingsRef.current;
+    const currentAcct = tiktokAccountRef.current;
+    const currentPreset =
+      presetsRef.current.find((p) => p.id === activePresetIdRef.current) ||
+      presetsRef.current[0] ||
+      null;
+    const targetUsername = resolveTikTokTargetUsername(currentSettings, currentAcct);
+
+    return {
+      kind,
+      settings: currentSettings,
+      targetUsername,
+      elements: studioElementsRef.current,
+      activePreset: currentPreset,
+      resolveAssets: (ids: string[]) => StorageService.getStudioMediaAssetsByIds(ids),
+      isModeAActive: () =>
+        modeASessionModeRef.current !== 'inactive' || tiktokLiveConnector.isActiveSession(),
+      onModeAStarted: async (payload: {
+        mode: 'with_live_connector' | 'without_live_connection';
+        companionRunning: boolean;
+        hudVisible: boolean;
+        connectTargetUsername?: string;
+      }) => {
+        setCompanionRunning(payload.companionRunning);
+        modeASessionModeRef.current = payload.mode;
+        setModeASessionMode(payload.mode);
+        setIsHudVisible(payload.hudVisible);
+        setPermissionGateNotice(null);
+
+        if (payload.mode === 'with_live_connector' && payload.connectTargetUsername) {
+          await tiktokLiveConnector.connect({
+            username: payload.connectTargetUsername,
+            connectionMethod:
+              currentAcct.connectionMethod ?? currentSettings.tiktokConnectionMethod ?? 'direct',
+            eulerApiKey: currentSettings.eulerStreamApiKey,
+            eulerJwtKey: currentSettings.eulerStreamJwtKey,
+            allowEulerFallback:
+              currentAcct.fallbackEnabled ?? currentSettings.tiktokEulerFallbackEnabled ?? true,
+          });
+        } else if (
+          payload.mode === 'without_live_connection' &&
+          (tiktokLiveConnector.isActiveSession() || tiktokLiveConnector.isConnected())
+        ) {
+          await tiktokLiveConnector.disconnect();
+        }
+      },
+      onModeARolledBack: (reason: string) => {
+        setCompanionRunning(false);
+        modeASessionModeRef.current = 'inactive';
+        setModeASessionMode('inactive');
+        setIsHudVisible(false);
+        setPermissionGateNotice(reason);
+      },
+      onModeBStatusCommit: (snapshot: ModeBStreamSnapshot) => {
+        getModeBCoordinator().commitNativeEvent(snapshot);
+        if (snapshot.status === 'error' && snapshot.message) {
+          setModeBNoticeBanner(snapshot.message);
+        }
+      },
+      onModeBNotificationWarning: (warning: string | null) => {
+        setModeBNotificationWarning(warning);
+      },
+      onHudVisibilityChange: (visible: boolean) => {
+        setIsHudVisible(visible);
+      },
+      onNotice: (notice: { tone: 'info' | 'warn' | 'error' | 'success'; message: string }) => {
+        if (notice.tone === 'error' || notice.tone === 'warn') {
+          setPermissionGateNotice(notice.message);
+        } else if (notice.tone === 'info') {
+          setPermissionGateNotice(notice.message);
+        } else {
+          setPermissionGateNotice(null);
+        }
+        showInAppNotice({
+          tone: notice.tone,
+          title:
+            notice.tone === 'error'
+              ? 'Izin / Sesi LIVE'
+              : notice.tone === 'warn'
+              ? 'Perhatian Izin'
+              : 'Status Izin LIVE',
+          message: notice.message,
+        });
+      },
+      onPermissionSnapshotUpdate: (snap: PermissionSnapshot) => {
+        setPermissionSnapshot(snap);
+      },
+    };
+  };
+
+  // Mode B RTMP Actions (Single source of truth + Permission Gate + Automatic HUD)
   const handleStartModeBStream = async () => {
+    if (getLiveCoordinator().isGatePending()) {
+      const msg = getLiveCoordinator().getPendingOperation()
+        ? 'Menunggu izin Overlay di Setelan Android sebelum melanjutkan Mode B.'
+        : 'Permintaan mulai LIVE sedang diproses.';
+      setPermissionGateNotice(msg);
+      return;
+    }
+
     const actionResult = await getModeBCoordinator().runExclusiveAction('Go Live Mode B', async () => {
       setModeBNoticeBanner(null);
-      const capturedRevision = getModeBCoordinator().getRevision();
-      const outcome = await prepareAndStartModeBStream({
-        settings: settingsRef.current,
-        elements: studioElements,
-        activePreset,
-        resolveAssets: (ids) => StorageService.getStudioMediaAssetsByIds(ids),
-      });
-      setModeBNotificationWarning(
-        outcome.notification.state === 'denied'
-          ? outcome.notification.warningMessage ||
-              'Izin notifikasi Android belum diberikan.'
-          : null,
-      );
-      getModeBCoordinator().commitPromiseSnapshotIfUnchanged(capturedRevision, outcome.snapshot);
-      if (outcome.snapshot.status === 'error' && outcome.snapshot.message) {
-        setModeBNoticeBanner(outcome.snapshot.message);
+      setPermissionGateNotice(null);
+      setIsStartGatePending(true);
+      try {
+        const result = await getLiveCoordinator().attemptStartLive(
+          buildStartLiveParams('mode_b_stream'),
+        );
+        if (result.status === 'started') {
+          setPermissionGateNotice(null);
+        }
+      } finally {
+        setIsStartGatePending(getLiveCoordinator().isGatePending());
       }
     });
 
@@ -928,8 +1093,9 @@ export default function App() {
   const executeStopModeBStream = async () => {
     const actionResult = await getModeBCoordinator().runExclusiveAction('Stop LIVE Mode B', async () => {
       const stopRevision = getModeBCoordinator().getRevision();
-      const cleanupResult = await stopModeBStreamAndWaitForCleanup({
-        stopFn: () => stopModeBStream(),
+      const cleanupResult = await getLiveCoordinator().stopModeBSessionWithHudCleanup({
+        isModeAActive: () =>
+          modeASessionModeRef.current !== 'inactive' || tiktokLiveConnector.isActiveSession(),
         onStopSnapshot: (stopSnapshot) => {
           getModeBCoordinator().commitPromiseSnapshotIfUnchanged(stopRevision, stopSnapshot);
         },
@@ -939,6 +1105,8 @@ export default function App() {
           getModeBCoordinator().commitPromiseSnapshotIfUnchanged(pollRevision, snapshot);
           return snapshot;
         },
+        onHudVisibilityChange: setIsHudVisible,
+        onCompanionRunningChange: setCompanionRunning,
       });
       if (!cleanupResult.ready && cleanupResult.message) {
         setModeBNoticeBanner(cleanupResult.message);
@@ -2211,12 +2379,24 @@ export default function App() {
     let cancelled = false;
     let modeBListenerHandle: { remove: () => Promise<void> } | null = null;
 
+    const handleModeBHudTransition = (snapshot: ModeBStreamSnapshot) => {
+      void getLiveCoordinator().handleModeBSnapshotTransition(snapshot, {
+        settings: settingsRef.current,
+        isModeAActive: () =>
+          modeASessionModeRef.current !== 'inactive' || tiktokLiveConnector.isActiveSession(),
+        onHudVisibilityChange: setIsHudVisible,
+        onCompanionRunningChange: setCompanionRunning,
+      });
+    };
+
     const syncModeBState = () => {
+      if (!isNativeStreamingAvailable()) return;
       const capturedRevision = getModeBCoordinator().getRevision();
       void getModeBStreamStatus()
         .then((snapshot) => {
           if (!cancelled) {
             getModeBCoordinator().commitPromiseSnapshotIfUnchanged(capturedRevision, snapshot);
+            handleModeBHudTransition(snapshot);
           }
         })
         .catch(() => {});
@@ -2226,6 +2406,7 @@ export default function App() {
     void onModeBStreamState((snapshot) => {
       if (!cancelled) {
         getModeBCoordinator().commitNativeEvent(snapshot);
+        handleModeBHudTransition(snapshot);
       }
     })
       .then((handle) => {
@@ -2237,10 +2418,28 @@ export default function App() {
 
     const syncNativeSessionState = () => {
       if (!isNativeAndroidPlatform) return;
+      void isFloatingHudVisible()
+        .then((hudRes) => {
+          if (!cancelled) setIsHudVisible(!!hudRes?.isVisible);
+        })
+        .catch(() => {});
       void isCompanionRunning()
         .then((res) => {
           if (cancelled) return;
           const running = !!res?.isRunning;
+          const ownership = getLiveCoordinator().getModeBHudOwnership();
+          // Do not misclassify Mode B Floating HUD's underlying CompanionService as an active Mode A session
+          if (
+            !tiktokLiveConnector.isActiveSession() &&
+            (ownership.companionOwnedByModeBHud ||
+              ownership.hudActiveForModeB ||
+              (isModeBOperatingMode(settingsRef.current.operatingMode) &&
+                modeASessionModeRef.current === 'inactive'))
+          ) {
+            setCompanionRunning(false);
+            setModeASessionMode('inactive');
+            return;
+          }
           setCompanionRunning(running);
           setModeASessionMode((prev) => {
             if (!running) return 'inactive';
@@ -2253,19 +2452,64 @@ export default function App() {
 
     syncNativeSessionState();
 
+    const handleForegroundResume = () => {
+      if (cancelled) return;
+      syncNativeSessionState();
+      syncModeBState();
+      void tiktokLiveConnector.syncFromNative();
+      void refreshPermissionSnapshotNow();
+
+      const pendingBeforeResume = getLiveCoordinator().getPendingOperation();
+      if (pendingBeforeResume?.kind === 'mode_b_stream') {
+        void getModeBCoordinator().runExclusiveAction('Lanjutkan Go Live Mode B', async () => {
+          setIsStartGatePending(true);
+          try {
+            const resumeOutcome = await getLiveCoordinator().resumePendingStartOnForeground(() =>
+              buildStartLiveParams('mode_b_stream'),
+            );
+            if (resumeOutcome.result?.status === 'started') {
+              setPermissionGateNotice(null);
+            }
+          } finally {
+            setIsStartGatePending(getLiveCoordinator().isGatePending());
+          }
+        });
+      } else {
+        const fallbackKind = pendingBeforeResume?.kind ?? 'mode_a_without_connection';
+        void getLiveCoordinator()
+          .resumePendingStartOnForeground(() => buildStartLiveParams(fallbackKind))
+          .then((resumeOutcome) => {
+            if (!cancelled && resumeOutcome.result?.status === 'started') {
+              setPermissionGateNotice(null);
+            }
+          })
+          .finally(() => {
+            if (!cancelled) {
+              setIsStartGatePending(getLiveCoordinator().isGatePending());
+            }
+          });
+      }
+    };
+
     const appStateListener = isNativeAndroidPlatform
       ? CapApp.addListener('appStateChange', ({ isActive }) => {
           if (!isActive || cancelled) return;
-          syncNativeSessionState();
-          syncModeBState();
-          void tiktokLiveConnector.syncFromNative();
+          handleForegroundResume();
         })
       : null;
+
+    const handleVisibilityResume = () => {
+      if (document.visibilityState === 'visible') {
+        handleForegroundResume();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityResume);
 
     return () => {
       cancelled = true;
       void modeBListenerHandle?.remove();
       void appStateListener?.then((handle) => handle.remove()).catch(() => {});
+      document.removeEventListener('visibilitychange', handleVisibilityResume);
     };
   }, [isNativeAndroidPlatform]);
 
@@ -2299,72 +2543,48 @@ export default function App() {
     void handleUpdateSettings(next);
   };
 
-  const maybeShowNativeFloatingHud = async () => {
-    if (!isNativeAndroidPlatform || settingsRef.current.hudEnabled === false) return;
-    const perm = await checkOverlayPermission();
-    if (!perm.granted) return;
-    await showFloatingHud({
-      sizeDp: settingsRef.current.hudButtonSize ?? 48,
-      opacity: settingsRef.current.hudOpacity ?? 92,
-      position: settingsRef.current.hudPosition === 'left' ? 'left' : 'right',
-    });
-  };
-
-  // Kondisi C: Sambungkan & mulai (Mode A dengan konektor TikTok LIVE).
+  // Kondisi C: Sambungkan & mulai (Mode A dengan izin Overlay + Floating HUD + konektor TikTok LIVE).
   const handleStartModeAWithConnection = async () => {
-    const acct = tiktokAccountRef.current;
-    const activeSettings = settingsRef.current;
-    const targetUsername = resolveTikTokTargetUsername(activeSettings, acct);
-    if (!isValidTikTokTargetUsername(targetUsername)) {
-      return;
-    }
-
-    if (isNativeAndroidPlatform) {
-      const res = await startCompanion();
-      setCompanionRunning(!!res?.isRunning);
-      if (res?.isRunning) {
-        setModeASessionMode('with_live_connector');
-        await maybeShowNativeFloatingHud();
+    setPermissionGateNotice(null);
+    setIsStartGatePending(true);
+    try {
+      const res = await getLiveCoordinator().attemptStartLive(
+        buildStartLiveParams('mode_a_with_connection'),
+      );
+      if (res.status === 'started') {
+        setPermissionGateNotice(null);
       }
-    } else {
-      setModeASessionMode('with_live_connector');
+    } finally {
+      setIsStartGatePending(getLiveCoordinator().isGatePending());
     }
-
-    await tiktokLiveConnector.connect({
-      username: targetUsername,
-      connectionMethod: acct.connectionMethod ?? activeSettings.tiktokConnectionMethod ?? 'direct',
-      eulerApiKey: activeSettings.eulerStreamApiKey,
-      eulerJwtKey: activeSettings.eulerStreamJwtKey,
-      allowEulerFallback: acct.fallbackEnabled ?? activeSettings.tiktokEulerFallbackEnabled ?? true,
-    });
   };
 
-  // Kondisi D: Mulai tanpa koneksi (overlay/companion tetap aktif tanpa memanggil konektor/WebSocket TikTok).
+  // Kondisi D: Mulai tanpa koneksi (Mode A dengan izin Overlay + Floating HUD tanpa konektor TikTok).
   const handleStartModeAWithoutConnection = async () => {
-    if (tiktokLiveConnector.isActiveSession() || tiktokLiveConnector.isConnected()) {
-      await tiktokLiveConnector.disconnect();
-    }
-
-    if (isNativeAndroidPlatform) {
-      const res = await startCompanion();
-      setCompanionRunning(!!res?.isRunning);
-      setModeASessionMode(res?.isRunning ? 'without_live_connection' : 'inactive');
-      if (res?.isRunning) {
-        await maybeShowNativeFloatingHud();
+    setPermissionGateNotice(null);
+    setIsStartGatePending(true);
+    try {
+      const res = await getLiveCoordinator().attemptStartLive(
+        buildStartLiveParams('mode_a_without_connection'),
+      );
+      if (res.status === 'started') {
+        setPermissionGateNotice(null);
       }
-    } else {
-      setModeASessionMode('without_live_connection');
+    } finally {
+      setIsStartGatePending(getLiveCoordinator().isGatePending());
     }
   };
 
   const stopModeASessionVerified = async (): Promise<boolean> => {
-    await tiktokLiveConnector.disconnect();
-    await hideFloatingHud();
-    const res = await stopCompanion();
-    const stillRunning = !!res?.isRunning;
-    setCompanionRunning(stillRunning);
-    setModeASessionMode(stillRunning ? 'without_live_connection' : 'inactive');
-    return !stillRunning && !tiktokLiveConnector.isActiveSession();
+    return getLiveCoordinator().stopModeASessionWithHudCleanup({
+      disconnectTikTok: () => tiktokLiveConnector.disconnect(),
+      onHudVisibilityChange: setIsHudVisible,
+      onCompanionStateChange: (running, mode) => {
+        setCompanionRunning(running);
+        modeASessionModeRef.current = mode;
+        setModeASessionMode(mode);
+      },
+    });
   };
 
   const handleStopModeASession = async () => {
@@ -2377,15 +2597,7 @@ export default function App() {
         await handleStopModeASession();
         return;
       }
-      const res = await startCompanion();
-      setCompanionRunning(!!res?.isRunning);
-      if (res?.isRunning) {
-        setModeASessionMode(
-          tiktokLiveConnector.isActiveSession() ? 'with_live_connector' : 'without_live_connection'
-        );
-      } else if (res?.message) {
-        console.warn(res.message);
-      }
+      await handleStartModeAWithoutConnection();
     } catch (err) {
       console.warn('Gagal mengubah status Companion Service:', err);
     }
@@ -2998,6 +3210,268 @@ export default function App() {
         />
       )}
 
+      {/* First-Launch Android Permission Setup Modal */}
+      {isPermissionOnboardingOpen && (() => {
+        const isEnglishUi = settings.language === 'en-US';
+        const cameraNeeded = isCameraPermissionNeededForConfig({
+          operatingMode: settings.operatingMode,
+          elements: studioElements,
+          activePreset,
+        });
+        const snap = permissionSnapshot;
+        const renderStatusLabel = (kind: PermissionStatusKind | 'per_session_prompt') => {
+          if (kind === 'per_session_prompt') {
+            return {
+              text: isEnglishUi ? 'Per-Session Prompt' : 'Diminta Tiap Mulai Mode B',
+              color: 'var(--app-text-secondary)',
+              bg: 'var(--app-surface-muted)',
+              border: 'var(--app-border)',
+            };
+          }
+          if (kind === 'granted') {
+            return {
+              text: isEnglishUi ? 'Granted' : 'Granted / Diizinkan',
+              color: 'var(--app-ok)',
+              bg: 'var(--app-ok-soft)',
+              border: 'color-mix(in srgb, var(--app-ok) 40%, transparent)',
+            };
+          }
+          if (kind === 'requires_android_settings') {
+            return {
+              text: isEnglishUi ? 'Requires Android Settings' : 'Requires Android Settings',
+              color: 'var(--app-warn)',
+              bg: 'var(--app-warn-soft)',
+              border: 'color-mix(in srgb, var(--app-warn) 45%, transparent)',
+            };
+          }
+          if (kind === 'web_only') {
+            return {
+              text: isEnglishUi ? 'Android APK Only' : 'Khusus APK Android',
+              color: 'var(--app-text-muted)',
+              bg: 'var(--app-surface-muted)',
+              border: 'var(--app-border)',
+            };
+          }
+          return {
+            text: isEnglishUi ? 'Not Granted' : 'Not Granted / Belum Diizinkan',
+            color: 'var(--app-warn)',
+            bg: 'var(--app-warn-soft)',
+            border: 'color-mix(in srgb, var(--app-warn) 45%, transparent)',
+          };
+        };
+
+        const permissionRows: Array<{
+          id: string;
+          title: string;
+          reason: string;
+          status: PermissionStatusKind | 'per_session_prompt';
+        }> = [
+          {
+            id: 'overlay',
+            title: isEnglishUi
+              ? 'Display Over Other Apps (Overlay)'
+              : 'Tampilkan di Atas Aplikasi Lain (Overlay)',
+            reason: isEnglishUi
+              ? 'Required by Mode A & Mode B so Floating HUD controls remain accessible over TikTok LIVE or games.'
+              : 'Diperlukan Mode A & Mode B agar Floating HUD tetap tampil di atas TikTok LIVE atau game.',
+            status: snap?.overlay ?? (isNativeAndroidPlatform ? 'requires_android_settings' : 'web_only'),
+          },
+          {
+            id: 'microphone',
+            title: isEnglishUi ? 'Microphone (Audio Capture)' : 'Mikrofon (Perekaman Audio)',
+            reason: isEnglishUi
+              ? 'Required in Mode B to capture broadcast audio (Mixed, Internal Audio, or Microphone).'
+              : 'Diperlukan di Mode B untuk menangkap audio siaran (Campuran, Audio Internal, atau Mikrofon).',
+            status: snap?.microphone ?? (isNativeAndroidPlatform ? 'not_granted' : 'web_only'),
+          },
+          {
+            id: 'notifications',
+            title: isEnglishUi ? 'Notifications (Android 13+)' : 'Notifikasi (Android 13+)',
+            reason: isEnglishUi
+              ? 'Shows active foreground streaming status and alerts if capture or connection is interrupted.'
+              : 'Menampilkan status siaran latar depan dan peringatan jika capture atau koneksi terputus.',
+            status: snap?.notifications ?? (isNativeAndroidPlatform ? 'not_granted' : 'web_only'),
+          },
+          {
+            id: 'camera',
+            title: isEnglishUi ? 'Camera (Conditional)' : 'Kamera (Opsional / Sesuai Scene)',
+            reason: cameraNeeded
+              ? isEnglishUi
+                ? 'Active Studio scene uses a visible Camera element in Mode B.'
+                : 'Scene Studio aktif memakai elemen Kamera pada Mode B.'
+              : isEnglishUi
+              ? 'Only requested if your Studio scene includes a visible Camera element in Mode B.'
+              : 'Hanya diminta jika scene Studio Anda memakai elemen Kamera di Mode B.',
+            status: snap?.camera ?? (isNativeAndroidPlatform ? 'not_granted' : 'web_only'),
+          },
+          {
+            id: 'screen_capture',
+            title: isEnglishUi ? 'Screen Capture (MediaProjection)' : 'Tangkapan Layar (MediaProjection)',
+            reason: isEnglishUi
+              ? 'Android requires a fresh system consent prompt each time Mode B broadcast starts.'
+              : 'Sistem Android selalu meminta persetujuan tiap kali Anda memulai siaran Mode B.',
+            status: 'per_session_prompt',
+          },
+        ];
+
+        const allCoreGranted =
+          snap?.overlay === 'granted' &&
+          snap?.microphone === 'granted' &&
+          snap?.notifications === 'granted' &&
+          (!cameraNeeded || snap?.camera === 'granted');
+
+        const handleRunOnboardingSetup = async () => {
+          setOnboardingNotes([]);
+          setOnboardingBusyStep('checking');
+          try {
+            const res = await runSequentialPermissionSetup(permissionAdapterRef.current, {
+              cameraNeededInScene: cameraNeeded,
+              onProgress: (step, latestSnap) => {
+                setOnboardingBusyStep(step);
+                setPermissionSnapshot(latestSnap);
+              },
+            });
+            setPermissionSnapshot(res.snapshot);
+            setOnboardingNotes(res.missingSummary);
+            if (
+              !res.openedOverlaySettings &&
+              res.snapshot.overlay === 'granted' &&
+              res.snapshot.microphone === 'granted' &&
+              res.snapshot.notifications === 'granted' &&
+              (!cameraNeeded || res.snapshot.camera === 'granted')
+            ) {
+              markPermissionOnboardingCompleted({ skipped: false });
+              showInAppNotice({
+                tone: 'success',
+                title: isEnglishUi ? 'Permissions Ready' : 'Izin Siap',
+                message: isEnglishUi
+                  ? 'All core Android permissions are verified and ready.'
+                  : 'Seluruh izin inti Android sudah aktif dan siap digunakan.',
+              });
+            }
+          } finally {
+            setOnboardingBusyStep(null);
+          }
+        };
+
+        const handleFinishOrSkipOnboarding = (skipped: boolean) => {
+          markPermissionOnboardingCompleted({ skipped });
+          setIsPermissionOnboardingOpen(false);
+          if (skipped && !allCoreGranted) {
+            showInAppNotice({
+              tone: 'info',
+              title: isEnglishUi ? 'Permission Setup Skipped' : 'Penyiapan Izin Dilewati',
+              message: isEnglishUi
+                ? 'Required permissions will be requested automatically when you tap Start LIVE.'
+                : 'Izin yang belum aktif akan diminta otomatis saat Anda menekan Mulai LIVE.',
+            });
+          }
+        };
+
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="first-launch-perm-title"
+            className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto"
+          >
+            <div className="bg-[var(--app-surface)] border border-[var(--app-border-strong)] rounded-2xl max-w-lg w-full p-5 sm:p-6 shadow-[var(--app-shadow)] space-y-4 my-auto">
+              <div className="space-y-1">
+                <h2
+                  id="first-launch-perm-title"
+                  className="font-display text-base sm:text-lg font-bold text-[var(--app-text)]"
+                >
+                  {isEnglishUi ? 'Prepare Android Permissions' : 'Siapkan Izin Perangkat SYNTXRR'}
+                </h2>
+                <p className="text-xs text-[var(--app-text-secondary)] leading-relaxed">
+                  {isEnglishUi
+                    ? 'Grant permissions now so Floating HUD and LIVE streaming start smoothly without interruption.'
+                    : 'Aktifkan izin yang diperlukan sekarang agar Floating HUD dan sesi LIVE berjalan lancar saat Anda menekan Mulai LIVE.'}
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                {permissionRows.map((row) => {
+                  const badge = renderStatusLabel(row.status);
+                  return (
+                    <div
+                      key={row.id}
+                      className="p-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-[var(--app-text)] min-w-0">
+                          {row.title}
+                        </span>
+                        <span
+                          className="px-2 py-0.5 rounded-md border text-[10px] font-mono-num font-bold shrink-0"
+                          style={{
+                            color: badge.color,
+                            backgroundColor: badge.bg,
+                            borderColor: badge.border,
+                          }}
+                        >
+                          {badge.text}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[var(--app-text-muted)] leading-relaxed">
+                        {row.reason}
+                      </p>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {onboardingNotes.length > 0 && (
+                <div
+                  role="status"
+                  className="p-3 rounded-xl border text-[11px] space-y-1 leading-relaxed"
+                  style={{
+                    backgroundColor: 'var(--app-warn-soft)',
+                    borderColor: 'color-mix(in srgb, var(--app-warn) 45%, transparent)',
+                    color: 'var(--app-text-secondary)',
+                  }}
+                >
+                  {onboardingNotes.map((note, idx) => (
+                    <div key={idx}>• {note}</div>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+                <button
+                  type="button"
+                  disabled={onboardingBusyStep !== null}
+                  onClick={() => void handleRunOnboardingSetup()}
+                  className="btn-press flex-1 min-h-[44px] py-2.5 px-4 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] text-[var(--app-accent-ink)] text-xs font-bold disabled:opacity-50"
+                >
+                  {onboardingBusyStep !== null
+                    ? isEnglishUi
+                      ? 'Checking Permissions…'
+                      : 'Menyiapkan Izin…'
+                    : isEnglishUi
+                    ? 'Prepare Permissions'
+                    : 'Siapkan Izin'}
+                </button>
+                <button
+                  type="button"
+                  disabled={onboardingBusyStep !== null}
+                  onClick={() => handleFinishOrSkipOnboarding(!allCoreGranted)}
+                  className="btn-press flex-1 min-h-[44px] py-2.5 px-4 rounded-xl bg-[var(--app-surface-elevated)] hover:bg-[var(--app-surface-hover)] border border-[var(--app-border-strong)] text-[var(--app-text)] text-xs font-semibold disabled:opacity-50"
+                >
+                  {allCoreGranted
+                    ? isEnglishUi
+                      ? 'Done'
+                      : 'Selesai'
+                    : isEnglishUi
+                    ? 'Skip for Now'
+                    : 'Lewati untuk Sekarang'}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* In-app Confirmation Modal (Mode Switch, Confirm End Live & Reset Defaults) */}
       {pendingConfirmModal && (
         <div
@@ -3100,8 +3574,18 @@ export default function App() {
               companionRunning={companionRunning}
               modeASessionMode={modeASessionMode}
               modeBStatus={modeBStatus}
-              isModeBActionPending={isModeBActionPending}
+              isModeBActionPending={isModeBActionPending || isStartGatePending}
               modeBNotificationWarning={modeBNotificationWarning}
+              isHudVisible={isHudVisible}
+              isStartGatePending={isStartGatePending}
+              permissionGateNotice={permissionGateNotice}
+              permissionSnapshot={permissionSnapshot}
+              onRefreshPermissionSnapshot={refreshPermissionSnapshotNow}
+              onOpenPermissionSetup={() => {
+                void refreshPermissionSnapshotNow();
+                setOnboardingNotes([]);
+                setIsPermissionOnboardingOpen(true);
+              }}
               onStartModeBStream={handleStartModeBStream}
               onStopModeBStream={handleStopModeBStream}
               onRequestModeBReshare={handleRequestModeBReshare}
