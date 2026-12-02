@@ -21,6 +21,16 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * stay alive between tokens.
  */
 final class ModeBScreenCaptureVideoSource extends VideoSource {
+    enum ResizeOutcome {
+        APPLIED,
+        ALREADY_MATCHED,
+        REJECTED
+    }
+
+    interface ResizeExecutor {
+        void apply(int width, int height);
+    }
+
     interface FrameForwarder {
         boolean onFrameAvailable(SurfaceTexture surfaceTexture);
     }
@@ -83,38 +93,74 @@ final class ModeBScreenCaptureVideoSource extends VideoSource {
         }
     }
 
-    boolean updateCaptureDimensions(int width, int height, long expectedGeneration) {
-        if (width <= 0 || height <= 0) return false;
+    ResizeOutcome updateCaptureDimensions(int width, int height, long expectedGeneration) {
+        synchronized (lock) {
+            int[] sizeInOut = new int[] { captureWidth, captureHeight };
+            int prevW = captureWidth > 0 ? captureWidth : encoderWidth;
+            int prevH = captureHeight > 0 ? captureHeight : encoderHeight;
+            ResizeOutcome outcome = evaluateAndApplyResize(
+                    width,
+                    height,
+                    expectedGeneration,
+                    projectionGeneration,
+                    stopping.get(),
+                    mediaProjection != null,
+                    inputTexture != null,
+                    virtualDisplay != null,
+                    sizeInOut,
+                    (alignedW, alignedH) -> {
+                        try {
+                            inputTexture.setDefaultBufferSize(alignedW, alignedH);
+                            int densityDpi = context.getResources().getDisplayMetrics().densityDpi;
+                            virtualDisplay.resize(alignedW, alignedH, densityDpi);
+                        } catch (RuntimeException resizeFailure) {
+                            if (prevW > 0 && prevH > 0) {
+                                try { inputTexture.setDefaultBufferSize(prevW, prevH); } catch (RuntimeException ignored) { }
+                            }
+                            throw resizeFailure;
+                        }
+                    });
+            if (outcome == ResizeOutcome.APPLIED) {
+                captureWidth = sizeInOut[0];
+                captureHeight = sizeInOut[1];
+            }
+            return outcome;
+        }
+    }
+
+    static ResizeOutcome evaluateAndApplyResize(int width,
+                                                int height,
+                                                long expectedGeneration,
+                                                long currentGeneration,
+                                                boolean stopping,
+                                                boolean hasProjection,
+                                                boolean hasInputTexture,
+                                                boolean hasVirtualDisplay,
+                                                int[] currentCaptureSizeInOut,
+                                                ResizeExecutor activeResizeExecutor) {
+        if (width <= 0 || height <= 0 || currentCaptureSizeInOut == null || currentCaptureSizeInOut.length < 2) {
+            return ResizeOutcome.REJECTED;
+        }
         int alignedW = ModeBScreenCaptureResizePolicy.alignEvenDimension(width);
         int alignedH = ModeBScreenCaptureResizePolicy.alignEvenDimension(height);
-        synchronized (lock) {
-            if (stopping.get() || expectedGeneration != projectionGeneration || mediaProjection == null) {
-                return false;
-            }
-            if (captureWidth == alignedW && captureHeight == alignedH) {
-                return false;
-            }
-            if (inputTexture != null && virtualDisplay != null) {
-                int prevW = captureWidth > 0 ? captureWidth : encoderWidth;
-                int prevH = captureHeight > 0 ? captureHeight : encoderHeight;
-                try {
-                    inputTexture.setDefaultBufferSize(alignedW, alignedH);
-                    int densityDpi = context.getResources().getDisplayMetrics().densityDpi;
-                    virtualDisplay.resize(alignedW, alignedH, densityDpi);
-                    captureWidth = alignedW;
-                    captureHeight = alignedH;
-                    return true;
-                } catch (RuntimeException resizeFailure) {
-                    if (prevW > 0 && prevH > 0) {
-                        try { inputTexture.setDefaultBufferSize(prevW, prevH); } catch (RuntimeException ignored) { }
-                    }
-                    throw resizeFailure;
-                }
-            }
-            captureWidth = alignedW;
-            captureHeight = alignedH;
-            return true;
+        if (stopping || expectedGeneration != currentGeneration || !hasProjection) {
+            return ResizeOutcome.REJECTED;
         }
+        if (hasInputTexture && !hasVirtualDisplay) {
+            return ResizeOutcome.REJECTED;
+        }
+        if (currentCaptureSizeInOut[0] == alignedW && currentCaptureSizeInOut[1] == alignedH) {
+            return ResizeOutcome.ALREADY_MATCHED;
+        }
+        if (hasInputTexture && hasVirtualDisplay) {
+            if (activeResizeExecutor == null) {
+                return ResizeOutcome.REJECTED;
+            }
+            activeResizeExecutor.apply(alignedW, alignedH);
+        }
+        currentCaptureSizeInOut[0] = alignedW;
+        currentCaptureSizeInOut[1] = alignedH;
+        return ResizeOutcome.APPLIED;
     }
 
     @Override
@@ -182,15 +228,13 @@ final class ModeBScreenCaptureVideoSource extends VideoSource {
                         callbackGeneration, projectionGeneration)) return;
             }
 
-            try {
-                boolean glCallbackSubmitted = frameForwarder != null && frameForwarder.onFrameAvailable(frame);
-                ModeBCaptureDiagnostics diagnostics = captureDiagnostics;
-                if (diagnostics != null) {
-                    diagnostics.recordSurfaceFrameArrived(
-                            callbackGeneration, System.currentTimeMillis(), glCallbackSubmitted);
-                }
-            } catch (RuntimeException renderQueueClosed) {
-                if (!stopping.get()) throw renderQueueClosed;
+            if (!dispatchSurfaceFrame(
+                    frame,
+                    callbackGeneration,
+                    frameForwarder,
+                    captureDiagnostics,
+                    System.currentTimeMillis(),
+                    stopping)) {
                 return;
             }
 
@@ -206,6 +250,29 @@ final class ModeBScreenCaptureVideoSource extends VideoSource {
             }
         } finally {
             frameCallbackGate.exit();
+        }
+    }
+
+    static boolean dispatchSurfaceFrame(SurfaceTexture frame,
+                                        long callbackGeneration,
+                                        FrameForwarder frameForwarder,
+                                        ModeBCaptureDiagnostics diagnostics,
+                                        long timestampMs,
+                                        AtomicBoolean stoppingFlag) {
+        if (diagnostics != null) {
+            diagnostics.recordSurfaceFrameArrived(callbackGeneration, timestampMs);
+        }
+        try {
+            boolean glCallbackSubmitted = frameForwarder != null && frameForwarder.onFrameAvailable(frame);
+            if (glCallbackSubmitted && diagnostics != null) {
+                diagnostics.recordGlFrameCallbackSubmitted(callbackGeneration);
+            }
+            return true;
+        } catch (RuntimeException renderQueueClosed) {
+            if (stoppingFlag == null || !stoppingFlag.get()) {
+                throw renderQueueClosed;
+            }
+            return false;
         }
     }
 

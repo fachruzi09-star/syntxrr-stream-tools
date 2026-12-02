@@ -202,5 +202,122 @@ public final class ModeBScreenCaptureResizePolicyTest {
         assertEquals(1280, plan.plan.targetDimensions.width);
         assertEquals(576, plan.plan.targetDimensions.height);
     }
+
+    @Test
+    public void directSourceRejectsStaleInactiveAndNullSourceWithoutFalseApplied() {
+        // 1. Stale generation or stopped/detached Direct source returns REJECTED without calling executor
+        int[] currentSize = new int[] { 576, 1280 };
+        final int[] executorCalls = new int[] { 0 };
+        ModeBScreenCaptureVideoSource.ResizeExecutor countingExecutor = (w, h) -> executorCalls[0]++;
+
+        assertEquals(
+                ModeBScreenCaptureVideoSource.ResizeOutcome.REJECTED,
+                ModeBScreenCaptureVideoSource.evaluateAndApplyResize(
+                        1280, 576, 1L, 2L, false, true, true, true, currentSize, countingExecutor));
+        assertEquals(
+                ModeBScreenCaptureVideoSource.ResizeOutcome.REJECTED,
+                ModeBScreenCaptureVideoSource.evaluateAndApplyResize(
+                        576, 1280, 2L, 2L, true, true, true, true, currentSize, countingExecutor));
+        assertEquals(
+                ModeBScreenCaptureVideoSource.ResizeOutcome.REJECTED,
+                ModeBScreenCaptureVideoSource.evaluateAndApplyResize(
+                        1280, 576, 2L, 2L, false, false, false, false, currentSize, countingExecutor));
+        assertEquals(
+                ModeBScreenCaptureVideoSource.ResizeOutcome.REJECTED,
+                ModeBScreenCaptureVideoSource.evaluateAndApplyResize(
+                        1280, 576, 2L, 2L, false, true, true, false, currentSize, countingExecutor));
+        assertEquals(0, executorCalls[0]);
+        assertEquals(576, currentSize[0]);
+        assertEquals(1280, currentSize[1]);
+
+        // 2. Service coordination rejects REJECTED and null Direct source without marking applied
+        ModeBScreenCaptureResizePolicy.ResizeCoordinator coordinator =
+                new ModeBScreenCaptureResizePolicy.ResizeCoordinator();
+        ModeBCaptureDiagnostics diagnostics = new ModeBCaptureDiagnostics();
+        coordinator.beginGeneration(4L, true, 1080, 2400, 576, 1280);
+        diagnostics.recordPermissionAndEngine(
+                true, 4L, ModeBCaptureEnginePolicy.Engine.DIRECT_SCREEN_SOURCE, true);
+        diagnostics.recordVirtualDisplayCreated(4L, 576, 1280);
+
+        ModeBScreenCaptureResizePolicy.PlanResult resizePlan =
+                coordinator.prepareIncomingResize(4L, 2400, 1080, 720, 1280);
+        assertEquals(ModeBScreenCaptureResizePolicy.PlanStatus.APPLY_NOW, resizePlan.status);
+
+        assertThrows(IllegalStateException.class, () -> ModeBStreamService.executeDirectResize(
+                resizePlan.plan,
+                null,
+                coordinator,
+                diagnostics));
+        assertThrows(IllegalStateException.class, () -> ModeBStreamService.executeDirectResize(
+                resizePlan.plan,
+                (w, h, gen) -> ModeBScreenCaptureVideoSource.ResizeOutcome.REJECTED,
+                coordinator,
+                diagnostics));
+
+        assertEquals(1080, coordinator.getAppliedRawWidth());
+        assertEquals(576, coordinator.getAppliedDisplayWidth());
+        assertEquals(0, diagnostics.snapshot().resizedCount);
+        assertEquals(576, diagnostics.snapshot().capturedWidth);
+
+        // Integrates cleanly with the single bounded retry policy
+        assertTrue(coordinator.markResizeFailed(4L, 2400, 1080).retryable);
+        assertTrue(coordinator.hasPendingForGeneration(4L));
+    }
+
+    @Test
+    public void directSourceRecognizesMatchingDimensionsAsValidNoOpAndAppliesChangedDimensions() {
+        int[] currentSize = new int[] { 576, 1280 };
+        final int[] executorCalls = new int[] { 0 };
+        ModeBScreenCaptureVideoSource.ResizeOutcome matching =
+                ModeBScreenCaptureVideoSource.evaluateAndApplyResize(
+                        576, 1280, 5L, 5L, false, true, true, true, currentSize, (w, h) -> executorCalls[0]++);
+        assertEquals(ModeBScreenCaptureVideoSource.ResizeOutcome.ALREADY_MATCHED, matching);
+        assertEquals(0, executorCalls[0]);
+
+        ModeBScreenCaptureVideoSource.ResizeOutcome applied =
+                ModeBScreenCaptureVideoSource.evaluateAndApplyResize(
+                        1280, 576, 5L, 5L, false, true, true, true, currentSize, (w, h) -> executorCalls[0]++);
+        assertEquals(ModeBScreenCaptureVideoSource.ResizeOutcome.APPLIED, applied);
+        assertEquals(1, executorCalls[0]);
+        assertEquals(1280, currentSize[0]);
+        assertEquals(576, currentSize[1]);
+
+        ModeBScreenCaptureResizePolicy.ResizeCoordinator coordinator =
+                new ModeBScreenCaptureResizePolicy.ResizeCoordinator();
+        ModeBCaptureDiagnostics diagnostics = new ModeBCaptureDiagnostics();
+        coordinator.beginGeneration(5L, true, 1080, 2400, 576, 1280);
+        diagnostics.recordPermissionAndEngine(
+                true, 5L, ModeBCaptureEnginePolicy.Engine.DIRECT_SCREEN_SOURCE, true);
+        diagnostics.recordVirtualDisplayCreated(5L, 576, 1280);
+        diagnostics.recordResizeFailure(5L, "transient_failure");
+
+        // ALREADY_MATCHED updates raw tracking & clears resizeFailure without incrementing resizedCount
+        ModeBScreenCaptureResizePolicy.PlanResult matchingRawPlan =
+                coordinator.prepareIncomingResize(5L, 720, 1600, 720, 1280);
+        assertEquals(ModeBScreenCaptureResizePolicy.PlanStatus.APPLY_NOW, matchingRawPlan.status);
+        ModeBStreamService.executeDirectResize(
+                matchingRawPlan.plan,
+                (w, h, gen) -> ModeBScreenCaptureVideoSource.ResizeOutcome.ALREADY_MATCHED,
+                coordinator,
+                diagnostics);
+        assertEquals(720, coordinator.getAppliedRawWidth());
+        assertEquals(0, diagnostics.snapshot().resizedCount);
+        assertEquals("", diagnostics.snapshot().resizeFailure);
+
+        // APPLIED updates display dims & increments resizedCount
+        ModeBScreenCaptureResizePolicy.PlanResult landscapePlan =
+                coordinator.prepareIncomingResize(5L, 2400, 1080, 720, 1280);
+        ModeBStreamService.executeDirectResize(
+                landscapePlan.plan,
+                (w, h, gen) -> ModeBScreenCaptureVideoSource.ResizeOutcome.APPLIED,
+                coordinator,
+                diagnostics);
+        assertEquals(2400, coordinator.getAppliedRawWidth());
+        assertEquals(1280, coordinator.getAppliedDisplayWidth());
+        assertEquals(576, coordinator.getAppliedDisplayHeight());
+        assertEquals(1, diagnostics.snapshot().resizedCount);
+        assertEquals(1280, diagnostics.snapshot().capturedWidth);
+    }
 }
+
 

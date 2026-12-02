@@ -187,6 +187,10 @@ final class ModeBCaptureDiagnostics {
         }
     }
 
+    void recordSurfaceFrameArrived(long generation, long timestampMs) {
+        recordSurfaceFrameArrived(generation, timestampMs, false);
+    }
+
     void recordSurfaceFrameArrived(long generation, long timestampMs, boolean glCallbackSubmitted) {
         synchronized (lock) {
             if (generation != projectionGeneration) return;
@@ -202,6 +206,13 @@ final class ModeBCaptureDiagnostics {
                 glFrameCallbackSubmitted = true;
             }
             firstFrameTimedOut = false;
+        }
+    }
+
+    void recordGlFrameCallbackSubmitted(long generation) {
+        synchronized (lock) {
+            if (generation != projectionGeneration) return;
+            glFrameCallbackSubmitted = true;
         }
     }
 

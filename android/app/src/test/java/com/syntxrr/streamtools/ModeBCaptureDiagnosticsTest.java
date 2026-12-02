@@ -2,7 +2,10 @@ package com.syntxrr.streamtools;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.Test;
 
@@ -120,5 +123,66 @@ public final class ModeBCaptureDiagnosticsTest {
         assertTrue(reset.capturedContentVisible);
         assertEquals("", reset.projectionStoppedReason);
         assertEquals("", reset.resizeFailure);
+    }
+
+    @Test
+    public void separatesFrameArrivalFromGlCallbackSubmissionWithoutDoubleCounting() {
+        ModeBCaptureDiagnostics diagnostics = new ModeBCaptureDiagnostics();
+        diagnostics.recordPermissionAndEngine(
+                true, 7L, ModeBCaptureEnginePolicy.Engine.DIRECT_SCREEN_SOURCE, true);
+        diagnostics.recordVirtualDisplayCreated(7L, 720, 1280);
+
+        AtomicBoolean stopping = new AtomicBoolean(false);
+
+        // 1. FrameForwarder throws -> arrival is still recorded once, glFrameCallbackSubmitted remains false
+        assertThrows(RuntimeException.class, () -> ModeBScreenCaptureVideoSource.dispatchSurfaceFrame(
+                null,
+                7L,
+                frame -> { throw new RuntimeException("gl_interface_closed"); },
+                diagnostics,
+                1710000001000L,
+                stopping));
+        ModeBCaptureDiagnostics.Snapshot afterThrow = diagnostics.snapshot();
+        assertTrue(afterThrow.surfaceFrameArrived);
+        assertEquals(1L, afterThrow.capturedFrameCount);
+        assertEquals(1710000001000L, afterThrow.firstFrameArrivedAtMs);
+        assertFalse(afterThrow.glFrameCallbackSubmitted);
+
+        // 2. FrameForwarder returns false -> arrival increments once, glFrameCallbackSubmitted remains false
+        assertTrue(ModeBScreenCaptureVideoSource.dispatchSurfaceFrame(
+                null,
+                7L,
+                frame -> false,
+                diagnostics,
+                1710000001033L,
+                stopping));
+        ModeBCaptureDiagnostics.Snapshot afterDeclined = diagnostics.snapshot();
+        assertTrue(afterDeclined.surfaceFrameArrived);
+        assertEquals(2L, afterDeclined.capturedFrameCount);
+        assertFalse(afterDeclined.glFrameCallbackSubmitted);
+
+        // 3. FrameForwarder returns true -> capturedFrameCount increments once (not twice) and glFrameCallbackSubmitted becomes true
+        assertTrue(ModeBScreenCaptureVideoSource.dispatchSurfaceFrame(
+                null,
+                7L,
+                frame -> true,
+                diagnostics,
+                1710000001066L,
+                stopping));
+        ModeBCaptureDiagnostics.Snapshot afterSubmitted = diagnostics.snapshot();
+        assertTrue(afterSubmitted.surfaceFrameArrived);
+        assertEquals(3L, afterSubmitted.capturedFrameCount);
+        assertEquals(1710000001066L, afterSubmitted.lastFrameArrivedAtMs);
+        assertTrue(afterSubmitted.glFrameCallbackSubmitted);
+        assertFalse(afterSubmitted.glOutputCompletedAckAvailable);
+        assertFalse(afterSubmitted.eglOutputAckAvailable);
+        assertFalse(afterSubmitted.mediaCodecOutputAckAvailable);
+        assertFalse(afterSubmitted.rtmpNetworkDeliveryAckAvailable);
+
+        // 4. Separate direct diagnostics calls never double-count and ignore stale generations
+        diagnostics.recordGlFrameCallbackSubmitted(6L);
+        diagnostics.recordSurfaceFrameArrived(7L, 1710000001100L);
+        diagnostics.recordGlFrameCallbackSubmitted(7L);
+        assertEquals(4L, diagnostics.snapshot().capturedFrameCount);
     }
 }

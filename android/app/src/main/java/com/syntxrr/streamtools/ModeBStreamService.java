@@ -1047,7 +1047,7 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
             texture.setDefaultBufferSize(targetW, targetH);
             texture.setOnFrameAvailableListener(frameSource -> {
                 if (generation != projectionGeneration || stopRequested.get()) return;
-                CAPTURE_DIAGNOSTICS.recordSurfaceFrameArrived(generation, System.currentTimeMillis(), false);
+                CAPTURE_DIAGNOSTICS.recordSurfaceFrameArrived(generation, System.currentTimeMillis());
                 if (screenCaptureFirstFrameReady.compareAndSet(false, true)) {
                     MAIN.removeCallbacks(reshareFrameTimeout);
                     finishReshareAfterFirstFrame();
@@ -1715,7 +1715,7 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
                 surfaceTexture.setOnFrameAvailableListener(frameSource -> {
                     if (expectedProjectionGeneration != projectionGeneration || stopRequested.get()) return;
                     CAPTURE_DIAGNOSTICS.recordSurfaceFrameArrived(
-                            expectedProjectionGeneration, System.currentTimeMillis(), false);
+                            expectedProjectionGeneration, System.currentTimeMillis());
                     if (screenCaptureFirstFrameReady.compareAndSet(false, true)) {
                         MAIN.removeCallbacks(screenCaptureReadyTimeout);
                         if (reshareInProgress) finishReshareAfterFirstFrame();
@@ -1811,14 +1811,44 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         }
     }
 
-    private void applyDirectResizePlan(ModeBScreenCaptureResizePolicy.ResizePlan plan) {
-        ModeBScreenCaptureResizePolicy.Dimensions targetDims = plan.targetDimensions;
-        if (directScreenCaptureVideoSource != null
-                && !captureResizeCoordinator.matchesActiveDisplaySize(
-                        plan.generation, targetDims.width, targetDims.height)) {
-            directScreenCaptureVideoSource.updateCaptureDimensions(
-                    targetDims.width, targetDims.height, plan.generation);
+    interface DirectResizeUpdater {
+        ModeBScreenCaptureVideoSource.ResizeOutcome update(int width, int height, long expectedGeneration);
+    }
+
+    static ModeBScreenCaptureResizePolicy.Dimensions executeDirectResize(
+            ModeBScreenCaptureResizePolicy.ResizePlan plan,
+            DirectResizeUpdater directSource,
+            ModeBScreenCaptureResizePolicy.ResizeCoordinator coordinator,
+            ModeBCaptureDiagnostics diagnostics) {
+        if (plan == null || plan.targetDimensions == null) {
+            throw new IllegalArgumentException("Rencana resize Direct tidak tersedia.");
         }
+        if (directSource == null) {
+            throw new IllegalStateException("Sumber tangkapan layar Direct tidak tersedia.");
+        }
+        ModeBScreenCaptureResizePolicy.Dimensions targetDims = plan.targetDimensions;
+        ModeBScreenCaptureVideoSource.ResizeOutcome outcome =
+                directSource.update(targetDims.width, targetDims.height, plan.generation);
+        if (outcome == null || outcome == ModeBScreenCaptureVideoSource.ResizeOutcome.REJECTED) {
+            throw new IllegalStateException(
+                    "Sumber tangkapan layar Direct menolak penyesuaian ukuran.");
+        }
+        boolean displayChanged = coordinator.markResizeApplied(
+                plan.generation, plan.rawWidth, plan.rawHeight, targetDims);
+        boolean countAsResize =
+                outcome == ModeBScreenCaptureVideoSource.ResizeOutcome.APPLIED && displayChanged;
+        diagnostics.recordCapturedResize(
+                plan.generation, targetDims.width, targetDims.height, countAsResize);
+        return targetDims;
+    }
+
+    private void applyDirectResizePlan(ModeBScreenCaptureResizePolicy.ResizePlan plan) {
+        ModeBScreenCaptureVideoSource source = directScreenCaptureVideoSource;
+        ModeBScreenCaptureResizePolicy.Dimensions targetDims = executeDirectResize(
+                plan,
+                source == null ? null : source::updateCaptureDimensions,
+                captureResizeCoordinator,
+                CAPTURE_DIAGNOSTICS);
         if (directAspectFilterRender != null) {
             ModeBScreenCaptureResizePolicy.DirectContentScale scale =
                     ModeBScreenCaptureResizePolicy.resolveDirectContentScale(
@@ -1827,10 +1857,6 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         }
         activeCaptureDisplayWidth = targetDims.width;
         activeCaptureDisplayHeight = targetDims.height;
-        boolean displayChanged = captureResizeCoordinator.markResizeApplied(
-                plan.generation, plan.rawWidth, plan.rawHeight, targetDims);
-        CAPTURE_DIAGNOSTICS.recordCapturedResize(
-                plan.generation, targetDims.width, targetDims.height, displayChanged);
     }
 
     private void applyCompatibilityResizePlan(ModeBScreenCaptureResizePolicy.ResizePlan plan) {
