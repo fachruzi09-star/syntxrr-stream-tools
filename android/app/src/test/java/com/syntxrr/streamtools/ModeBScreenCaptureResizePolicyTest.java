@@ -1,6 +1,9 @@
 package com.syntxrr.streamtools;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -75,4 +78,129 @@ public final class ModeBScreenCaptureResizePolicyTest {
         assertThrows(IllegalArgumentException.class,
                 () -> ModeBScreenCaptureResizePolicy.resolveDirectContentScale(720, 0, 720, 1280));
     }
+
+    @Test
+    public void defersCompatibilityPreSurfaceResizeThenAppliesAfterVirtualDisplayCreation() {
+        ModeBScreenCaptureResizePolicy.ResizeCoordinator coordinator =
+                new ModeBScreenCaptureResizePolicy.ResizeCoordinator();
+        coordinator.beginGeneration(1L, false, 1080, 2400, 576, 1280);
+
+        ModeBScreenCaptureResizePolicy.PlanResult deferred =
+                coordinator.prepareIncomingResize(1L, 2400, 1080, 720, 1280);
+        assertEquals(ModeBScreenCaptureResizePolicy.PlanStatus.DEFERRED_PENDING, deferred.status);
+        assertTrue(coordinator.hasPendingForGeneration(1L));
+        assertEquals(1080, coordinator.getAppliedRawWidth());
+        assertEquals(2400, coordinator.getAppliedRawHeight());
+
+        ModeBScreenCaptureResizePolicy.ResizePlan pendingPlan =
+                coordinator.markSurfaceCreatedAndTakePending(1L, 576, 1280, 720, 1280);
+        assertNotNull(pendingPlan);
+        assertEquals(1L, pendingPlan.generation);
+        assertEquals(1280, pendingPlan.targetDimensions.width);
+        assertEquals(576, pendingPlan.targetDimensions.height);
+
+        assertTrue(coordinator.markResizeApplied(1L, 2400, 1080, pendingPlan.targetDimensions));
+        assertFalse(coordinator.hasPendingForGeneration(1L));
+        assertEquals(2400, coordinator.getAppliedRawWidth());
+        assertEquals(1080, coordinator.getAppliedRawHeight());
+
+        // Subsequent duplicate raw callback after apply is deduplicated cleanly
+        ModeBScreenCaptureResizePolicy.PlanResult duplicate =
+                coordinator.prepareIncomingResize(1L, 2400, 1080, 720, 1280);
+        assertEquals(ModeBScreenCaptureResizePolicy.PlanStatus.STALE_OR_NO_OP, duplicate.status);
+    }
+
+    @Test
+    public void preservesFailedResizeForBoundedRetryAndRecovery() {
+        ModeBScreenCaptureResizePolicy.ResizeCoordinator coordinator =
+                new ModeBScreenCaptureResizePolicy.ResizeCoordinator();
+        coordinator.beginGeneration(2L, false, 1080, 2400, 576, 1280);
+        assertNull(coordinator.markSurfaceCreatedAndTakePending(2L, 576, 1280, 720, 1280));
+
+        ModeBScreenCaptureResizePolicy.PlanResult first =
+                coordinator.prepareIncomingResize(2L, 2400, 1080, 720, 1280);
+        assertEquals(ModeBScreenCaptureResizePolicy.PlanStatus.APPLY_NOW, first.status);
+
+        // First resize failure does NOT mark new dimensions applied and schedules retry #1
+        ModeBScreenCaptureResizePolicy.ResizeFailureResult fail1 =
+                coordinator.markResizeFailed(2L, 2400, 1080);
+        assertTrue(fail1.retryable);
+        assertFalse(fail1.exhausted);
+        assertEquals(1080, coordinator.getAppliedRawWidth());
+        assertEquals(576, coordinator.getAppliedDisplayWidth());
+
+        // Identical raw dimensions arriving again are NOT suppressed as already applied
+        ModeBScreenCaptureResizePolicy.PlanResult sameAfterFail =
+                coordinator.prepareIncomingResize(2L, 2400, 1080, 720, 1280);
+        assertEquals(ModeBScreenCaptureResizePolicy.PlanStatus.APPLY_NOW, sameAfterFail.status);
+
+        // Retry succeeds -> clears pending & failure state
+        ModeBScreenCaptureResizePolicy.ResizePlan retryPlan =
+                coordinator.takeScheduledRetry(2L, 720, 1280);
+        assertNotNull(retryPlan);
+        assertTrue(coordinator.markResizeApplied(2L, 2400, 1080, retryPlan.targetDimensions));
+        assertFalse(coordinator.hasPendingForGeneration(2L));
+        assertFalse(coordinator.isRetryExhausted());
+        assertEquals(2400, coordinator.getAppliedRawWidth());
+
+        // Exhaustion after MAX_RETRY_ATTEMPTS stops retrying rather than looping infinitely
+        ModeBScreenCaptureResizePolicy.PlanResult nextFailAttempt =
+                coordinator.prepareIncomingResize(2L, 1920, 1080, 720, 1280);
+        assertEquals(ModeBScreenCaptureResizePolicy.PlanStatus.APPLY_NOW, nextFailAttempt.status);
+        assertTrue(coordinator.markResizeFailed(2L, 1920, 1080).retryable);
+        assertTrue(coordinator.markResizeFailed(2L, 1920, 1080).retryable);
+        ModeBScreenCaptureResizePolicy.ResizeFailureResult exhausted =
+                coordinator.markResizeFailed(2L, 1920, 1080);
+        assertFalse(exhausted.retryable);
+        assertTrue(exhausted.exhausted);
+        assertNull(coordinator.takeScheduledRetry(2L, 720, 1280));
+    }
+
+    @Test
+    public void isolatesStaleGenerationsAndReshareTransitions() {
+        ModeBScreenCaptureResizePolicy.ResizeCoordinator coordinator =
+                new ModeBScreenCaptureResizePolicy.ResizeCoordinator();
+        coordinator.beginGeneration(1L, false, 1080, 2400, 576, 1280);
+        assertEquals(ModeBScreenCaptureResizePolicy.PlanStatus.DEFERRED_PENDING,
+                coordinator.prepareIncomingResize(1L, 2400, 1080, 720, 1280).status);
+
+        // Retiring generation 1 on projection stop clears generation 1 pending state
+        coordinator.retireGeneration(1L);
+        assertFalse(coordinator.hasPendingForGeneration(1L));
+
+        // Begin generation 2 for reshare with Compatibility layer (surfaceReady starts false again)
+        coordinator.beginGeneration(2L, false, 1080, 2400, 576, 1280);
+        assertEquals(ModeBScreenCaptureResizePolicy.PlanStatus.STALE_OR_NO_OP,
+                coordinator.prepareIncomingResize(1L, 1600, 900, 720, 1280).status);
+        assertNull(coordinator.markSurfaceCreatedAndTakePending(1L, 576, 1280, 720, 1280));
+        assertFalse(coordinator.markResizeApplied(1L, 1600, 900,
+                new ModeBScreenCaptureResizePolicy.Dimensions(1280, 720)));
+
+        // Generation 2 pre-surface resize applies once generation 2 VirtualDisplay is created
+        assertEquals(ModeBScreenCaptureResizePolicy.PlanStatus.DEFERRED_PENDING,
+                coordinator.prepareIncomingResize(2L, 2400, 1080, 720, 1280).status);
+        ModeBScreenCaptureResizePolicy.ResizePlan gen2Plan =
+                coordinator.markSurfaceCreatedAndTakePending(2L, 576, 1280, 720, 1280);
+        assertNotNull(gen2Plan);
+        assertEquals(2L, gen2Plan.generation);
+        assertEquals(1280, gen2Plan.targetDimensions.width);
+        assertEquals(576, gen2Plan.targetDimensions.height);
+    }
+
+    @Test
+    public void directEngineAcceptsPreStartResizeImmediately() {
+        ModeBScreenCaptureResizePolicy.ResizeCoordinator coordinator =
+                new ModeBScreenCaptureResizePolicy.ResizeCoordinator();
+        coordinator.beginGeneration(3L, true, 1080, 2400, 576, 1280);
+        assertTrue(coordinator.isDirectEngine());
+        assertTrue(coordinator.isSurfaceReady());
+
+        ModeBScreenCaptureResizePolicy.PlanResult plan =
+                coordinator.prepareIncomingResize(3L, 2400, 1080, 720, 1280);
+        assertEquals(ModeBScreenCaptureResizePolicy.PlanStatus.APPLY_NOW, plan.status);
+        assertNotNull(plan.plan);
+        assertEquals(1280, plan.plan.targetDimensions.width);
+        assertEquals(576, plan.plan.targetDimensions.height);
+    }
 }
+

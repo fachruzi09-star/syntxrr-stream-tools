@@ -13,8 +13,13 @@ public final class ModeBCaptureDiagnosticsTest {
         ModeBCaptureDiagnostics.Snapshot initial = diagnostics.snapshot();
         assertFalse(initial.permissionGranted);
         assertFalse(initial.virtualDisplayCreated);
-        assertFalse(initial.glForwardConfirmed);
+        assertFalse(initial.surfaceFrameArrived);
+        assertFalse(initial.glFrameCallbackSubmitted);
+        assertFalse(initial.glOutputCompletedAckAvailable);
         assertFalse(initial.eglOutputAckAvailable);
+        assertFalse(initial.mediaCodecOutputAckAvailable);
+        assertFalse(initial.rtmpNetworkDeliveryAckAvailable);
+        assertEquals("", initial.resizeFailure);
         assertEquals(0L, initial.capturedFrameCount);
 
         diagnostics.recordPermissionAndEngine(
@@ -30,30 +35,46 @@ public final class ModeBCaptureDiagnosticsTest {
         assertEquals(720, beforeFrame.capturedWidth);
         assertEquals(1280, beforeFrame.capturedHeight);
         assertEquals(0L, beforeFrame.capturedFrameCount);
-        assertFalse(beforeFrame.glForwardConfirmed);
+        assertFalse(beforeFrame.surfaceFrameArrived);
+        assertFalse(beforeFrame.glFrameCallbackSubmitted);
         assertFalse(beforeFrame.eglOutputAckAvailable);
 
-        // Resize increments only when dimensions actually change
+        // Resize increments only when dimensions actually change; failed resize clears once recovered
+        diagnostics.recordResizeFailure(1L, "resize_temporary_error");
+        assertEquals("resize_temporary_error", diagnostics.snapshot().resizeFailure);
+
         diagnostics.recordCapturedResize(1L, 720, 1280, true);
         assertEquals(0, diagnostics.snapshot().resizedCount);
+        assertEquals("", diagnostics.snapshot().resizeFailure);
         diagnostics.recordCapturedResize(1L, 1280, 576, true);
         assertEquals(1, diagnostics.snapshot().resizedCount);
         assertEquals(1280, diagnostics.snapshot().capturedWidth);
         assertEquals(576, diagnostics.snapshot().capturedHeight);
 
-        // Timeout recorded then cleared cleanly when actual SurfaceTexture + GL forwarding arrives
+        // Timeout recorded then cleared cleanly when actual SurfaceTexture arrives
         diagnostics.recordFirstFrameTimeout(1L);
         assertTrue(diagnostics.snapshot().firstFrameTimedOut);
 
-        diagnostics.recordSurfaceFrameArrived(1L, 1710000001000L, true);
+        // Compatibility mode records SurfaceTexture arrival without claiming GL callback submission
+        diagnostics.recordSurfaceFrameArrived(1L, 1710000001000L, false);
+        ModeBCaptureDiagnostics.Snapshot compatFrame = diagnostics.snapshot();
+        assertTrue(compatFrame.surfaceFrameArrived);
+        assertFalse(compatFrame.glFrameCallbackSubmitted);
+        assertFalse(compatFrame.firstFrameTimedOut);
+
+        // Direct callback submission marks glFrameCallbackSubmitted without fabricating downstream acks
         diagnostics.recordSurfaceFrameArrived(1L, 1710000001033L, true);
         ModeBCaptureDiagnostics.Snapshot active = diagnostics.snapshot();
         assertEquals(1710000001000L, active.firstFrameArrivedAtMs);
         assertEquals(1710000001033L, active.lastFrameArrivedAtMs);
         assertEquals(2L, active.capturedFrameCount);
-        assertTrue(active.glForwardConfirmed);
+        assertTrue(active.surfaceFrameArrived);
+        assertTrue(active.glFrameCallbackSubmitted);
         assertFalse(active.firstFrameTimedOut);
+        assertFalse(active.glOutputCompletedAckAvailable);
         assertFalse(active.eglOutputAckAvailable);
+        assertFalse(active.mediaCodecOutputAckAvailable);
+        assertFalse(active.rtmpNetworkDeliveryAckAvailable);
     }
 
     @Test
@@ -65,6 +86,7 @@ public final class ModeBCaptureDiagnosticsTest {
 
         // Stale generation 1 events must be ignored
         diagnostics.recordCapturedResize(1L, 640, 360, true);
+        diagnostics.recordResizeFailure(1L, "stale_resize_error");
         diagnostics.recordSurfaceFrameArrived(1L, 9999L, true);
         diagnostics.recordFirstFrameTimeout(1L);
         diagnostics.recordProjectionStopped(1L, "stale_stop");
@@ -72,8 +94,11 @@ public final class ModeBCaptureDiagnosticsTest {
         ModeBCaptureDiagnostics.Snapshot snap = diagnostics.snapshot();
         assertEquals(720, snap.capturedWidth);
         assertEquals(0L, snap.capturedFrameCount);
+        assertFalse(snap.surfaceFrameArrived);
+        assertFalse(snap.glFrameCallbackSubmitted);
         assertTrue(snap.virtualDisplayCreated);
         assertEquals("", snap.projectionStoppedReason);
+        assertEquals("", snap.resizeFailure);
 
         diagnostics.recordCapturedContentVisible(2L, false);
         diagnostics.recordReshareState("waiting_reshare");
@@ -94,5 +119,6 @@ public final class ModeBCaptureDiagnosticsTest {
         assertEquals("NONE", reset.captureEngine);
         assertTrue(reset.capturedContentVisible);
         assertEquals("", reset.projectionStoppedReason);
+        assertEquals("", reset.resizeFailure);
     }
 }

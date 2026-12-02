@@ -773,6 +773,51 @@ async function runTests(): Promise<void> {
     'invalid screenCaptureLayer never invokes native replaceLiveScene',
   );
 
+  // Reject fractional non-integer rotations instead of rounding to quarter turns
+  for (const fractionalAngle of [90.4, 89.9, 270.1, -90.5, 45]) {
+    let layerRejected = false;
+    try {
+      createModeBScreenCaptureLayer([{ ...screenCaptureElement, rotation: fractionalAngle }]);
+    } catch {
+      layerRejected = true;
+    }
+    assert(layerRejected, `createModeBScreenCaptureLayer rejects rotation ${fractionalAngle}`);
+
+    mock.calls.length = 0;
+    const badStart = await startModeBStream({
+      rtmpUrl: 'rtmps://a.rtmp.example.com/live/stream_key_1',
+      width: 1280,
+      height: 720,
+      videoBitrate: 4_000_000,
+      audioBitrate: 128_000,
+      fps: 30,
+      sceneAssetNamespace: 'scene_valid_12345',
+      overlayElements: snapshot,
+      screenCaptureLayer: { ...screenLayer, rotation: fractionalAngle },
+    });
+    assertEqual(badStart.status, 'error', `startModeBStream rejects rotation ${fractionalAngle}`);
+    assertEqual(
+      mock.calls.some((c) => c.method === 'startStream'),
+      false,
+      `startModeBStream skips native startStream on rotation ${fractionalAngle}`,
+    );
+
+    mock.calls.length = 0;
+    const badReplace = await replaceModeBLiveOverlayScene({
+      overlayElements: snapshot,
+      screenCaptureLayer: { ...screenLayer, rotation: fractionalAngle },
+      transitionOut: { type: 'fade', durationMs: 250 },
+      transitionIn: { type: 'fade', durationMs: 300 },
+      screensaver: { on: false, text: '', mediaType: 'image' },
+    });
+    assertEqual(badReplace.success, false, `replaceModeBLiveOverlayScene rejects rotation ${fractionalAngle}`);
+    assertEqual(
+      mock.calls.some((c) => c.method === 'replaceLiveScene'),
+      false,
+      `replaceModeBLiveOverlayScene skips native replaceLiveScene on rotation ${fractionalAngle}`,
+    );
+  }
+
   const diagPlugin = createMockPlugin({
     async getStatus() {
       return {
@@ -797,13 +842,18 @@ async function runTests(): Promise<void> {
           firstFrameArrivedAtMs: 1710000001000,
           lastFrameArrivedAtMs: 1710000005000,
           capturedFrameCount: 145,
-          glForwardConfirmed: true,
+          surfaceFrameArrived: true,
+          glFrameCallbackSubmitted: false,
+          glOutputCompletedAckAvailable: false,
+          eglOutputAckAvailable: false,
+          mediaCodecOutputAckAvailable: false,
+          rtmpNetworkDeliveryAckAvailable: false,
           firstFrameTimedOut: false,
           capturedContentVisible: true,
           projectionStoppedReason: '',
           reshareState: '',
           rendererFailure: '',
-          eglOutputAckAvailable: false,
+          resizeFailure: '',
         },
       };
     },
@@ -817,8 +867,28 @@ async function runTests(): Promise<void> {
   assertEqual(diagStatus.diagnostics?.capturedWidth, 1280, 'diagnostics preserves capturedWidth');
   assertEqual(diagStatus.diagnostics?.capturedHeight, 576, 'diagnostics preserves capturedHeight');
   assertEqual(diagStatus.diagnostics?.resizedCount, 2, 'diagnostics preserves resizedCount');
-  assertEqual(diagStatus.diagnostics?.glForwardConfirmed, true, 'diagnostics preserves glForwardConfirmed');
+  assertEqual(diagStatus.diagnostics?.surfaceFrameArrived, true, 'diagnostics preserves surfaceFrameArrived');
+  assertEqual(
+    diagStatus.diagnostics?.glFrameCallbackSubmitted,
+    false,
+    'compatibility capture does not falsely claim glFrameCallbackSubmitted',
+  );
+  assertEqual(
+    diagStatus.diagnostics?.glOutputCompletedAckAvailable,
+    false,
+    'diagnostics honestly exposes glOutputCompletedAckAvailable=false',
+  );
   assertEqual(diagStatus.diagnostics?.eglOutputAckAvailable, false, 'diagnostics honestly exposes eglOutputAckAvailable=false');
+  assertEqual(
+    diagStatus.diagnostics?.mediaCodecOutputAckAvailable,
+    false,
+    'diagnostics honestly exposes mediaCodecOutputAckAvailable=false',
+  );
+  assertEqual(
+    diagStatus.diagnostics?.rtmpNetworkDeliveryAckAvailable,
+    false,
+    'diagnostics honestly exposes rtmpNetworkDeliveryAckAvailable=false',
+  );
 
   const diagStreamEvents: ModeBStreamSnapshot[] = [];
   const diagSub = await onModeBStreamState((s) => diagStreamEvents.push(s));
@@ -840,18 +910,25 @@ async function runTests(): Promise<void> {
       firstFrameArrivedAtMs: 1710000001000,
       lastFrameArrivedAtMs: 1710000005000,
       capturedFrameCount: 145,
-      glForwardConfirmed: true,
+      surfaceFrameArrived: true,
+      glFrameCallbackSubmitted: true,
+      glOutputCompletedAckAvailable: false,
+      eglOutputAckAvailable: false,
+      mediaCodecOutputAckAvailable: false,
+      rtmpNetworkDeliveryAckAvailable: false,
       firstFrameTimedOut: false,
       capturedContentVisible: false,
       projectionStoppedReason: 'callback_onStop',
       reshareState: 'reshare_waiting',
       rendererFailure: '',
-      eglOutputAckAvailable: false,
+      resizeFailure: 'gagal resize sementara',
     },
   });
   assertEqual(diagStreamEvents.length, 1, 'streamState delivers diagnostics payload');
   assertEqual(diagStreamEvents[0].diagnostics?.projectionStoppedReason, 'callback_onStop', 'streamState preserves projectionStoppedReason');
   assertEqual(diagStreamEvents[0].diagnostics?.reshareState, 'reshare_waiting', 'streamState preserves reshareState');
+  assertEqual(diagStreamEvents[0].diagnostics?.glFrameCallbackSubmitted, true, 'streamState preserves glFrameCallbackSubmitted');
+  assertEqual(diagStreamEvents[0].diagnostics?.resizeFailure, 'gagal resize sementara', 'streamState preserves resizeFailure');
   await diagSub?.remove();
 
   await __resetNativeStreamingBridgeForTests();

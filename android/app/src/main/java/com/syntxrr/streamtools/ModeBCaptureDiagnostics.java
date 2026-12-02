@@ -2,9 +2,9 @@ package com.syntxrr.streamtools;
 
 /**
  * Thread-safe layered telemetry for Mode B MediaProjection capture stages.
- * Separates OS consent, VirtualDisplay creation, SurfaceTexture frame arrival,
- * GL input forwarding, and upstream EGL/RTMP limits without recording URLs,
- * stream keys, or captured image contents.
+ * Keeps OS consent, VirtualDisplay creation, SurfaceTexture frame arrival,
+ * GL frame-forward callback submission, and unacknowledged downstream stages
+ * strictly distinct without recording URLs, stream keys, or captured pixels.
  */
 final class ModeBCaptureDiagnostics {
     static final class Snapshot {
@@ -17,17 +17,25 @@ final class ModeBCaptureDiagnostics {
         final int capturedWidth;
         final int capturedHeight;
         final int resizedCount;
+        final boolean surfaceFrameArrived;
         final long firstFrameArrivedAtMs;
         final long lastFrameArrivedAtMs;
         final long capturedFrameCount;
-        final boolean glForwardConfirmed;
+        // True only when the app successfully invoked RootEncoder's glInterface.onFrameAvailable
+        // callback; never asserts GL shader consumption, FBO completion, or EGL swap success.
+        final boolean glFrameCallbackSubmitted;
         final boolean firstFrameTimedOut;
         final boolean capturedContentVisible;
         final String projectionStoppedReason;
         final String reshareState;
         final String rendererFailure;
-        // RootEncoder 2.8.1 upstream dependency does not expose per-frame EGL swap acks.
+        final String resizeFailure;
+        // Downstream pipeline acknowledgements remain explicitly false while RootEncoder 2.8.1
+        // does not expose per-frame completion callbacks for these stages.
+        final boolean glOutputCompletedAckAvailable = false;
         final boolean eglOutputAckAvailable = false;
+        final boolean mediaCodecOutputAckAvailable = false;
+        final boolean rtmpNetworkDeliveryAckAvailable = false;
 
         Snapshot(boolean permissionGranted,
                  long projectionGeneration,
@@ -41,12 +49,13 @@ final class ModeBCaptureDiagnostics {
                  long firstFrameArrivedAtMs,
                  long lastFrameArrivedAtMs,
                  long capturedFrameCount,
-                 boolean glForwardConfirmed,
+                 boolean glFrameCallbackSubmitted,
                  boolean firstFrameTimedOut,
                  boolean capturedContentVisible,
                  String projectionStoppedReason,
                  String reshareState,
-                 String rendererFailure) {
+                 String rendererFailure,
+                 String resizeFailure) {
             this.permissionGranted = permissionGranted;
             this.projectionGeneration = projectionGeneration;
             this.captureEngine = captureEngine == null ? "NONE" : captureEngine;
@@ -59,12 +68,14 @@ final class ModeBCaptureDiagnostics {
             this.firstFrameArrivedAtMs = Math.max(0L, firstFrameArrivedAtMs);
             this.lastFrameArrivedAtMs = Math.max(0L, lastFrameArrivedAtMs);
             this.capturedFrameCount = Math.max(0L, capturedFrameCount);
-            this.glForwardConfirmed = glForwardConfirmed;
+            this.surfaceFrameArrived = this.capturedFrameCount > 0L;
+            this.glFrameCallbackSubmitted = glFrameCallbackSubmitted;
             this.firstFrameTimedOut = firstFrameTimedOut;
             this.capturedContentVisible = capturedContentVisible;
             this.projectionStoppedReason = safeText(projectionStoppedReason);
             this.reshareState = safeText(reshareState);
             this.rendererFailure = safeText(rendererFailure);
+            this.resizeFailure = safeText(resizeFailure);
         }
 
         private static String safeText(String raw) {
@@ -85,12 +96,13 @@ final class ModeBCaptureDiagnostics {
     private long firstFrameArrivedAtMs;
     private long lastFrameArrivedAtMs;
     private long capturedFrameCount;
-    private boolean glForwardConfirmed;
+    private boolean glFrameCallbackSubmitted;
     private boolean firstFrameTimedOut;
     private boolean capturedContentVisible = true;
     private String projectionStoppedReason = "";
     private String reshareState = "";
     private String rendererFailure = "";
+    private String resizeFailure = "";
 
     void reset() {
         synchronized (lock) {
@@ -106,12 +118,13 @@ final class ModeBCaptureDiagnostics {
             firstFrameArrivedAtMs = 0L;
             lastFrameArrivedAtMs = 0L;
             capturedFrameCount = 0L;
-            glForwardConfirmed = false;
+            glFrameCallbackSubmitted = false;
             firstFrameTimedOut = false;
             capturedContentVisible = true;
             projectionStoppedReason = "";
             reshareState = "";
             rendererFailure = "";
+            resizeFailure = "";
         }
     }
 
@@ -127,9 +140,10 @@ final class ModeBCaptureDiagnostics {
             virtualDisplayCreated = false;
             virtualDisplayFailedReason = "";
             firstFrameTimedOut = false;
-            glForwardConfirmed = false;
+            glFrameCallbackSubmitted = false;
             capturedContentVisible = true;
             projectionStoppedReason = "";
+            resizeFailure = "";
         }
     }
 
@@ -159,13 +173,21 @@ final class ModeBCaptureDiagnostics {
             boolean changed = width != capturedWidth || height != capturedHeight;
             capturedWidth = width;
             capturedHeight = height;
+            resizeFailure = "";
             if (countAsResize && changed) {
                 resizedCount++;
             }
         }
     }
 
-    void recordSurfaceFrameArrived(long generation, long timestampMs, boolean glForwarded) {
+    void recordResizeFailure(long generation, String failure) {
+        synchronized (lock) {
+            if (generation != projectionGeneration && projectionGeneration > 0L) return;
+            resizeFailure = failure == null ? "" : failure.trim();
+        }
+    }
+
+    void recordSurfaceFrameArrived(long generation, long timestampMs, boolean glCallbackSubmitted) {
         synchronized (lock) {
             if (generation != projectionGeneration) return;
             long safeTs = Math.max(0L, timestampMs);
@@ -176,8 +198,8 @@ final class ModeBCaptureDiagnostics {
                 lastFrameArrivedAtMs = safeTs;
             }
             capturedFrameCount++;
-            if (glForwarded) {
-                glForwardConfirmed = true;
+            if (glCallbackSubmitted) {
+                glFrameCallbackSubmitted = true;
             }
             firstFrameTimedOut = false;
         }
@@ -232,12 +254,13 @@ final class ModeBCaptureDiagnostics {
                     firstFrameArrivedAtMs,
                     lastFrameArrivedAtMs,
                     capturedFrameCount,
-                    glForwardConfirmed,
+                    glFrameCallbackSubmitted,
                     firstFrameTimedOut,
                     capturedContentVisible,
                     projectionStoppedReason,
                     reshareState,
-                    rendererFailure
+                    rendererFailure,
+                    resizeFailure
             );
         }
     }

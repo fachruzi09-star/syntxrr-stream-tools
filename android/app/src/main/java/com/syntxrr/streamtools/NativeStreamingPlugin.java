@@ -659,11 +659,15 @@ public final class NativeStreamingPlugin extends Plugin implements ModeBStreamSe
             diag.put("captureLayerEnabled", d.captureLayerEnabled);
             diag.put("virtualDisplayCreated", d.virtualDisplayCreated);
             diag.put("resizedCount", d.resizedCount);
+            diag.put("surfaceFrameArrived", d.surfaceFrameArrived);
             diag.put("capturedFrameCount", d.capturedFrameCount);
-            diag.put("glForwardConfirmed", d.glForwardConfirmed);
+            diag.put("glFrameCallbackSubmitted", d.glFrameCallbackSubmitted);
             diag.put("firstFrameTimedOut", d.firstFrameTimedOut);
             diag.put("capturedContentVisible", d.capturedContentVisible);
+            diag.put("glOutputCompletedAckAvailable", d.glOutputCompletedAckAvailable);
             diag.put("eglOutputAckAvailable", d.eglOutputAckAvailable);
+            diag.put("mediaCodecOutputAckAvailable", d.mediaCodecOutputAckAvailable);
+            diag.put("rtmpNetworkDeliveryAckAvailable", d.rtmpNetworkDeliveryAckAvailable);
             if (d.capturedWidth > 0 && d.capturedHeight > 0) {
                 diag.put("capturedWidth", d.capturedWidth);
                 diag.put("capturedHeight", d.capturedHeight);
@@ -685,6 +689,9 @@ public final class NativeStreamingPlugin extends Plugin implements ModeBStreamSe
             }
             if (!d.rendererFailure.isEmpty()) {
                 diag.put("rendererFailure", d.rendererFailure);
+            }
+            if (!d.resizeFailure.isEmpty()) {
+                diag.put("resizeFailure", d.resizeFailure);
             }
             payload.put("diagnostics", diag);
         }

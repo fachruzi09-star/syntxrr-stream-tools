@@ -22,7 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 final class ModeBScreenCaptureVideoSource extends VideoSource {
     interface FrameForwarder {
-        void onFrameAvailable(SurfaceTexture surfaceTexture);
+        boolean onFrameAvailable(SurfaceTexture surfaceTexture);
     }
 
     interface FirstFrameCallback {
@@ -94,15 +94,26 @@ final class ModeBScreenCaptureVideoSource extends VideoSource {
             if (captureWidth == alignedW && captureHeight == alignedH) {
                 return false;
             }
+            if (inputTexture != null && virtualDisplay != null) {
+                int prevW = captureWidth > 0 ? captureWidth : encoderWidth;
+                int prevH = captureHeight > 0 ? captureHeight : encoderHeight;
+                try {
+                    inputTexture.setDefaultBufferSize(alignedW, alignedH);
+                    int densityDpi = context.getResources().getDisplayMetrics().densityDpi;
+                    virtualDisplay.resize(alignedW, alignedH, densityDpi);
+                    captureWidth = alignedW;
+                    captureHeight = alignedH;
+                    return true;
+                } catch (RuntimeException resizeFailure) {
+                    if (prevW > 0 && prevH > 0) {
+                        try { inputTexture.setDefaultBufferSize(prevW, prevH); } catch (RuntimeException ignored) { }
+                    }
+                    throw resizeFailure;
+                }
+            }
             captureWidth = alignedW;
             captureHeight = alignedH;
-            if (inputTexture != null && virtualDisplay != null) {
-                inputTexture.setDefaultBufferSize(alignedW, alignedH);
-                int densityDpi = context.getResources().getDisplayMetrics().densityDpi;
-                virtualDisplay.resize(alignedW, alignedH, densityDpi);
-                return true;
-            }
-            return false;
+            return true;
         }
     }
 
@@ -172,10 +183,11 @@ final class ModeBScreenCaptureVideoSource extends VideoSource {
             }
 
             try {
-                if (frameForwarder != null) frameForwarder.onFrameAvailable(frame);
+                boolean glCallbackSubmitted = frameForwarder != null && frameForwarder.onFrameAvailable(frame);
                 ModeBCaptureDiagnostics diagnostics = captureDiagnostics;
                 if (diagnostics != null) {
-                    diagnostics.recordSurfaceFrameArrived(callbackGeneration, System.currentTimeMillis(), true);
+                    diagnostics.recordSurfaceFrameArrived(
+                            callbackGeneration, System.currentTimeMillis(), glCallbackSubmitted);
                 }
             } catch (RuntimeException renderQueueClosed) {
                 if (!stopping.get()) throw renderQueueClosed;

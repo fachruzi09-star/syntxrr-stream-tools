@@ -174,8 +174,10 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
     private ValueAnimator sceneTransitionAnimator;
     private ModeBScreenCaptureVideoSource directScreenCaptureVideoSource;
     private ModeBDirectAspectFilterRender directAspectFilterRender;
-    private int lastReportedCaptureRawWidth;
-    private int lastReportedCaptureRawHeight;
+    private final ModeBScreenCaptureResizePolicy.ResizeCoordinator captureResizeCoordinator =
+            new ModeBScreenCaptureResizePolicy.ResizeCoordinator();
+    private static final long RESIZE_RETRY_DELAY_MS = 150L;
+    private Runnable pendingResizeRetryTask;
     private int activeCaptureDisplayWidth;
     private int activeCaptureDisplayHeight;
     private DisplayManager.DisplayListener captureDisplayListener;
@@ -527,14 +529,20 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         CAPTURE_DIAGNOSTICS.reset();
         CAPTURE_DIAGNOSTICS.recordPermissionAndEngine(true, projectionGeneration, captureEngine, true);
 
+        cancelPendingResizeRetry();
         int[] initialCaptureSize = resolveCurrentCaptureDisplayDimensions();
         ModeBScreenCaptureResizePolicy.Dimensions resolvedCaptureDims =
                 ModeBScreenCaptureResizePolicy.resolveVirtualDisplaySize(
                         initialCaptureSize[0], initialCaptureSize[1], width, height);
-        lastReportedCaptureRawWidth = initialCaptureSize[0];
-        lastReportedCaptureRawHeight = initialCaptureSize[1];
         activeCaptureDisplayWidth = resolvedCaptureDims.width;
         activeCaptureDisplayHeight = resolvedCaptureDims.height;
+        captureResizeCoordinator.beginGeneration(
+                projectionGeneration,
+                captureEngine == ModeBCaptureEnginePolicy.Engine.DIRECT_SCREEN_SOURCE,
+                initialCaptureSize[0],
+                initialCaptureSize[1],
+                resolvedCaptureDims.width,
+                resolvedCaptureDims.height);
         CAPTURE_DIAGNOSTICS.recordCapturedResize(
                 projectionGeneration, activeCaptureDisplayWidth, activeCaptureDisplayHeight, false);
 
@@ -754,6 +762,8 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
     private void enterReshareWaiting(long stoppedGeneration) {
         if (stoppedGeneration != projectionGeneration || reshareWaiting || reshareInProgress) return;
         MAIN.removeCallbacks(screenCaptureReadyTimeout);
+        cancelPendingResizeRetry();
+        captureResizeCoordinator.retireGeneration(stoppedGeneration);
         unregisterCaptureDisplayListener();
         screenCaptureFirstFrameReady.set(false);
         reshareWaiting = true;
@@ -912,14 +922,20 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         capturedContentVisible = true;
         CAPTURE_DIAGNOSTICS.recordPermissionAndEngine(true, newGeneration, captureEngine, screenCaptureLayerRequired);
         CAPTURE_DIAGNOSTICS.recordReshareState("resharing");
+        cancelPendingResizeRetry();
         int[] currentCaptureSize = resolveCurrentCaptureDisplayDimensions();
         ModeBScreenCaptureResizePolicy.Dimensions reshareDims =
                 ModeBScreenCaptureResizePolicy.resolveVirtualDisplaySize(
                         currentCaptureSize[0], currentCaptureSize[1], streamOutputWidth, streamOutputHeight);
-        lastReportedCaptureRawWidth = currentCaptureSize[0];
-        lastReportedCaptureRawHeight = currentCaptureSize[1];
         activeCaptureDisplayWidth = reshareDims.width;
         activeCaptureDisplayHeight = reshareDims.height;
+        captureResizeCoordinator.beginGeneration(
+                newGeneration,
+                captureEngine == ModeBCaptureEnginePolicy.Engine.DIRECT_SCREEN_SOURCE,
+                currentCaptureSize[0],
+                currentCaptureSize[1],
+                reshareDims.width,
+                reshareDims.height);
         CAPTURE_DIAGNOSTICS.recordCapturedResize(
                 newGeneration, activeCaptureDisplayWidth, activeCaptureDisplayHeight, false);
         projectionCallback = new MediaProjection.Callback() {
@@ -1003,6 +1019,7 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
     }
 
     private void attachFreshProjectionToCompatibilityLayer(MediaProjection projection, long generation) {
+        ModeBScreenCaptureResizePolicy.ResizePlan pendingResizePlan = null;
         synchronized (screenCaptureLock) {
             if (stopRequested.get() || cleanedUp.get() || projection != mediaProjection) {
                 throw new IllegalStateException("Sesi berubah sebelum layar baru dipasang.");
@@ -1048,10 +1065,15 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
                         }, MAIN);
                 if (screenCaptureVirtualDisplay == null) throw new IllegalStateException("Android gagal membuat VirtualDisplay baru.");
                 CAPTURE_DIAGNOSTICS.recordVirtualDisplayCreated(generation, targetW, targetH);
+                pendingResizePlan = captureResizeCoordinator.markSurfaceCreatedAndTakePending(
+                        generation, targetW, targetH, streamOutputWidth, streamOutputHeight);
             } catch (RuntimeException creationFailure) {
                 CAPTURE_DIAGNOSTICS.recordVirtualDisplayFailed(generation, creationFailure.getMessage());
                 throw creationFailure;
             }
+        }
+        if (pendingResizePlan != null) {
+            applyResizePlan(pendingResizePlan);
         }
     }
 
@@ -1140,6 +1162,8 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
     private void returnReshareToWaiting(long expectedGeneration, String message) {
         if (expectedGeneration != projectionGeneration || stopRequested.get() || cleanedUp.get()) return;
         MAIN.removeCallbacks(reshareFrameTimeout);
+        cancelPendingResizeRetry();
+        captureResizeCoordinator.retireGeneration(expectedGeneration);
         unregisterCaptureDisplayListener();
         reshareInProgress = false;
         reshareFinishing = false;
@@ -1405,7 +1429,9 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
                     RtmpStream current = stream;
                     if (current != null && !stopRequested.get()) {
                         current.getGlInterface().onFrameAvailable(surfaceTexture);
+                        return true;
                     }
+                    return false;
                 },
                 expectedGeneration -> MAIN.post(() -> {
                     if (!ModeBProjectionFramePolicy.shouldAcceptFrame(
@@ -1666,8 +1692,10 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
     private void createScreenCaptureVirtualDisplay(SurfaceTexture surfaceTexture, int width, int height) {
         String failureMessage = null;
         final long expectedProjectionGeneration = projectionGeneration;
+        ModeBScreenCaptureResizePolicy.ResizePlan pendingResizePlan = null;
         synchronized (screenCaptureLock) {
-            if (stopRequested.get() || cleanedUp.get() || mediaProjection == null) return;
+            if (stopRequested.get() || cleanedUp.get() || mediaProjection == null
+                    || expectedProjectionGeneration != projectionGeneration) return;
             if (!screenCaptureGuard.tryBeginCreation()) return;
             try {
                 if (screenCaptureFilterRender == null || surfaceTexture == null) {
@@ -1713,6 +1741,8 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
                     throw new IllegalStateException("Android gagal membuat VirtualDisplay untuk layer Tangkapan Layar.");
                 }
                 CAPTURE_DIAGNOSTICS.recordVirtualDisplayCreated(expectedProjectionGeneration, targetW, targetH);
+                pendingResizePlan = captureResizeCoordinator.markSurfaceCreatedAndTakePending(
+                        expectedProjectionGeneration, targetW, targetH, width, height);
             } catch (RuntimeException exception) {
                 CAPTURE_DIAGNOSTICS.recordVirtualDisplayFailed(expectedProjectionGeneration, exception.getMessage());
                 failureMessage = "Gagal menghubungkan MediaProjection ke compositor: "
@@ -1721,66 +1751,186 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         }
         if (failureMessage != null) {
             endSession("error", failureMessage);
+            return;
+        }
+        if (pendingResizePlan != null) {
+            applyResizePlan(pendingResizePlan);
         }
         // Do not publish LIVE here. The first real projection buffer callback is the
         // readiness boundary and will cancel the timeout after SurfaceTexture receives it.
+    }
+
+    private void cancelPendingResizeRetry() {
+        Runnable retryTask = pendingResizeRetryTask;
+        pendingResizeRetryTask = null;
+        if (retryTask != null) {
+            MAIN.removeCallbacks(retryTask);
+        }
     }
 
     private void handleCapturedContentResize(long expectedGeneration, int rawWidth, int rawHeight) {
         if (expectedGeneration != projectionGeneration || stopRequested.get()
                 || cleanedUp.get() || mediaProjection == null || stream == null) return;
         if (rawWidth <= 0 || rawHeight <= 0 || streamOutputWidth <= 0 || streamOutputHeight <= 0) return;
-        if (rawWidth == lastReportedCaptureRawWidth && rawHeight == lastReportedCaptureRawHeight) return;
 
+        ModeBScreenCaptureResizePolicy.PlanResult planResult;
+        if (captureEngine == ModeBCaptureEnginePolicy.Engine.COMPATIBILITY_OBJECT_LAYER) {
+            synchronized (screenCaptureLock) {
+                if (expectedGeneration != projectionGeneration || stopRequested.get()
+                        || cleanedUp.get() || mediaProjection == null || stream == null) return;
+                planResult = captureResizeCoordinator.prepareIncomingResize(
+                        expectedGeneration, rawWidth, rawHeight, streamOutputWidth, streamOutputHeight);
+            }
+        } else if (captureEngine == ModeBCaptureEnginePolicy.Engine.DIRECT_SCREEN_SOURCE) {
+            planResult = captureResizeCoordinator.prepareIncomingResize(
+                    expectedGeneration, rawWidth, rawHeight, streamOutputWidth, streamOutputHeight);
+        } else {
+            return;
+        }
+
+        if (planResult.status != ModeBScreenCaptureResizePolicy.PlanStatus.APPLY_NOW
+                || planResult.plan == null) {
+            return;
+        }
+        cancelPendingResizeRetry();
+        applyResizePlan(planResult.plan);
+    }
+
+    private void applyResizePlan(ModeBScreenCaptureResizePolicy.ResizePlan plan) {
+        if (plan == null || plan.generation != projectionGeneration || stopRequested.get()
+                || cleanedUp.get() || mediaProjection == null || stream == null) return;
+        if (streamOutputWidth <= 0 || streamOutputHeight <= 0) return;
         try {
-            ModeBScreenCaptureResizePolicy.Dimensions targetDims =
-                    ModeBScreenCaptureResizePolicy.resolveVirtualDisplaySize(
-                            rawWidth, rawHeight, streamOutputWidth, streamOutputHeight);
-            lastReportedCaptureRawWidth = rawWidth;
-            lastReportedCaptureRawHeight = rawHeight;
-
             if (captureEngine == ModeBCaptureEnginePolicy.Engine.DIRECT_SCREEN_SOURCE) {
-                if (directScreenCaptureVideoSource != null) {
-                    directScreenCaptureVideoSource.updateCaptureDimensions(
-                            targetDims.width, targetDims.height, expectedGeneration);
-                }
-                if (directAspectFilterRender != null) {
-                    ModeBScreenCaptureResizePolicy.DirectContentScale scale =
-                            ModeBScreenCaptureResizePolicy.resolveDirectContentScale(
-                                    targetDims.width, targetDims.height, streamOutputWidth, streamOutputHeight);
-                    directAspectFilterRender.setContentScale(scale.scaleX, scale.scaleY);
-                }
-                activeCaptureDisplayWidth = targetDims.width;
-                activeCaptureDisplayHeight = targetDims.height;
-                CAPTURE_DIAGNOSTICS.recordCapturedResize(
-                        expectedGeneration, targetDims.width, targetDims.height, true);
+                applyDirectResizePlan(plan);
             } else if (captureEngine == ModeBCaptureEnginePolicy.Engine.COMPATIBILITY_OBJECT_LAYER) {
-                synchronized (screenCaptureLock) {
-                    if (stopRequested.get() || cleanedUp.get() || expectedGeneration != projectionGeneration) return;
-                    if (screenCaptureVirtualDisplay != null && screenCaptureSurfaceTexture != null) {
-                        screenCaptureLayerWidth = targetDims.width;
-                        screenCaptureLayerHeight = targetDims.height;
-                        screenCaptureSurfaceTexture.setDefaultBufferSize(targetDims.width, targetDims.height);
-                        screenCaptureVirtualDisplay.resize(
-                                targetDims.width, targetDims.height, getResources().getDisplayMetrics().densityDpi);
-                        if (screenCaptureFilterRender != null && activeCaptureSpec != null) {
-                            ModeBScreenCaptureGeometry.Result geometry = ModeBScreenCaptureGeometry.fit(
-                                    streamOutputWidth, streamOutputHeight, activeCaptureSpec,
-                                    targetDims.width, targetDims.height);
-                            screenCaptureFilterRender.setScale(geometry.scaleXPercent, geometry.scaleYPercent);
-                            screenCaptureFilterRender.setPosition(geometry.positionXPercent, geometry.positionYPercent);
-                            screenCaptureFilterRender.setRotation(geometry.spriteRotation);
-                        }
-                        activeCaptureDisplayWidth = targetDims.width;
-                        activeCaptureDisplayHeight = targetDims.height;
-                        CAPTURE_DIAGNOSTICS.recordCapturedResize(
-                                expectedGeneration, targetDims.width, targetDims.height, true);
-                    }
-                }
+                applyCompatibilityResizePlan(plan);
             }
         } catch (RuntimeException resizeFailure) {
-            CAPTURE_DIAGNOSTICS.recordRendererFailure(
-                    "Penyesuaian ukuran Tangkapan Layar gagal: " + safeMessage(resizeFailure, "gagal resize VirtualDisplay."));
+            handleResizeFailure(plan, resizeFailure);
+        }
+    }
+
+    private void applyDirectResizePlan(ModeBScreenCaptureResizePolicy.ResizePlan plan) {
+        ModeBScreenCaptureResizePolicy.Dimensions targetDims = plan.targetDimensions;
+        if (directScreenCaptureVideoSource != null
+                && !captureResizeCoordinator.matchesActiveDisplaySize(
+                        plan.generation, targetDims.width, targetDims.height)) {
+            directScreenCaptureVideoSource.updateCaptureDimensions(
+                    targetDims.width, targetDims.height, plan.generation);
+        }
+        if (directAspectFilterRender != null) {
+            ModeBScreenCaptureResizePolicy.DirectContentScale scale =
+                    ModeBScreenCaptureResizePolicy.resolveDirectContentScale(
+                            targetDims.width, targetDims.height, streamOutputWidth, streamOutputHeight);
+            directAspectFilterRender.setContentScale(scale.scaleX, scale.scaleY);
+        }
+        activeCaptureDisplayWidth = targetDims.width;
+        activeCaptureDisplayHeight = targetDims.height;
+        boolean displayChanged = captureResizeCoordinator.markResizeApplied(
+                plan.generation, plan.rawWidth, plan.rawHeight, targetDims);
+        CAPTURE_DIAGNOSTICS.recordCapturedResize(
+                plan.generation, targetDims.width, targetDims.height, displayChanged);
+    }
+
+    private void applyCompatibilityResizePlan(ModeBScreenCaptureResizePolicy.ResizePlan plan) {
+        ModeBScreenCaptureResizePolicy.Dimensions targetDims = plan.targetDimensions;
+        synchronized (screenCaptureLock) {
+            if (stopRequested.get() || cleanedUp.get() || mediaProjection == null
+                    || plan.generation != projectionGeneration) return;
+            if (screenCaptureVirtualDisplay == null || screenCaptureSurfaceTexture == null) {
+                return;
+            }
+            if (captureResizeCoordinator.matchesActiveDisplaySize(
+                    plan.generation, targetDims.width, targetDims.height)) {
+                boolean displayChanged = captureResizeCoordinator.markResizeApplied(
+                        plan.generation, plan.rawWidth, plan.rawHeight, targetDims);
+                CAPTURE_DIAGNOSTICS.recordCapturedResize(
+                        plan.generation, targetDims.width, targetDims.height, displayChanged);
+                return;
+            }
+            int prevLayerWidth = screenCaptureLayerWidth > 0 ? screenCaptureLayerWidth : activeCaptureDisplayWidth;
+            int prevLayerHeight = screenCaptureLayerHeight > 0 ? screenCaptureLayerHeight : activeCaptureDisplayHeight;
+            try {
+                screenCaptureSurfaceTexture.setDefaultBufferSize(targetDims.width, targetDims.height);
+                screenCaptureVirtualDisplay.resize(
+                        targetDims.width, targetDims.height, getResources().getDisplayMetrics().densityDpi);
+            } catch (RuntimeException resizeFailure) {
+                if (prevLayerWidth > 0 && prevLayerHeight > 0) {
+                    try {
+                        screenCaptureSurfaceTexture.setDefaultBufferSize(prevLayerWidth, prevLayerHeight);
+                    } catch (RuntimeException ignored) { }
+                }
+                throw resizeFailure;
+            }
+            screenCaptureLayerWidth = targetDims.width;
+            screenCaptureLayerHeight = targetDims.height;
+            if (screenCaptureFilterRender != null && activeCaptureSpec != null) {
+                ModeBScreenCaptureGeometry.Result geometry = ModeBScreenCaptureGeometry.fit(
+                        streamOutputWidth, streamOutputHeight, activeCaptureSpec,
+                        targetDims.width, targetDims.height);
+                screenCaptureFilterRender.setScale(geometry.scaleXPercent, geometry.scaleYPercent);
+                screenCaptureFilterRender.setPosition(geometry.positionXPercent, geometry.positionYPercent);
+                screenCaptureFilterRender.setRotation(geometry.spriteRotation);
+            }
+            activeCaptureDisplayWidth = targetDims.width;
+            activeCaptureDisplayHeight = targetDims.height;
+            boolean displayChanged = captureResizeCoordinator.markResizeApplied(
+                    plan.generation, plan.rawWidth, plan.rawHeight, targetDims);
+            CAPTURE_DIAGNOSTICS.recordCapturedResize(
+                    plan.generation, targetDims.width, targetDims.height, displayChanged);
+        }
+    }
+
+    private void handleResizeFailure(ModeBScreenCaptureResizePolicy.ResizePlan plan,
+                                     RuntimeException resizeFailure) {
+        if (plan == null || plan.generation != projectionGeneration || stopRequested.get()
+                || cleanedUp.get() || mediaProjection == null || stream == null) return;
+        String detail = "Penyesuaian ukuran Tangkapan Layar gagal: "
+                + safeMessage(resizeFailure, "gagal resize VirtualDisplay.");
+        CAPTURE_DIAGNOSTICS.recordResizeFailure(plan.generation, detail);
+        ModeBScreenCaptureResizePolicy.ResizeFailureResult failureResult =
+                captureResizeCoordinator.markResizeFailed(plan.generation, plan.rawWidth, plan.rawHeight);
+        if (failureResult.retryable) {
+            cancelPendingResizeRetry();
+            final long retryGeneration = plan.generation;
+            Runnable retryTask = () -> executeScheduledResizeRetry(retryGeneration);
+            pendingResizeRetryTask = retryTask;
+            MAIN.postDelayed(retryTask, RESIZE_RETRY_DELAY_MS);
+            return;
+        }
+        cancelPendingResizeRetry();
+        String exhaustedMessage = "Penyesuaian ukuran Tangkapan Layar gagal setelah "
+                + failureResult.attemptCount + "x percobaan ulang: "
+                + safeMessage(resizeFailure, "gagal resize VirtualDisplay.");
+        CAPTURE_DIAGNOSTICS.recordResizeFailure(plan.generation, exhaustedMessage);
+        CAPTURE_DIAGNOSTICS.recordRendererFailure(exhaustedMessage);
+        endSession("error", exhaustedMessage);
+    }
+
+    private void executeScheduledResizeRetry(long expectedGeneration) {
+        pendingResizeRetryTask = null;
+        if (expectedGeneration != projectionGeneration || stopRequested.get()
+                || cleanedUp.get() || mediaProjection == null || stream == null
+                || streamOutputWidth <= 0 || streamOutputHeight <= 0) {
+            return;
+        }
+        ModeBScreenCaptureResizePolicy.ResizePlan retryPlan;
+        if (captureEngine == ModeBCaptureEnginePolicy.Engine.COMPATIBILITY_OBJECT_LAYER) {
+            synchronized (screenCaptureLock) {
+                if (expectedGeneration != projectionGeneration || stopRequested.get()
+                        || cleanedUp.get() || mediaProjection == null || stream == null) return;
+                retryPlan = captureResizeCoordinator.takeScheduledRetry(
+                        expectedGeneration, streamOutputWidth, streamOutputHeight);
+            }
+        } else if (captureEngine == ModeBCaptureEnginePolicy.Engine.DIRECT_SCREEN_SOURCE) {
+            retryPlan = captureResizeCoordinator.takeScheduledRetry(
+                    expectedGeneration, streamOutputWidth, streamOutputHeight);
+        } else {
+            return;
+        }
+        if (retryPlan != null) {
+            applyResizePlan(retryPlan);
         }
     }
 
@@ -2768,8 +2918,8 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         screenCaptureVirtualDisplay = null;
         directScreenCaptureVideoSource = null;
         directAspectFilterRender = null;
-        lastReportedCaptureRawWidth = 0;
-        lastReportedCaptureRawHeight = 0;
+        cancelPendingResizeRetry();
+        captureResizeCoordinator.reset();
         activeCaptureDisplayWidth = 0;
         activeCaptureDisplayHeight = 0;
         unregisterCaptureDisplayListener();
@@ -2865,6 +3015,8 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         stopStreamHealthMonitor();
         MAIN.removeCallbacks(screenCaptureReadyTimeout);
         MAIN.removeCallbacks(reshareFrameTimeout);
+        cancelPendingResizeRetry();
+        captureResizeCoordinator.retireGeneration(projectionGeneration);
         unregisterCaptureDisplayListener();
         directAspectFilterRender = null;
         cancelHostWaitAnimator();

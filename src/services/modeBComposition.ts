@@ -166,10 +166,14 @@ export function createModeBScreenCaptureLayer(
     throw new Error('Mode B saat ini mendukung Crop Mode “Fit” untuk layer Tangkapan Layar.');
   }
 
-  if (capture.rotation !== undefined && (typeof capture.rotation !== 'number' || !Number.isFinite(capture.rotation))) {
+  const rawRotation = capture.rotation === undefined ? 0 : capture.rotation;
+  if (typeof rawRotation !== 'number' || !Number.isFinite(rawRotation)) {
     throw new Error('Rotasi Tangkapan Layar Mode B tidak valid.');
   }
-  const rotation = ((Math.round(finite(capture.rotation, 0)) % 360) + 360) % 360;
+  if (!Number.isInteger(rawRotation)) {
+    throw new Error('Rotasi Tangkapan Layar Mode B saat ini hanya mendukung 0°, 90°, 180°, atau 270°.');
+  }
+  const rotation = ((rawRotation % 360) + 360) % 360;
   if (![0, 90, 180, 270].includes(rotation)) {
     throw new Error('Rotasi Tangkapan Layar Mode B saat ini hanya mendukung 0°, 90°, 180°, atau 270°.');
   }

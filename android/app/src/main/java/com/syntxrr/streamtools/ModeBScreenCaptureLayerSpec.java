@@ -101,10 +101,7 @@ final class ModeBScreenCaptureLayerSpec {
                 throw new IllegalArgumentException("Opasitas layer Tangkapan Layar Mode B harus lebih besar dari 0%.");
             }
             double rawRot = requireFiniteField(object, "rotation", 0d);
-            int rotation = normalizeRotation((int) Math.round(rawRot));
-            if (!isSupportedQuarterTurn(rotation)) {
-                throw new IllegalArgumentException("Rotasi Tangkapan Layar Mode B saat ini hanya mendukung 0°, 90°, 180°, atau 270°.");
-            }
+            int rotation = requireExactQuarterTurn(rawRot);
             return new ModeBScreenCaptureLayerSpec(
                     true,
                     (float) x,
@@ -131,13 +128,14 @@ final class ModeBScreenCaptureLayerSpec {
             if (!"fit".equals(cropMode)) {
                 throw new IllegalArgumentException("Crop Mode Tangkapan Layar Mode B hanya mendukung Fit.");
             }
+            int rotation = requireExactQuarterTurn(requireFiniteField(object, "rotation", 0d));
             return new ModeBScreenCaptureLayerSpec(
                     enabled,
                     finite(object.optDouble("x", 0d), 0f),
                     finite(object.optDouble("y", 0d), 0f),
                     finite(object.optDouble("width", 100d), 100f),
                     finite(object.optDouble("height", 100d), 100f),
-                    object.optInt("rotation", 0),
+                    rotation,
                     finite(object.optDouble("opacity", 100d), 100f),
                     finite(object.optDouble("layer", 0d), 0f),
                     cropMode,
@@ -159,6 +157,20 @@ final class ModeBScreenCaptureLayerSpec {
             throw new IllegalArgumentException("Nilai numerik layer Tangkapan Layar Mode B tidak valid (" + key + ").");
         }
         return value;
+    }
+
+    static int requireExactQuarterTurn(double rawDegrees) {
+        if (!Double.isFinite(rawDegrees)
+                || rawDegrees != Math.rint(rawDegrees)
+                || rawDegrees < Integer.MIN_VALUE
+                || rawDegrees > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Rotasi Tangkapan Layar Mode B saat ini hanya mendukung 0°, 90°, 180°, atau 270°.");
+        }
+        int normalized = normalizeRotation((int) rawDegrees);
+        if (!isSupportedQuarterTurn(normalized)) {
+            throw new IllegalArgumentException("Rotasi Tangkapan Layar Mode B saat ini hanya mendukung 0°, 90°, 180°, atau 270°.");
+        }
+        return normalized;
     }
 
     static int normalizeRotation(int value) {

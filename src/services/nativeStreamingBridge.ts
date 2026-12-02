@@ -63,16 +63,21 @@ export interface ModeBCaptureDiagnosticsSnapshot {
   capturedWidth?: number;
   capturedHeight?: number;
   resizedCount: number;
+  surfaceFrameArrived: boolean;
   firstFrameArrivedAtMs?: number;
   lastFrameArrivedAtMs?: number;
   capturedFrameCount: number;
-  glForwardConfirmed: boolean;
+  glFrameCallbackSubmitted: boolean;
   firstFrameTimedOut: boolean;
   capturedContentVisible: boolean;
   projectionStoppedReason?: string;
   reshareState?: string;
   rendererFailure?: string;
+  resizeFailure?: string;
+  glOutputCompletedAckAvailable: boolean;
   eglOutputAckAvailable: boolean;
+  mediaCodecOutputAckAvailable: boolean;
+  rtmpNetworkDeliveryAckAvailable: boolean;
 }
 
 export interface ModeBStreamSnapshot {
@@ -260,6 +265,7 @@ function normalizeCaptureDiagnostics(raw: unknown): ModeBCaptureDiagnosticsSnaps
     obj.captureEngine === 'NONE'
       ? obj.captureEngine
       : 'NONE';
+  const capturedFrameCount = normalizeNonNegativeInt(obj.capturedFrameCount);
   const normalized: ModeBCaptureDiagnosticsSnapshot = {
     permissionGranted: obj.permissionGranted === true,
     projectionGeneration: normalizeNonNegativeInt(obj.projectionGeneration),
@@ -267,11 +273,15 @@ function normalizeCaptureDiagnostics(raw: unknown): ModeBCaptureDiagnosticsSnaps
     captureLayerEnabled: obj.captureLayerEnabled === true,
     virtualDisplayCreated: obj.virtualDisplayCreated === true,
     resizedCount: normalizeNonNegativeInt(obj.resizedCount),
-    capturedFrameCount: normalizeNonNegativeInt(obj.capturedFrameCount),
-    glForwardConfirmed: obj.glForwardConfirmed === true,
+    surfaceFrameArrived: obj.surfaceFrameArrived === true || capturedFrameCount > 0,
+    capturedFrameCount,
+    glFrameCallbackSubmitted: obj.glFrameCallbackSubmitted === true,
     firstFrameTimedOut: obj.firstFrameTimedOut === true,
     capturedContentVisible: obj.capturedContentVisible === true,
+    glOutputCompletedAckAvailable: obj.glOutputCompletedAckAvailable === true,
     eglOutputAckAvailable: obj.eglOutputAckAvailable === true,
+    mediaCodecOutputAckAvailable: obj.mediaCodecOutputAckAvailable === true,
+    rtmpNetworkDeliveryAckAvailable: obj.rtmpNetworkDeliveryAckAvailable === true,
   };
   const cw = normalizePositiveMetricInt(obj.capturedWidth);
   const ch = normalizePositiveMetricInt(obj.capturedHeight);
@@ -294,6 +304,9 @@ function normalizeCaptureDiagnostics(raw: unknown): ModeBCaptureDiagnosticsSnaps
   }
   if (typeof obj.rendererFailure === 'string' && obj.rendererFailure.trim()) {
     normalized.rendererFailure = obj.rendererFailure.trim();
+  }
+  if (typeof obj.resizeFailure === 'string' && obj.resizeFailure.trim()) {
+    normalized.resizeFailure = obj.resizeFailure.trim();
   }
   return normalized;
 }
@@ -1241,7 +1254,10 @@ function validateScreenCaptureLayerPayload(layer: unknown): string | null {
   if (typeof spec.rotation !== 'number' || !Number.isFinite(spec.rotation)) {
     return 'Rotasi Tangkapan Layar Mode B tidak valid.';
   }
-  const normalizedRotation = ((Math.round(spec.rotation) % 360) + 360) % 360;
+  if (!Number.isInteger(spec.rotation)) {
+    return 'Rotasi Tangkapan Layar Mode B hanya mendukung 0°, 90°, 180°, atau 270°.';
+  }
+  const normalizedRotation = ((spec.rotation % 360) + 360) % 360;
   if (![0, 90, 180, 270].includes(normalizedRotation)) {
     return 'Rotasi Tangkapan Layar Mode B hanya mendukung 0°, 90°, 180°, atau 270°.';
   }
