@@ -1413,26 +1413,19 @@ export default function App() {
 
   // Sinkronisasi status konektor TikTok LIVE yang sebenarnya (tanpa status palsu).
   useEffect(() => {
-    let wasTrulyConnected = false;
-    let prevRoomKey = '';
     const unsubscribe = tiktokLiveConnector.subscribe((nextStatus) => {
       setTiktokStatus(nextStatus);
       const trulyConnected =
         nextStatus.state === 'connected_direct' || nextStatus.state === 'connected_euler';
-      const nextRoomKey = `${nextStatus.roomId || ''}::${(nextStatus.username || '').trim().toLowerCase()}`;
-      if (
-        trulyConnected !== wasTrulyConnected ||
-        (trulyConnected && nextRoomKey !== prevRoomKey)
-      ) {
-        wasTrulyConnected = trulyConnected;
-        prevRoomKey = trulyConnected ? nextRoomKey : '';
-        songRequestEngine.handleLiveConnectionChange(trulyConnected, Date.now(), {
-          roomId: nextStatus.roomId,
-          username: nextStatus.username,
-        });
-      } else if (!trulyConnected) {
-        prevRoomKey = '';
-      }
+      songRequestEngine.handleLiveTransportStatus({
+        state: nextStatus.state,
+        roomStatus: nextStatus.roomStatus,
+        errorCode: nextStatus.errorCode,
+        diagnosticStage: nextStatus.diagnostics?.diagnosticStage,
+        roomId: nextStatus.roomId,
+        username: nextStatus.username,
+        timestampMs: nextStatus.updatedAt || Date.now(),
+      });
       setIntegrations((prev) => {
         let changed = false;
         const next = prev.map((item) => {

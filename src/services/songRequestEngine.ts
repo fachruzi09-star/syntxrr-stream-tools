@@ -288,6 +288,141 @@ export interface SongRequestContextConfig {
   catalogContext?: Partial<MusicCatalogContext>;
 }
 
+export type LiveTransportLifecyclePhase =
+  | 'uninitialized'
+  | 'connected'
+  | 'transient_interruption'
+  | 'terminated';
+
+export type LiveTransportLifecycleAction =
+  | 'connect'
+  | 'preserve_interruption'
+  | 'terminate_live_end'
+  | 'terminate_disconnect'
+  | 'terminate_error';
+
+export interface LiveTransportStatusInput {
+  state: string;
+  roomStatus?: string | null;
+  errorCode?: string | null;
+  diagnosticStage?: string | null;
+  roomId?: string | null;
+  username?: string | null;
+  timestampMs?: number;
+  resetSession?: boolean;
+}
+
+export interface LiveTransportLifecycleClassification {
+  phase: LiveTransportLifecyclePhase;
+  action: LiveTransportLifecycleAction;
+  reason: string;
+}
+
+const CONNECTED_TRANSPORT_STATES = new Set(['connected_direct', 'connected_euler']);
+
+const TRANSIENT_TRANSPORT_STATES = new Set([
+  'reconnecting',
+  'resolving_room',
+  'room_resolved',
+  'connecting_direct',
+  'connecting_euler',
+  'websocket_connecting',
+  'websocket_open',
+  'room_entry_sent',
+  'waiting_room_ack',
+]);
+
+const TRANSIENT_WAITING_ERROR_CODES = new Set(['NETWORK_ERROR', 'NETWORK_UNAVAILABLE']);
+
+export function classifyLiveTransportStatus(
+  input: LiveTransportStatusInput
+): LiveTransportLifecycleClassification {
+  const state = (input.state || '').trim().toLowerCase();
+  const roomStatus = (input.roomStatus || '').trim().toLowerCase();
+  const errorCode = (input.errorCode || '').trim().toUpperCase();
+  const diagnosticStage = (input.diagnosticStage || '').trim().toLowerCase();
+
+  if (CONNECTED_TRANSPORT_STATES.has(state)) {
+    return {
+      phase: 'connected',
+      action: 'connect',
+      reason: `Authoritative LIVE transport connected (${state}).`,
+    };
+  }
+
+  if (TRANSIENT_TRANSPORT_STATES.has(state)) {
+    return {
+      phase: 'transient_interruption',
+      action: 'preserve_interruption',
+      reason: `Transient transport state (${state}) — preserve active Song Request session.`,
+    };
+  }
+
+  if (state === 'waiting_for_live') {
+    if (TRANSIENT_WAITING_ERROR_CODES.has(errorCode)) {
+      return {
+        phase: 'transient_interruption',
+        action: 'preserve_interruption',
+        reason: `Network interruption during waiting_for_live (${errorCode}) — preserve session.`,
+      };
+    }
+    if (errorCode === 'LIVE_ENDED' || (roomStatus === 'not_live' && errorCode === 'NOT_LIVE')) {
+      return {
+        phase: 'terminated',
+        action: 'terminate_live_end',
+        reason: `Confirmed LIVE end (${roomStatus || 'unknown'}/${errorCode}).`,
+      };
+    }
+    return {
+      phase: 'transient_interruption',
+      action: 'preserve_interruption',
+      reason: 'waiting_for_live without confirmed LIVE_ENDED/NOT_LIVE — do not infer LIVE termination.',
+    };
+  }
+
+  if (state === 'error') {
+    const isExplicitlyRetrying =
+      TRANSIENT_TRANSPORT_STATES.has(diagnosticStage) ||
+      (diagnosticStage === 'waiting_for_live' && TRANSIENT_WAITING_ERROR_CODES.has(errorCode));
+    if (isExplicitlyRetrying) {
+      return {
+        phase: 'transient_interruption',
+        action: 'preserve_interruption',
+        reason: `Error payload explicitly retrying (${diagnosticStage}/${errorCode || 'none'}).`,
+      };
+    }
+    return {
+      phase: 'terminated',
+      action: 'terminate_error',
+      reason: `Terminal transport error (${errorCode || 'ERROR'}).`,
+    };
+  }
+
+  if (state === 'disconnected') {
+    const isExplicitlyRetrying =
+      TRANSIENT_TRANSPORT_STATES.has(diagnosticStage) ||
+      (diagnosticStage === 'waiting_for_live' && TRANSIENT_WAITING_ERROR_CODES.has(errorCode));
+    if (isExplicitlyRetrying) {
+      return {
+        phase: 'transient_interruption',
+        action: 'preserve_interruption',
+        reason: `Disconnect payload explicitly retrying (${diagnosticStage}).`,
+      };
+    }
+    return {
+      phase: 'terminated',
+      action: 'terminate_disconnect',
+      reason: 'Explicit LIVE transport disconnect.',
+    };
+  }
+
+  return {
+    phase: 'terminated',
+    action: 'terminate_disconnect',
+    reason: `Unhandled transport state (${state || 'unknown'}).`,
+  };
+}
+
 type SongRequestListener = (state: SongRequestState) => void;
 
 export const MAX_SONG_REQUEST_HISTORY = 100;
@@ -792,6 +927,9 @@ export class SongRequestEngine {
   private verifiedRoomOwner: VerifiedRoomOwnerIdentity | null = null;
   private activeLiveRoomId: string | null = null;
   private activeLiveRoomKey: string | null = null;
+  private sessionRoomId: string | null = null;
+  private sessionUsername: string | null = null;
+  private transportLifecyclePhase: LiveTransportLifecyclePhase = 'uninitialized';
   private liveSessionWatermarkMs = 0;
   private modeBStreaming = false;
   private modeBAudioSource: ModeBAudioSource = 'mix';
@@ -1330,6 +1468,136 @@ export class SongRequestEngine {
     });
   }
 
+  public getLiveTransportLifecyclePhase(): LiveTransportLifecyclePhase {
+    return this.transportLifecyclePhase;
+  }
+
+  public getSessionGeneration(): number {
+    return this.sessionGeneration;
+  }
+
+  /**
+   * Mengklasifikasikan status transport TikTok LIVE secara eksplisit agar gangguan sementara
+   * (reconnecting / resolving_room / NETWORK_UNAVAILABLE) menjaga lagu & antrean aktif,
+   * sementara LIVE_ENDED, disconnect eksplisit, error terminal, dan pindah room mereset sesi sekali saja.
+   */
+  public handleLiveTransportStatus(
+    input: LiveTransportStatusInput
+  ): LiveTransportLifecycleClassification {
+    const classification = classifyLiveTransportStatus(input);
+    const nextRoomId = (input.roomId || '').trim();
+    const nextUsername = (input.username || '').trim().replace(/^@+/, '').toLowerCase();
+    const hasMetaKey = Boolean(nextRoomId || nextUsername);
+    const nextRoomKey = hasMetaKey ? `${nextRoomId}::${nextUsername}` : null;
+    const timestampMs =
+      typeof input.timestampMs === 'number' && Number.isFinite(input.timestampMs) && input.timestampMs > 0
+        ? input.timestampMs
+        : Date.now();
+
+    if (classification.action === 'connect') {
+      const prevRoomId = this.sessionRoomId || this.activeLiveRoomId;
+      const prevUsername = this.sessionUsername;
+      const roomIdSwitched =
+        Boolean(prevRoomId) && Boolean(nextRoomId) && prevRoomId !== nextRoomId;
+      const usernameSwitched =
+        Boolean(prevUsername) && Boolean(nextUsername) && prevUsername !== nextUsername;
+      const switchedRoomOrAccount =
+        roomIdSwitched ||
+        usernameSwitched ||
+        (this.activeLiveRoomKey !== null &&
+          nextRoomKey !== null &&
+          !prevRoomId &&
+          !nextRoomId &&
+          this.activeLiveRoomKey !== nextRoomKey);
+
+      const enteringFreshSession =
+        this.transportLifecyclePhase === 'uninitialized' ||
+        this.transportLifecyclePhase === 'terminated';
+      const resumingInterruption = this.transportLifecyclePhase === 'transient_interruption';
+
+      if (switchedRoomOrAccount || input.resetSession) {
+        this.liveSessionWatermarkMs = Math.max(this.liveSessionWatermarkMs, timestampMs);
+        this.sessionRoomId = nextRoomId || null;
+        this.sessionUsername = nextUsername || null;
+        this.activeLiveRoomKey = nextRoomKey;
+        this.activeLiveRoomId = nextRoomId || null;
+        if (!this.verifiedRoomOwner || !nextRoomId || this.verifiedRoomOwner.roomId !== nextRoomId) {
+          this.verifiedRoomOwner = null;
+        }
+        this.transportLifecyclePhase = 'connected';
+        this.resetSessionForLiveBoundary(true);
+        return classification;
+      }
+
+      if (enteringFreshSession || resumingInterruption) {
+        this.liveSessionWatermarkMs = Math.max(this.liveSessionWatermarkMs, timestampMs);
+      }
+
+      if (nextRoomId) {
+        this.sessionRoomId = nextRoomId;
+        this.activeLiveRoomId = nextRoomId;
+      }
+      if (nextUsername) {
+        this.sessionUsername = nextUsername;
+      }
+      if (this.sessionRoomId || this.sessionUsername) {
+        this.activeLiveRoomKey = `${this.sessionRoomId || ''}::${this.sessionUsername || ''}`;
+      } else if (nextRoomKey) {
+        this.activeLiveRoomKey = nextRoomKey;
+      }
+
+      this.transportLifecyclePhase = 'connected';
+      if (!this.state.isLiveChatConnected) {
+        this.updateState({ isLiveChatConnected: true });
+      }
+      return classification;
+    }
+
+    if (classification.action === 'preserve_interruption') {
+      // Hanya menandai sesi aktif/inisialisasi sebagai terganggu sementara.
+      // Setelah LIVE_ENDED / disconnect, polling berikutnya tetap terminated hingga room LIVE kembali.
+      if (this.transportLifecyclePhase !== 'terminated') {
+        this.transportLifecyclePhase = 'transient_interruption';
+      }
+      if (this.state.isLiveChatConnected) {
+        this.updateState({ isLiveChatConnected: false });
+      }
+      return classification;
+    }
+
+    const hadActiveSession =
+      this.transportLifecyclePhase === 'connected' ||
+      this.transportLifecyclePhase === 'transient_interruption' ||
+      this.state.isLiveChatConnected ||
+      this.sessionRoomId !== null ||
+      this.sessionUsername !== null ||
+      this.activeLiveRoomKey !== null ||
+      this.activeLiveRoomId !== null ||
+      Boolean(this.pendingNativeWaiter) ||
+      Boolean(input.resetSession);
+
+    const alreadyTerminatedWithoutSession =
+      this.transportLifecyclePhase === 'terminated' && !hadActiveSession;
+
+    this.sessionRoomId = null;
+    this.sessionUsername = null;
+    this.activeLiveRoomKey = null;
+    this.activeLiveRoomId = null;
+    this.verifiedRoomOwner = null;
+    this.transportLifecyclePhase = 'terminated';
+
+    if (alreadyTerminatedWithoutSession) {
+      return classification;
+    }
+
+    if (hadActiveSession) {
+      this.resetSessionForLiveBoundary(false);
+    } else if (this.state.isLiveChatConnected) {
+      this.updateState({ isLiveChatConnected: false });
+    }
+    return classification;
+  }
+
   /**
    * Dipanggil saat koneksi, akun target, atau room TikTok LIVE berubah agar watermark &
    * batas sesi mengisolasi antrean dan playback antar sesi LIVE secara ketat.
@@ -1339,57 +1607,14 @@ export class SongRequestEngine {
     connectedAtMs: number = Date.now(),
     sessionMeta?: { roomId?: string | null; username?: string | null; resetSession?: boolean }
   ) {
-    const nextRoomId = (sessionMeta?.roomId || '').trim();
-    const nextUsername = (sessionMeta?.username || '').trim().replace(/^@+/, '').toLowerCase();
-    const hasMetaKey = Boolean(nextRoomId || nextUsername);
-    const nextRoomKey = hasMetaKey ? `${nextRoomId}::${nextUsername}` : null;
-
-    if (!connected) {
-      const shouldReset =
-        this.state.isLiveChatConnected ||
-        this.activeLiveRoomKey !== null ||
-        Boolean(sessionMeta?.resetSession) ||
-        Boolean(this.pendingNativeWaiter);
-      this.activeLiveRoomKey = null;
-      this.activeLiveRoomId = null;
-      this.verifiedRoomOwner = null;
-      if (shouldReset) {
-        this.resetSessionForLiveBoundary(false);
-      } else if (this.state.isLiveChatConnected !== false) {
-        this.updateState({ isLiveChatConnected: false });
-      }
-      return;
-    }
-
-    const switchedRoomOrAccount =
-      (this.activeLiveRoomKey !== null &&
-        nextRoomKey !== null &&
-        this.activeLiveRoomKey !== nextRoomKey) ||
-      (this.activeLiveRoomId !== null &&
-        nextRoomId !== '' &&
-        this.activeLiveRoomId !== nextRoomId);
-
-    this.liveSessionWatermarkMs = Math.max(this.liveSessionWatermarkMs, connectedAtMs);
-    if (nextRoomKey) {
-      this.activeLiveRoomKey = nextRoomKey;
-    }
-    if (nextRoomId) {
-      this.activeLiveRoomId = nextRoomId;
-    } else if (switchedRoomOrAccount) {
-      this.activeLiveRoomId = null;
-    }
-
-    if (switchedRoomOrAccount || sessionMeta?.resetSession) {
-      if (!this.verifiedRoomOwner || !nextRoomId || this.verifiedRoomOwner.roomId !== nextRoomId) {
-        this.verifiedRoomOwner = null;
-      }
-      this.resetSessionForLiveBoundary(true);
-      return;
-    }
-
-    if (!this.state.isLiveChatConnected) {
-      this.updateState({ isLiveChatConnected: true });
-    }
+    this.handleLiveTransportStatus({
+      state: connected ? 'connected_direct' : 'disconnected',
+      roomStatus: connected ? 'live' : 'unknown',
+      roomId: sessionMeta?.roomId,
+      username: sessionMeta?.username,
+      timestampMs: connectedAtMs,
+      resetSession: sessionMeta?.resetSession,
+    });
   }
 
   // Subscribe to Mode A & Mode B chat events on streamEventBus
@@ -1410,6 +1635,14 @@ export class SongRequestEngine {
       }
 
       const isSim = !!event.isSimulation;
+      if (
+        !isSim &&
+        this.transportLifecyclePhase !== 'uninitialized' &&
+        (this.transportLifecyclePhase !== 'connected' || !this.state.isLiveChatConnected)
+      ) {
+        return;
+      }
+
       const eventTs = Number(event.timestamp);
       if (!isSim && Number.isFinite(eventTs) && eventTs > 0) {
         if (this.liveSessionWatermarkMs > 0 && eventTs < this.liveSessionWatermarkMs - 2000) {
@@ -1430,7 +1663,7 @@ export class SongRequestEngine {
       const query = parts.slice(1).join(' ').trim();
       const requester = event.username || 'Viewer';
 
-      if (!isSim && !this.state.isLiveChatConnected) {
+      if (!isSim && this.transportLifecyclePhase === 'uninitialized' && !this.state.isLiveChatConnected) {
         this.updateState({ isLiveChatConnected: true });
       }
 
@@ -2763,11 +2996,13 @@ export class SongRequestEngine {
   }
 
   public async handleSkipCommand(username: string = 'Streamer', isSimulation: boolean = false): Promise<boolean> {
+    const startSessionGen = this.sessionGeneration;
     const skippedTrack = this.state.currentTrack;
     const skippedSessionId = this.activePlaybackSessionId;
     this.activePlaybackSessionId = null;
     this.playbackGeneration++;
     await this.stopActivePlaybackOnly();
+    if (startSessionGen !== this.sessionGeneration) return false;
     if (skippedTrack && skippedSessionId) {
       this.recordSessionHistory(skippedTrack, 'skipped', undefined, skippedSessionId);
     }
@@ -2792,6 +3027,7 @@ export class SongRequestEngine {
 
     this.updateState({ lastError: null });
     const advancement = await this.playNextPlayableFromQueue();
+    if (startSessionGen !== this.sessionGeneration) return false;
     if (advancement.started && advancement.playedTrack) {
       const notes: string[] = [];
       if (advancement.skippedInvalidCount > 0) {
@@ -2841,6 +3077,7 @@ export class SongRequestEngine {
   public async handleTrackEnded() {
     if (this.handlingTrackEnd) return;
     if (this.lastEndedPlaybackGen === this.playbackGeneration) return;
+    const endedSessionGen = this.sessionGeneration;
     this.handlingTrackEnd = true;
     this.lastEndedPlaybackGen = this.playbackGeneration;
     this.stopNativePositionPoll();
@@ -2855,6 +3092,7 @@ export class SongRequestEngine {
 
       if (this.state.queue.length > 0) {
         const advancement = await this.playNextPlayableFromQueue();
+        if (endedSessionGen !== this.sessionGeneration) return;
         if (advancement.started && advancement.playedTrack) {
           this.announce(
             `🎶 Otomatis memutar lagu berikutnya: "${advancement.playedTrack.title}" (@${advancement.playedTrack.requester})`
@@ -2870,6 +3108,7 @@ export class SongRequestEngine {
       }
 
       await this.stopActivePlaybackOnly();
+      if (endedSessionGen !== this.sessionGeneration) return;
       this.updateState({
         currentTrack: null,
         isPlaying: false,
@@ -3058,6 +3297,7 @@ export class SongRequestEngine {
   }
 
   public async resume(): Promise<void> {
+    const resumeSessionGen = this.sessionGeneration;
     if (!this.state.currentTrack) {
       if (this.state.queue.length > 0) {
         await this.playNextPlayableFromQueue();
@@ -3076,6 +3316,7 @@ export class SongRequestEngine {
       this.activePlaybackSessionId = null;
       this.playbackGeneration++;
       await this.stopActivePlaybackOnly();
+      if (resumeSessionGen !== this.sessionGeneration) return;
       if (prevSessionId) {
         this.recordSessionHistory(invalidCurrent, 'error', skippedMsg, prevSessionId);
       }
@@ -3095,6 +3336,7 @@ export class SongRequestEngine {
 
       if (this.state.queue.length > 0) {
         const advancement = await this.playNextPlayableFromQueue();
+        if (resumeSessionGen !== this.sessionGeneration) return;
         if (advancement.started && advancement.playedTrack) {
           this.announce(
             `⏭️ Melewati item non-playable "${invalidCurrent.title}" dan memutar "${advancement.playedTrack.title}".`
@@ -3112,9 +3354,16 @@ export class SongRequestEngine {
     }
 
     await playbackCoordinator.acquireMusicFocus('song_request');
+    if (resumeSessionGen !== this.sessionGeneration) return;
 
     if (this.nativeBridge.isNativeAndroid()) {
       const res = await this.nativeBridge.resumeMusicTrack();
+      if (resumeSessionGen !== this.sessionGeneration) {
+        if (res.success) {
+          await this.nativeBridge.stopMusicTrack().catch(() => undefined);
+        }
+        return;
+      }
       if (res.success) {
         this.startNativePositionPoll();
         this.updateState({
@@ -3123,9 +3372,9 @@ export class SongRequestEngine {
           audioSourceResolved: true,
           lastError: null,
         });
-      } else {
+      } else if (this.state.currentTrack) {
         const started = await this.playItem(this.state.currentTrack);
-        if (!started && this.state.queue.length > 0) {
+        if (resumeSessionGen === this.sessionGeneration && !started && this.state.queue.length > 0) {
           await this.playNextPlayableFromQueue();
         }
       }
@@ -3135,6 +3384,10 @@ export class SongRequestEngine {
     if (this.audioElement && this.audioElement.src) {
       try {
         await this.audioElement.play();
+        if (resumeSessionGen !== this.sessionGeneration) {
+          await this.stopActivePlaybackOnly();
+          return;
+        }
         this.updateState({
           isPlaying: true,
           playbackStatus: 'playing',
@@ -3143,12 +3396,14 @@ export class SongRequestEngine {
           lastError: null,
         });
       } catch (err: any) {
+        if (resumeSessionGen !== this.sessionGeneration) return;
         const msg = err?.message || 'Gagal melanjutkan pemutaran audio.';
         if (this.state.currentTrack && this.activePlaybackSessionId) {
           this.recordSessionHistory(this.state.currentTrack, 'error', msg, this.activePlaybackSessionId);
         }
         this.activePlaybackSessionId = null;
         await this.stopActivePlaybackOnly();
+        if (resumeSessionGen !== this.sessionGeneration) return;
         this.updateState({
           isPlaying: false,
           playbackStatus: 'error',
@@ -3162,9 +3417,9 @@ export class SongRequestEngine {
           await this.playNextPlayableFromQueue();
         }
       }
-    } else {
+    } else if (this.state.currentTrack) {
       const started = await this.playItem(this.state.currentTrack);
-      if (!started && this.state.queue.length > 0) {
+      if (resumeSessionGen === this.sessionGeneration && !started && this.state.queue.length > 0) {
         await this.playNextPlayableFromQueue();
       }
     }

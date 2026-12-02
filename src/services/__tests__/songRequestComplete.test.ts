@@ -18,6 +18,7 @@ import {
 } from '../musicCatalogProviders';
 import {
   SongRequestEngine,
+  classifyLiveTransportStatus,
   songRequestEngine,
   isPlayableSongRequestItem,
   sanitizeHistoryTrackSnapshot,
@@ -1731,6 +1732,431 @@ async function runTests(): Promise<void> {
     } finally {
       guardEngine.destroy();
     }
+
+    // =========================================================================
+    // 14. LIVE Session Lifecycle & Reconnect Preservation (Stage 1)
+    // =========================================================================
+
+    // 14a. Classifier unit checks across connected, transient, LIVE_ENDED, disconnect, terminal error
+    assertEqual(classifyLiveTransportStatus({ state: 'connected_direct' }).action, 'connect', '14a1: connected_direct -> connect');
+    assertEqual(classifyLiveTransportStatus({ state: 'connected_euler' }).action, 'connect', '14a2: connected_euler -> connect');
+    for (const transientState of [
+      'reconnecting',
+      'resolving_room',
+      'room_resolved',
+      'connecting_direct',
+      'connecting_euler',
+      'websocket_connecting',
+      'websocket_open',
+      'room_entry_sent',
+      'waiting_room_ack',
+    ]) {
+      assertEqual(
+        classifyLiveTransportStatus({ state: transientState }).action,
+        'preserve_interruption',
+        `14a3-transient: ${transientState} -> preserve_interruption`
+      );
+    }
+    assertEqual(
+      classifyLiveTransportStatus({
+        state: 'waiting_for_live',
+        roomStatus: 'not_live',
+        errorCode: 'NETWORK_UNAVAILABLE',
+      }).action,
+      'preserve_interruption',
+      '14a4: waiting_for_live + NETWORK_UNAVAILABLE -> preserve_interruption'
+    );
+    assertEqual(
+      classifyLiveTransportStatus({
+        state: 'waiting_for_live',
+        roomStatus: 'unknown',
+        errorCode: 'NETWORK_ERROR',
+      }).action,
+      'preserve_interruption',
+      '14a5: waiting_for_live + NETWORK_ERROR -> preserve_interruption'
+    );
+    assertEqual(
+      classifyLiveTransportStatus({
+        state: 'waiting_for_live',
+        roomStatus: 'unknown',
+      }).action,
+      'preserve_interruption',
+      '14a6: bare waiting_for_live alone never infers LIVE end'
+    );
+    assertEqual(
+      classifyLiveTransportStatus({
+        state: 'waiting_for_live',
+        roomStatus: 'not_live',
+        errorCode: 'LIVE_ENDED',
+      }).action,
+      'terminate_live_end',
+      '14a7: waiting_for_live + not_live + LIVE_ENDED -> terminate_live_end'
+    );
+    assertEqual(
+      classifyLiveTransportStatus({ state: 'disconnected' }).action,
+      'terminate_disconnect',
+      '14a8: explicit disconnected -> terminate_disconnect'
+    );
+    assertEqual(
+      classifyLiveTransportStatus({ state: 'error', errorCode: 'NETWORK_ERROR' }).action,
+      'terminate_error',
+      '14a9: terminal error without active retry stage -> terminate_error'
+    );
+
+    const lifecycleEngine = new SongRequestEngine(new MusicCatalogOrchestrator(), {
+      nativeBridge: mockBridge,
+      nativePrepareTimeoutMs: 500,
+    });
+    try {
+      lifecycleEngine.configureContext({
+        catalogContext: {
+          enableOpenCcCatalog: false,
+          enableWikimediaCatalog: true,
+          enableItunesCatalog: false,
+          enableLocalAuthorizedCatalog: false,
+          verifyRemoteStreamAvailability: false,
+        },
+      });
+      lifecycleEngine.updatePolicy({ userCooldownSec: 60 });
+
+      mockBridge.onPlayMusicTrackHandler = async (opts) => {
+        setTimeout(() => {
+          mockBridge.emitMusicState({
+            trackId: opts.trackId,
+            status: 'playing',
+            isPlaying: true,
+            positionMs: 0,
+            durationMs: 185_000,
+            timestamp: Date.now(),
+          });
+        }, 5);
+        return { success: true, trackId: opts.trackId, status: 'preparing', isNative: true };
+      };
+
+      const makeLifecycleTrack = (id: string, title: string, requester: string): SongRequestItem => ({
+        id,
+        title,
+        artist: 'Open Artist',
+        requester,
+        durationSec: 185,
+        durationSource: 'provider_metadata',
+        requestedAt: Date.now(),
+        sourceType: 'remote_url',
+        provider: 'wikimedia_commons',
+        playable: true,
+        audioUrl: `https://upload.wikimedia.org/wikipedia/commons/0/01/${id}.ogg`,
+        platform: 'Wikimedia',
+      });
+
+      const trackA1 = makeLifecycleTrack('lc_a1', 'Lifecycle Song A1', 'viewer_lc_1');
+      const trackA2 = makeLifecycleTrack('lc_a2', 'Lifecycle Song A2', 'viewer_lc_2');
+
+      // Connect Room A and start Track A1 + queue Track A2
+      const baseTs = Date.now();
+      lifecycleEngine.handleLiveTransportStatus({
+        state: 'connected_direct',
+        roomStatus: 'live',
+        roomId: 'room_lc_A',
+        username: 'creator_lc_a',
+        timestampMs: baseTs,
+      });
+      await lifecycleEngine.enqueueAndPlayItem(trackA1);
+      await lifecycleEngine.enqueueAndPlayItem(trackA2);
+
+      const genBeforeReconnect = lifecycleEngine.getSessionGeneration();
+      const playsBeforeReconnect = mockBridge.playCalls.length;
+      const stopsBeforeReconnect = mockBridge.stopCalls;
+
+      assertEqual(lifecycleEngine.getState().currentTrack?.id, 'lc_a1', '14b0: Room A Track A1 playing');
+      assertEqual(lifecycleEngine.getState().queue.length, 1, '14b0b: Room A Track A2 queued');
+      assertEqual(lifecycleEngine.getState().isLiveChatConnected, true, '14b0c: Room A chat transport connected');
+
+      // Scenario 1 & 8: Connected room A -> repeated transient states -> preserves track, queue, playback, generation
+      for (const transient of [
+        'reconnecting',
+        'reconnecting',
+        'resolving_room',
+        'room_resolved',
+        'connecting_direct',
+        'websocket_connecting',
+        'websocket_open',
+        'room_entry_sent',
+        'waiting_room_ack',
+      ]) {
+        lifecycleEngine.handleLiveTransportStatus({
+          state: transient,
+          roomId: '',
+          username: 'creator_lc_a',
+          timestampMs: baseTs + 100,
+        });
+      }
+      assertEqual(lifecycleEngine.getState().currentTrack?.id, 'lc_a1', '14b1: transient states preserve currentTrack');
+      assertEqual(lifecycleEngine.getState().queue.length, 1, '14b2: transient states preserve queue');
+      assertEqual(lifecycleEngine.getState().queue[0]?.id, 'lc_a2', '14b3: queued item preserved during reconnect');
+      assertEqual(lifecycleEngine.getState().isPlaying, true, '14b4: playback stays active during reconnect');
+      assertEqual(mockBridge.stopCalls, stopsBeforeReconnect, '14b5: stopMusicTrack NOT called on transient states');
+      assertEqual(lifecycleEngine.getSessionGeneration(), genBeforeReconnect, '14b6: sessionGeneration unchanged');
+      assertEqual(lifecycleEngine.getState().isLiveChatConnected, false, '14b7: chat transport marked unavailable while reconnecting');
+
+      // Scenario 9: Stale chat event during reconnect must NOT mark connected or bypass lifecycle gate
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            query: {
+              pages: {
+                '920': {
+                  pageid: 920,
+                  title: 'File:Stale_Reconnect_Song.ogg',
+                  imageinfo: [
+                    {
+                      url: 'https://upload.wikimedia.org/wikipedia/commons/9/20/Stale_Reconnect_Song.ogg',
+                      mime: 'audio/ogg',
+                      duration: 180,
+                      extmetadata: {
+                        ObjectName: { value: 'Stale Reconnect Song' },
+                        Artist: { value: 'Stale Artist' },
+                        LicenseShortName: { value: 'CC0' },
+                        LicenseUrl: { value: 'https://creativecommons.org/publicdomain/zero/1.0/' },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          }),
+          { status: 200 }
+        )) as typeof fetch;
+
+      streamEventBus.emit({
+        id: 'evt_stale_during_reconnect',
+        type: 'chat',
+        username: 'viewer_stale',
+        detail: '!play Stale Reconnect Song',
+        timestamp: baseTs + 150,
+        isSimulation: false,
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      assertEqual(
+        lifecycleEngine.getState().isLiveChatConnected,
+        false,
+        '14c1: incoming chat during reconnect MUST NOT mark isLiveChatConnected=true'
+      );
+      assertEqual(
+        lifecycleEngine.getState().queue.length,
+        1,
+        '14c2: incoming chat during reconnect MUST NOT enqueue new songs'
+      );
+
+      // Scenario 2: Reconnect back to SAME room A -> preserves track/queue, NO duplicate playback start, NO reset
+      lifecycleEngine.handleLiveTransportStatus({
+        state: 'connected_direct',
+        roomStatus: 'live',
+        roomId: 'room_lc_A',
+        username: 'creator_lc_a',
+        timestampMs: baseTs + 200,
+      });
+      assertEqual(lifecycleEngine.getState().isLiveChatConnected, true, '14d1: reconnect to Room A restores connected state');
+      assertEqual(lifecycleEngine.getState().currentTrack?.id, 'lc_a1', '14d2: Room A currentTrack preserved after reconnect');
+      assertEqual(lifecycleEngine.getState().queue.length, 1, '14d3: Room A queue preserved after reconnect');
+      assertEqual(mockBridge.playCalls.length, playsBeforeReconnect, '14d4: NO duplicate playMusicTrack on same-room reconnect');
+      assertEqual(lifecycleEngine.getSessionGeneration(), genBeforeReconnect, '14d5: NO session reset on same-room reconnect');
+
+      // Scenario 3: Connected room A -> waiting_for_live with NETWORK_UNAVAILABLE -> preserves track, queue, playback, generation
+      lifecycleEngine.handleLiveTransportStatus({
+        state: 'waiting_for_live',
+        roomStatus: 'not_live',
+        errorCode: 'NETWORK_UNAVAILABLE',
+        roomId: 'room_lc_A',
+        username: 'creator_lc_a',
+        timestampMs: baseTs + 300,
+      });
+      assertEqual(lifecycleEngine.getState().currentTrack?.id, 'lc_a1', '14e1: NETWORK_UNAVAILABLE preserves currentTrack');
+      assertEqual(lifecycleEngine.getState().queue.length, 1, '14e2: NETWORK_UNAVAILABLE preserves queue');
+      assertEqual(lifecycleEngine.getState().isPlaying, true, '14e3: NETWORK_UNAVAILABLE keeps music playing');
+      assertEqual(lifecycleEngine.getSessionGeneration(), genBeforeReconnect, '14e4: NETWORK_UNAVAILABLE preserves sessionGeneration');
+
+      // Recover Room A via Euler before testing LIVE_ENDED
+      lifecycleEngine.handleLiveTransportStatus({
+        state: 'connected_euler',
+        roomStatus: 'live',
+        roomId: 'room_lc_A',
+        username: 'creator_lc_a',
+        timestampMs: baseTs + 400,
+      });
+      assertEqual(lifecycleEngine.getSessionGeneration(), genBeforeReconnect, '14e5: recover via connected_euler preserves session');
+
+      // Scenario 4 & 10: Late async work in flight + repeated waiting_for_live LIVE_ENDED -> resets ONCE & rejects late async work
+      globalThis.fetch = (async () => {
+        await new Promise((r) => setTimeout(r, 45));
+        return new Response(
+          JSON.stringify({
+            query: {
+              pages: {
+                '921': {
+                  pageid: 921,
+                  title: 'File:Late_Before_End.ogg',
+                  imageinfo: [
+                    {
+                      url: 'https://upload.wikimedia.org/wikipedia/commons/9/21/Late_Before_End.ogg',
+                      mime: 'audio/ogg',
+                      duration: 180,
+                      extmetadata: {
+                        ObjectName: { value: 'Late Before End' },
+                        Artist: { value: 'Late Artist' },
+                        LicenseShortName: { value: 'CC0' },
+                        LicenseUrl: { value: 'https://creativecommons.org/publicdomain/zero/1.0/' },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          }),
+          { status: 200 }
+        );
+      }) as typeof fetch;
+
+      const lateAsyncCmd = lifecycleEngine.handlePlayCommand('viewer_late', 'Late Before End', false);
+      await new Promise((r) => setTimeout(r, 12));
+
+      const stopsBeforeLiveEnded = mockBridge.stopCalls;
+      lifecycleEngine.handleLiveTransportStatus({
+        state: 'waiting_for_live',
+        roomStatus: 'not_live',
+        errorCode: 'LIVE_ENDED',
+        roomId: 'room_lc_A',
+        username: 'creator_lc_a',
+        timestampMs: baseTs + 500,
+      });
+      const genAfterLiveEnded = lifecycleEngine.getSessionGeneration();
+      const stopsAfterFirstLiveEnded = mockBridge.stopCalls;
+      assertEqual(genAfterLiveEnded, genBeforeReconnect + 1, '14f1: LIVE_ENDED increments sessionGeneration once');
+      assert(stopsAfterFirstLiveEnded > stopsBeforeLiveEnded, '14f2: LIVE_ENDED stops native playback');
+      assertEqual(lifecycleEngine.getState().currentTrack, null, '14f3: LIVE_ENDED clears currentTrack');
+      assertEqual(lifecycleEngine.getState().queue.length, 0, '14f4: LIVE_ENDED clears queue');
+      assertEqual(lifecycleEngine.getState().isPlaying, false, '14f5: LIVE_ENDED stops isPlaying');
+
+      // Repeated LIVE_ENDED / polling states must NOT repeatedly reset or call stopMusicTrack
+      lifecycleEngine.handleLiveTransportStatus({
+        state: 'waiting_for_live',
+        roomStatus: 'not_live',
+        errorCode: 'LIVE_ENDED',
+        roomId: 'room_lc_A',
+        username: 'creator_lc_a',
+        timestampMs: baseTs + 510,
+      });
+      lifecycleEngine.handleLiveTransportStatus({
+        state: 'resolving_room',
+        roomId: '',
+        username: 'creator_lc_a',
+        timestampMs: baseTs + 520,
+      });
+      lifecycleEngine.handleLiveTransportStatus({
+        state: 'waiting_for_live',
+        roomStatus: 'not_live',
+        errorCode: 'NOT_LIVE',
+        roomId: '',
+        username: 'creator_lc_a',
+        timestampMs: baseTs + 530,
+      });
+      assertEqual(lifecycleEngine.getSessionGeneration(), genAfterLiveEnded, '14f6: repeated LIVE_ENDED resets only once');
+      assertEqual(mockBridge.stopCalls, stopsAfterFirstLiveEnded, '14f7: repeated LIVE_ENDED does not re-stop playback');
+
+      const lateRes = await lateAsyncCmd;
+      assertEqual(lateRes.success, false, '14f8: late async result from terminated session rejected');
+      assertEqual(lifecycleEngine.getState().currentTrack, null, '14f9: late async result never populates currentTrack');
+      assertEqual(lifecycleEngine.getState().queue.length, 0, '14f10: late async result never enqueues into cleared session');
+
+      // Scenario 5: Connected room A -> explicit disconnected
+      lifecycleEngine.handleLiveTransportStatus({
+        state: 'connected_direct',
+        roomStatus: 'live',
+        roomId: 'room_lc_A2',
+        username: 'creator_lc_a',
+        timestampMs: baseTs + 600,
+      });
+      await lifecycleEngine.enqueueAndPlayItem(trackA1);
+      await lifecycleEngine.enqueueAndPlayItem(trackA2);
+      const stopsBeforeExplicitDisconnect = mockBridge.stopCalls;
+      lifecycleEngine.handleLiveTransportStatus({
+        state: 'disconnected',
+        roomId: 'room_lc_A2',
+        username: 'creator_lc_a',
+        timestampMs: baseTs + 650,
+      });
+      assert(mockBridge.stopCalls > stopsBeforeExplicitDisconnect, '14g1: explicit disconnected stops playback');
+      assertEqual(lifecycleEngine.getState().currentTrack, null, '14g2: explicit disconnected clears currentTrack');
+      assertEqual(lifecycleEngine.getState().queue.length, 0, '14g3: explicit disconnected clears queue');
+      assertEqual(lifecycleEngine.getState().isLiveChatConnected, false, '14g4: explicit disconnected clears connected flag');
+
+      // Scenario 6: Connected room A -> terminal error
+      lifecycleEngine.handleLiveTransportStatus({
+        state: 'connected_direct',
+        roomStatus: 'live',
+        roomId: 'room_lc_A3',
+        username: 'creator_lc_a',
+        timestampMs: baseTs + 700,
+      });
+      await lifecycleEngine.enqueueAndPlayItem(trackA1);
+      await lifecycleEngine.enqueueAndPlayItem(trackA2);
+      const stopsBeforeTerminalError = mockBridge.stopCalls;
+      lifecycleEngine.handleLiveTransportStatus({
+        state: 'error',
+        errorCode: 'WS_CLOSED',
+        diagnosticStage: 'error',
+        roomId: 'room_lc_A3',
+        username: 'creator_lc_a',
+        timestampMs: baseTs + 750,
+      });
+      assert(mockBridge.stopCalls > stopsBeforeTerminalError, '14h1: terminal error stops playback');
+      assertEqual(lifecycleEngine.getState().currentTrack, null, '14h2: terminal error clears currentTrack');
+      assertEqual(lifecycleEngine.getState().queue.length, 0, '14h3: terminal error clears queue');
+
+      // Scenario 7 (+10): Connected room A -> transient resolving_room (empty roomId) -> connected room B + late async rejection
+      lifecycleEngine.handleLiveTransportStatus({
+        state: 'connected_direct',
+        roomStatus: 'live',
+        roomId: 'room_lc_A4',
+        username: 'creator_lc_a',
+        timestampMs: baseTs + 800,
+      });
+      await lifecycleEngine.enqueueAndPlayItem(trackA1);
+      await lifecycleEngine.enqueueAndPlayItem(trackA2);
+      const lateBeforeSwitchCmd = lifecycleEngine.handlePlayCommand('viewer_room_a', 'Late Before End', false);
+      await new Promise((r) => setTimeout(r, 12));
+
+      lifecycleEngine.handleLiveTransportStatus({
+        state: 'resolving_room',
+        roomId: '',
+        username: 'creator_lc_b',
+        timestampMs: baseTs + 820,
+      });
+      const stopsBeforeRoomBSwitch = mockBridge.stopCalls;
+      lifecycleEngine.handleLiveTransportStatus({
+        state: 'connected_direct',
+        roomStatus: 'live',
+        roomId: 'room_lc_B',
+        username: 'creator_lc_b',
+        timestampMs: baseTs + 850,
+      });
+      assert(mockBridge.stopCalls > stopsBeforeRoomBSwitch, '14i1: room switch A -> B stops Room A playback');
+      assertEqual(lifecycleEngine.getState().currentTrack, null, '14i2: room switch clears Room A currentTrack');
+      assertEqual(lifecycleEngine.getState().queue.length, 0, '14i3: room switch clears Room A queue');
+      assertEqual(lifecycleEngine.getState().isLiveChatConnected, true, '14i4: Room B starts with connected transport');
+
+      const lateSwitchRes = await lateBeforeSwitchCmd;
+      assertEqual(lateSwitchRes.success, false, '14i5: late Room A async search rejected after switch to Room B');
+      assertEqual(lifecycleEngine.getState().currentTrack, null, '14i6: Room B clean after stale Room A async resolves');
+    } finally {
+      lifecycleEngine.destroy();
+    }
+
+    const appTsxSource = readFileSync(join(process.cwd(), 'src/App.tsx'), 'utf8');
+    assert(
+      appTsxSource.includes('songRequestEngine.handleLiveTransportStatus({') &&
+        !appTsxSource.includes('songRequestEngine.handleLiveConnectionChange(trulyConnected'),
+      '14j1: App.tsx passes full TikTok connector state to handleLiveTransportStatus instead of collapsing transient states to false'
+    );
 
     console.log(`songRequestComplete.test.ts: PASS (${assertions} assertions)`);
   } finally {
