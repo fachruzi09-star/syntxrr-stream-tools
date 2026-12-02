@@ -3094,6 +3094,596 @@ async function runTests(): Promise<void> {
       '15j2: NativeAudioPlugin.java sanitizes and passes minimumDurationMs to both Base64 and URI playback paths'
     );
 
+    // =========================================================================
+    // 16. Stage 2.1: HTML5 Late Duration Race & Failure Recovery Preemption
+    // =========================================================================
+
+    // 16a. Late HTML5 duration discovery during audio.play()
+    const s21Clock = createDeterministicClock(1_700_100_000_000);
+    s21Clock.install();
+    try {
+      interface DeferredPlayControl {
+        resolve: () => void;
+        reject: (err: Error) => void;
+        promise: Promise<void>;
+      }
+      const createDeferred = () => {
+        let resolve!: () => void;
+        let reject!: (err: Error) => void;
+        const promise = new Promise<void>((res, rej) => {
+          resolve = res;
+          reject = rej;
+        });
+        return { resolve, reject, promise };
+      };
+
+      class Stage21LateHtmlAudio {
+        public static nextDurationSec = NaN;
+        public static nextReadyState = 0;
+        public static holdPlayDeferred = false;
+        public static lastPlayDeferred: DeferredPlayControl | null = null;
+        public static playCalls: string[] = [];
+        public static lastInstance: Stage21LateHtmlAudio | null = null;
+
+        public preload = 'metadata';
+        public volume = 1;
+        public src = '';
+        public paused = true;
+        public ended = false;
+        public currentTime = 0;
+        public duration = Stage21LateHtmlAudio.nextDurationSec;
+        public readyState = Stage21LateHtmlAudio.nextReadyState;
+        public error: { code: number } | null = null;
+        public pauseCalls = 0;
+        private listeners: Map<string, Set<() => void>> = new Map();
+
+        constructor() {
+          Stage21LateHtmlAudio.lastInstance = this;
+        }
+
+        addEventListener(event: string, cb: () => void): void {
+          const set = this.listeners.get(event) || new Set();
+          set.add(cb);
+          this.listeners.set(event, set);
+        }
+
+        removeEventListener(event: string, cb: () => void): void {
+          this.listeners.get(event)?.delete(cb);
+        }
+
+        removeAttribute(attr: string): void {
+          if (attr === 'src') this.src = '';
+        }
+
+        load(): void {
+          this.ended = false;
+          this.error = null;
+          this.currentTime = 0;
+          this.duration = Stage21LateHtmlAudio.nextDurationSec;
+          this.readyState = Stage21LateHtmlAudio.nextReadyState;
+        }
+
+        async play(): Promise<void> {
+          if (!this.src) {
+            this.error = { code: 4 };
+            throw new Error('No src set');
+          }
+          Stage21LateHtmlAudio.playCalls.push(this.src);
+          this.paused = false;
+          if (Stage21LateHtmlAudio.holdPlayDeferred) {
+            const d = createDeferred();
+            Stage21LateHtmlAudio.lastPlayDeferred = d;
+            return d.promise;
+          }
+          this.emit('playing');
+        }
+
+        pause(): void {
+          this.pauseCalls += 1;
+          this.paused = true;
+        }
+
+        emit(event: string): void {
+          if (event === 'playing' && this.src) {
+            this.paused = false;
+          }
+          const cbs = Array.from(this.listeners.get(event) || []);
+          for (const cb of cbs) {
+            cb();
+          }
+        }
+      }
+
+      (globalThis as { Audio?: unknown }).Audio = Stage21LateHtmlAudio;
+      const s21HtmlOrch = new MusicCatalogOrchestrator();
+      s21HtmlOrch.resolvePlayableSource = async () => ({
+        resolved: true,
+        status: 'playable',
+        mimeType: 'audio/mpeg',
+        blob: new Blob(['STAGE21_LOCAL_BYTES'], { type: 'audio/mpeg' }),
+      });
+
+      const origCreateUrl = URL.createObjectURL;
+      const origRevokeUrl = URL.revokeObjectURL;
+      URL.createObjectURL = (() => 'blob:stage21-local-12s') as typeof URL.createObjectURL;
+      URL.revokeObjectURL = (() => {}) as typeof URL.revokeObjectURL;
+
+      const s21HtmlEngine = new SongRequestEngine(s21HtmlOrch);
+      try {
+        s21HtmlEngine.handleLiveTransportStatus({
+          state: 'connected_direct',
+          roomStatus: 'live',
+          roomId: 'room_s21_html',
+          username: 'host_s21',
+          timestampMs: s21Clock.now(),
+        });
+        const lateAudio = Stage21LateHtmlAudio.lastInstance!;
+        assert(Boolean(lateAudio), '16a0: Stage21LateHtmlAudio created');
+
+        // A.1–3: Unknown duration reaches metadata timeout; during audio.play(), duration=30 + durationchange + playing arrive before play() resolves
+        Stage21LateHtmlAudio.nextDurationSec = NaN;
+        Stage21LateHtmlAudio.nextReadyState = 0;
+        Stage21LateHtmlAudio.holdPlayDeferred = true;
+        Stage21LateHtmlAudio.playCalls = [];
+
+        const lateShortTrack = makeRemoteItem('s21_late_short_1', 'Late Short 30s', 'https://cdn.example.com/s21/late30.mp3', 195);
+        const lateShortPromise = s21HtmlEngine.playItem(lateShortTrack);
+        await s21Clock.flushMicrotasks();
+        await s21Clock.advanceBy(HTML5_METADATA_WAIT_TIMEOUT_MS + 10);
+        await s21Clock.flushMicrotasks();
+        assertEqual(Stage21LateHtmlAudio.playCalls.length, 1, '16a1: play() invoked after metadata timeout with unknown duration');
+        const deferred1 = Stage21LateHtmlAudio.lastPlayDeferred!;
+        assert(Boolean(deferred1), '16a2: deferred play() promise held open');
+
+        // Browser reveals actual 30s duration and emits durationchange + playing before play() resolves
+        lateAudio.duration = 30;
+        lateAudio.emit('durationchange');
+        lateAudio.emit('playing');
+
+        assertEqual(lateAudio.paused, true, '16a3: short source immediately paused when 30s arrives during play()');
+        assertEqual(lateAudio.src, '', '16a4: short source cleared immediately when 30s arrives during play()');
+        assertEqual(s21HtmlEngine.getState().playbackStatus, 'error', '16a5: playbackStatus set to error immediately');
+        assertEqual(s21HtmlEngine.getState().currentTrack, null, '16a6: short track removed from currentTrack');
+        assertEqual(s21HtmlEngine.getState().isPlaying, false, '16a7: isPlaying remains false');
+
+        // Now resolve deferred play() promise — late resolution MUST NOT restore rejected track or add playing history
+        deferred1.resolve();
+        const lateShortRes = await lateShortPromise;
+        assertEqual(lateShortRes, false, '16a8: playItem returns false despite late play() resolution');
+        assertEqual(s21HtmlEngine.getState().playbackStatus, 'error', '16a9: late play() resolve does not restore playing status');
+        assertEqual(s21HtmlEngine.getState().currentTrack, null, '16a10: late play() resolve keeps currentTrack null');
+        assertEqual(
+          s21HtmlEngine.getState().history.filter((h) => h.trackId === 's21_late_short_1' && h.status === 'playing').length,
+          0,
+          '16a11: short track never recorded as confirmed playing in history'
+        );
+
+        // A.3b: playing fires FIRST with NaN duration, then durationchange reveals 30s before play() resolves
+        Stage21LateHtmlAudio.nextDurationSec = NaN;
+        Stage21LateHtmlAudio.nextReadyState = 0;
+        Stage21LateHtmlAudio.holdPlayDeferred = true;
+        const lateShort2 = makeRemoteItem('s21_late_short_2', 'Playing Before DurationChange 30s', 'https://cdn.example.com/s21/late30_2.mp3', 200);
+        const lateShort2Promise = s21HtmlEngine.playItem(lateShort2);
+        await s21Clock.flushMicrotasks();
+        await s21Clock.advanceBy(HTML5_METADATA_WAIT_TIMEOUT_MS + 10);
+        await s21Clock.flushMicrotasks();
+        const deferred2 = Stage21LateHtmlAudio.lastPlayDeferred!;
+
+        lateAudio.emit('playing');
+        assertEqual(
+          s21HtmlEngine.getState().history.filter((h) => h.trackId === 's21_late_short_2').length,
+          0,
+          '16a12: playing event during pending play() does not prematurely record playing history'
+        );
+        lateAudio.duration = 28;
+        lateAudio.emit('durationchange');
+        deferred2.resolve();
+        const lateShort2Res = await lateShort2Promise;
+        assertEqual(lateShort2Res, false, '16a13: short duration arriving after playing during play() still rejects track');
+        assertEqual(s21HtmlEngine.getState().currentTrack, null, '16a14: rejected track does not stay current');
+        assertEqual(
+          s21HtmlEngine.getState().history.filter((h) => h.trackId === 's21_late_short_2').length,
+          0,
+          '16a15: no history created for rejected short track'
+        );
+
+        // A.3c: Direct post-play() revalidation catches 30s even if neither durationchange nor playing emitted
+        Stage21LateHtmlAudio.nextDurationSec = NaN;
+        Stage21LateHtmlAudio.nextReadyState = 0;
+        Stage21LateHtmlAudio.holdPlayDeferred = true;
+        const lateShortSilent = makeRemoteItem('s21_late_short_silent', 'Silent 30s Before Resolve', 'https://cdn.example.com/s21/silent30.mp3', 200);
+        const silentPromise = s21HtmlEngine.playItem(lateShortSilent);
+        await s21Clock.flushMicrotasks();
+        await s21Clock.advanceBy(HTML5_METADATA_WAIT_TIMEOUT_MS + 10);
+        await s21Clock.flushMicrotasks();
+        const deferredSilent = Stage21LateHtmlAudio.lastPlayDeferred!;
+        lateAudio.duration = 32;
+        deferredSilent.resolve();
+        const silentRes = await silentPromise;
+        assertEqual(silentRes, false, '16a16: post-play revalidation rejects 32s remote track even without events');
+        assertEqual(s21HtmlEngine.getState().currentTrack, null, '16a17: silent 32s track cleared');
+
+        // A.4: When short track fails via late discovery during queue advancement, next playable entry advances at most once
+        Stage21LateHtmlAudio.holdPlayDeferred = false;
+        const seedTrack = makeRemoteItem('s21_seed', 'Seed Playing', 'https://cdn.example.com/s21/seed.mp3', 180);
+        const qShort = makeRemoteItem('s21_q_short', 'Queued Short 30s', 'https://cdn.example.com/s21/qshort.mp3', 180);
+        const qValid = makeRemoteItem('s21_q_valid', 'Queued Valid 120s', 'https://cdn.example.com/s21/qvalid.mp3', 120);
+        const qSentinel = makeRemoteItem('s21_q_sentinel', 'Queued Sentinel', 'https://cdn.example.com/s21/qsentinel.mp3', 180);
+        Stage21LateHtmlAudio.nextDurationSec = 180;
+        Stage21LateHtmlAudio.nextReadyState = 1;
+        await s21HtmlEngine.playItem(seedTrack);
+        s21HtmlEngine.setQueue([qShort, qValid, qSentinel]);
+
+        // Make next track (qShort) wait metadata -> reveal 30s during play(), then qValid gets 120s
+        Stage21LateHtmlAudio.nextDurationSec = NaN;
+        Stage21LateHtmlAudio.nextReadyState = 0;
+        Stage21LateHtmlAudio.holdPlayDeferred = true;
+        const endAdvPromise = s21HtmlEngine.handleTrackEnded();
+        await s21Clock.flushMicrotasks();
+        await s21Clock.advanceBy(HTML5_METADATA_WAIT_TIMEOUT_MS + 10);
+        await s21Clock.flushMicrotasks();
+        const qShortDeferred = Stage21LateHtmlAudio.lastPlayDeferred!;
+        // While qShort plays, prepare qValid to be full-length 120s immediately upon play()
+        Stage21LateHtmlAudio.nextDurationSec = 120;
+        Stage21LateHtmlAudio.nextReadyState = 1;
+        Stage21LateHtmlAudio.holdPlayDeferred = false;
+        lateAudio.duration = 30;
+        lateAudio.emit('durationchange');
+        lateAudio.emit('playing');
+        qShortDeferred.resolve();
+        await endAdvPromise;
+        assertEqual(s21HtmlEngine.getState().currentTrack?.id, 's21_q_valid', '16a18: queue advances once past late-rejected short track to qValid');
+        assertEqual(s21HtmlEngine.getState().queue.length, 1, '16a19: sentinel remains queued (advanced at most once)');
+        assertEqual(s21HtmlEngine.getState().queue[0].id, 's21_q_sentinel', '16a20: FIFO preserved after late short rejection');
+        await s21HtmlEngine.stop();
+
+        // A.5: Late media event path (readyState=0 -> durationchange 30s before timeout, AND readyState>=1 with NaN -> durationchange 30s during play)
+        Stage21LateHtmlAudio.nextDurationSec = NaN;
+        Stage21LateHtmlAudio.nextReadyState = 0;
+        Stage21LateHtmlAudio.holdPlayDeferred = false;
+        Stage21LateHtmlAudio.playCalls = [];
+        const lateEventTrack = makeRemoteItem('s21_late_event', 'Late Event Short', 'https://cdn.example.com/s21/levent.mp3', 180);
+        const lateEventPromise = s21HtmlEngine.playItem(lateEventTrack);
+        await s21Clock.flushMicrotasks();
+        lateAudio.duration = 35;
+        lateAudio.readyState = 1;
+        lateAudio.emit('durationchange');
+        const lateEventRes = await lateEventPromise;
+        assertEqual(lateEventRes, false, '16a21: late durationchange before timeout rejects 35s track');
+        assertEqual(Stage21LateHtmlAudio.playCalls.length, 0, '16a22: audio.play() not called when late event reveals <45s');
+
+        // A.6: Actual duration of exactly 45s revealed during audio.play() is accepted
+        Stage21LateHtmlAudio.nextDurationSec = NaN;
+        Stage21LateHtmlAudio.nextReadyState = 0;
+        Stage21LateHtmlAudio.holdPlayDeferred = true;
+        const exact45Late = makeRemoteItem('s21_exact_45', 'Exact 45s Late', 'https://cdn.example.com/s21/exact45.mp3', 180);
+        const exact45Promise = s21HtmlEngine.playItem(exact45Late);
+        await s21Clock.flushMicrotasks();
+        await s21Clock.advanceBy(HTML5_METADATA_WAIT_TIMEOUT_MS + 10);
+        await s21Clock.flushMicrotasks();
+        const deferred45 = Stage21LateHtmlAudio.lastPlayDeferred!;
+        lateAudio.duration = 45;
+        lateAudio.emit('durationchange');
+        lateAudio.emit('playing');
+        deferred45.resolve();
+        const exact45Res = await exact45Promise;
+        assertEqual(exact45Res, true, '16a23: exact 45s revealed during play() accepted');
+        assertEqual(s21HtmlEngine.getState().playbackStatus, 'playing', '16a24: 45s track confirmed playing');
+        assertEqual(s21HtmlEngine.getState().durationSec, 45, '16a25: exact 45s duration recorded');
+        await s21HtmlEngine.stop();
+
+        // A.7: Actual duration remaining unknown (NaN) continues to use provider-metadata fallback
+        Stage21LateHtmlAudio.nextDurationSec = NaN;
+        Stage21LateHtmlAudio.nextReadyState = 0;
+        Stage21LateHtmlAudio.holdPlayDeferred = false;
+        const unknownStay = makeRemoteItem('s21_unk_stay', 'Genuinely Unknown', 'https://cdn.example.com/s21/unkstay.mp3', 215);
+        const unkStayPromise = s21HtmlEngine.playItem(unknownStay);
+        await s21Clock.flushMicrotasks();
+        await s21Clock.advanceBy(HTML5_METADATA_WAIT_TIMEOUT_MS + 10);
+        const unkStayRes = await unkStayPromise;
+        assertEqual(unkStayRes, true, '16a26: unknown actual duration preserves provider-metadata fallback');
+        assertEqual(s21HtmlEngine.getState().durationSec, 215, '16a27: provider metadata duration 215s preserved');
+        await s21HtmlEngine.stop();
+
+        // A.8: Authorized local asset shorter than 45s remains playable
+        Stage21LateHtmlAudio.nextDurationSec = 12;
+        Stage21LateHtmlAudio.nextReadyState = 1;
+        Stage21LateHtmlAudio.holdPlayDeferred = false;
+        const local12s = makeLocalItem('s21_loc_12', 'Local 12s Clip', 's21_asset_12', 12);
+        const local12Res = await s21HtmlEngine.playItem(local12s);
+        assertEqual(local12Res, true, '16a28: authorized local 12s asset remains playable');
+        assertEqual(s21HtmlEngine.getState().playbackStatus, 'playing', '16a29: authorized local 12s asset plays cleanly');
+      } finally {
+        s21HtmlEngine.destroy();
+        URL.createObjectURL = origCreateUrl;
+        URL.revokeObjectURL = origRevokeUrl;
+        (globalThis as { Audio?: unknown }).Audio = MockHtmlAudio;
+      }
+
+      // 16b. Playback-failure recovery preempted by user actions (Stop, Skip, Manual Play, Live Boundary)
+      class DeferredStopNativeBridge extends MockNativeAudioBridge {
+        public pendingStopResolvers: Array<() => void> = [];
+        public holdStops = false;
+
+        public override async stopMusicTrack() {
+          this.stopCalls += 1;
+          if (this.holdStops) {
+            await new Promise<void>((resolve) => {
+              this.pendingStopResolvers.push(resolve);
+            });
+          }
+          this.currentStatus = {
+            trackId: '',
+            title: '',
+            artist: '',
+            status: 'stopped',
+            isPlaying: false,
+            positionMs: 0,
+            durationMs: 0,
+            isNative: true,
+          };
+          return { success: true, isNative: true };
+        }
+
+        public resolveNextStop(): void {
+          const next = this.pendingStopResolvers.shift();
+          next?.();
+        }
+
+        public resolveAllStops(): void {
+          while (this.pendingStopResolvers.length > 0) {
+            this.resolveNextStop();
+          }
+        }
+      }
+
+      const preBridge = new DeferredStopNativeBridge();
+      let prePendingPlayId: string | null = null;
+      let holdPrepareForTrackId: string | null = null;
+      preBridge.onPlayMusicTrackHandler = async (options) => {
+        if (holdPrepareForTrackId === options.trackId) {
+          prePendingPlayId = options.trackId;
+          return { success: true, trackId: options.trackId, status: 'preparing', isNative: true };
+        }
+        queueMicrotask(() => {
+          preBridge.emitMusicState({
+            trackId: options.trackId,
+            status: 'playing',
+            isPlaying: true,
+            positionMs: 0,
+            durationMs: 180_000,
+            timestamp: s21Clock.now(),
+          });
+        });
+        return { success: true, trackId: options.trackId, status: 'preparing', isNative: true };
+      };
+
+      const preEngine = new SongRequestEngine(new MusicCatalogOrchestrator(), {
+        nativeBridge: preBridge,
+        nativePrepareTimeoutMs: 500,
+      });
+
+      try {
+        preEngine.handleLiveTransportStatus({
+          state: 'connected_direct',
+          roomStatus: 'live',
+          roomId: 'room_s21_preempt',
+          username: 'host_preempt',
+          timestampMs: s21Clock.now(),
+        });
+
+        // B.1 & B.2: Error triggers recovery -> hold native stopMusicTrack() open -> user calls stop() -> resolve stop -> remains stopped, no queued track starts
+        const pA1 = makeRemoteItem('s21_p_a1', 'Preempt A1', 'https://cdn.example.com/p/a1.mp3', 180);
+        const pB1 = makeRemoteItem('s21_p_b1', 'Preempt B1', 'https://cdn.example.com/p/b1.mp3', 180);
+        await preEngine.enqueueAndPlayItem(pA1);
+        await preEngine.enqueueAndPlayItem(pB1);
+        assertEqual(preEngine.getState().currentTrack?.id, 's21_p_a1', '16b1: A1 playing');
+        const playsBeforeStopPreempt = preBridge.playCalls.length;
+
+        preBridge.holdStops = true;
+        preBridge.emitMusicState({
+          trackId: 's21_p_a1',
+          status: 'error',
+          isPlaying: false,
+          positionMs: 5_000,
+          durationMs: 180_000,
+          errorMessage: 'A1 runtime error',
+          timestamp: s21Clock.now(),
+        });
+        assertEqual(preBridge.pendingStopResolvers.length, 1, '16b2: failure recovery awaiting deferred native stop');
+
+        // User initiates stop() while failure recovery is awaiting stopMusicTrack()
+        const userStopPromise = preEngine.stop();
+        assertEqual(preEngine.getState().playbackStatus, 'stopped', '16b3: stop() sets stopped synchronously');
+
+        // Release both deferred native stops (failure recovery's stop first, then user's stop)
+        preBridge.holdStops = false;
+        preBridge.resolveAllStops();
+        await userStopPromise;
+        await s21Clock.flushMicrotasks();
+
+        assertEqual(preEngine.getState().playbackStatus, 'stopped', '16b4: playback remains stopped after failure recovery wakes up');
+        assertEqual(preEngine.getState().currentTrack, null, '16b5: currentTrack stays null after stop() preemption');
+        assertEqual(preEngine.getState().isPlaying, false, '16b6: isPlaying remains false');
+        assertEqual(preBridge.playCalls.length, playsBeforeStopPreempt, '16b7: queued track B1 never started after stop() preemption');
+        assertEqual(preEngine.getState().queue.length, 1, '16b8: queued track B1 not consumed by preempted failure recovery');
+
+        // B.3: Error triggers recovery -> hold native stop open -> user calls skipTrack() with [B2, C2] queued -> only B2 starts, C2 stays queued
+        await preEngine.stop();
+        preEngine.clearQueue();
+        const pA2 = makeRemoteItem('s21_p_a2', 'Preempt A2', 'https://cdn.example.com/p/a2.mp3', 180);
+        const pB2 = makeRemoteItem('s21_p_b2', 'Preempt B2', 'https://cdn.example.com/p/b2.mp3', 180);
+        const pC2 = makeRemoteItem('s21_p_c2', 'Preempt C2', 'https://cdn.example.com/p/c2.mp3', 180);
+        await preEngine.enqueueAndPlayItem(pA2);
+        await preEngine.enqueueAndPlayItem(pB2);
+        await preEngine.enqueueAndPlayItem(pC2);
+        const playsBeforeSkipPreempt = preBridge.playCalls.length;
+
+        preBridge.holdStops = true;
+        preBridge.emitMusicState({
+          trackId: 's21_p_a2',
+          status: 'error',
+          isPlaying: false,
+          positionMs: 4_000,
+          durationMs: 180_000,
+          errorMessage: 'A2 runtime error',
+          timestamp: s21Clock.now(),
+        });
+        // Duplicate error callback for A2 while recovery is waiting
+        preBridge.emitMusicState({
+          trackId: 's21_p_a2',
+          status: 'error',
+          isPlaying: false,
+          positionMs: 4_000,
+          durationMs: 180_000,
+          errorMessage: 'A2 duplicate error',
+          timestamp: s21Clock.now() + 1,
+        });
+
+        const skipPromise = preEngine.skipTrack('HostSkipper');
+        preBridge.holdStops = false;
+        preBridge.resolveAllStops();
+        const skipResult = await skipPromise;
+        await s21Clock.flushMicrotasks();
+
+        assertEqual(skipResult, true, '16b9: user skipTrack succeeds');
+        assertEqual(preEngine.getState().currentTrack?.id, 's21_p_b2', '16b10: user-requested next track B2 starts');
+        assertEqual(preEngine.getState().queue.length, 1, '16b11: C2 remains queued (no second advance from failure recovery or duplicate error)');
+        assertEqual(preEngine.getState().queue[0].id, 's21_p_c2', '16b12: C2 order preserved');
+        assertEqual(preBridge.playCalls.length, playsBeforeSkipPreempt + 1, '16b13: exactly one play call issued for B2');
+
+        // B.4: Error triggers recovery -> hold native stop open -> user selects ManualTrack -> ManualTrack stays playing, queued B3 untouched,
+        //      AND subsequent genuine error on ManualTrack still recovers cleanly (failure lock not leaked)
+        await preEngine.stop();
+        preEngine.clearQueue();
+        const pA3 = makeRemoteItem('s21_p_a3', 'Preempt A3', 'https://cdn.example.com/p/a3.mp3', 180);
+        const pB3 = makeRemoteItem('s21_p_b3', 'Queued B3', 'https://cdn.example.com/p/b3.mp3', 180);
+        const pManual = makeRemoteItem('s21_p_manual', 'Manual Track', 'https://cdn.example.com/p/manual.mp3', 180);
+        await preEngine.enqueueAndPlayItem(pA3);
+        await preEngine.enqueueAndPlayItem(pB3);
+
+        preBridge.holdStops = true;
+        preBridge.emitMusicState({
+          trackId: 's21_p_a3',
+          status: 'error',
+          isPlaying: false,
+          positionMs: 3_000,
+          durationMs: 180_000,
+          errorMessage: 'A3 runtime error',
+          timestamp: s21Clock.now(),
+        });
+        assertEqual(preBridge.pendingStopResolvers.length, 1, '16b14: failure recovery waiting on deferred stop');
+
+        // Allow manual track's own internal stop to proceed immediately while holding ONLY the first (failure recovery) stop!
+        preBridge.holdStops = false;
+        const manualPromise = preEngine.playItem(pManual);
+        const manualStarted = await manualPromise;
+        assertEqual(manualStarted, true, '16b15: manually selected track starts while older recovery is pending');
+        assertEqual(preEngine.getState().currentTrack?.id, 's21_p_manual', '16b16: manual track is active');
+
+        // Now resolve older failure recovery's deferred stop — must NOT stop ManualTrack or start B3!
+        preBridge.resolveAllStops();
+        await s21Clock.flushMicrotasks();
+        assertEqual(preEngine.getState().currentTrack?.id, 's21_p_manual', '16b17: older failure handler cannot stop or replace manual track');
+        assertEqual(preEngine.getState().playbackStatus, 'playing', '16b18: manual track remains playing');
+        assertEqual(preEngine.getState().queue.length, 1, '16b19: B3 stays queued untouched by preempted recovery');
+
+        // Verify ManualTrack's own genuine post-start error still advances to B3 (lock released cleanly upon preemption)
+        preBridge.emitMusicState({
+          trackId: 's21_p_manual',
+          status: 'error',
+          isPlaying: false,
+          positionMs: 6_000,
+          durationMs: 180_000,
+          errorMessage: 'Manual track genuine runtime error',
+          timestamp: s21Clock.now(),
+        });
+        await s21Clock.flushMicrotasks();
+        assertEqual(preEngine.getState().currentTrack?.id, 's21_p_b3', '16b20: new genuine error after preemption still advances cleanly to B3');
+
+        // B.5: Queue advancement inside failure recovery preempted by user stop() while next candidate is preparing -> treated as preemption, NOT error overwrite
+        await preEngine.stop();
+        preEngine.clearQueue();
+        const pA4 = makeRemoteItem('s21_p_a4', 'Preempt A4', 'https://cdn.example.com/p/a4.mp3', 180);
+        const pB4 = makeRemoteItem('s21_p_b4', 'Preparing B4', 'https://cdn.example.com/p/b4.mp3', 180);
+        await preEngine.enqueueAndPlayItem(pA4);
+        await preEngine.enqueueAndPlayItem(pB4);
+
+        holdPrepareForTrackId = 's21_p_b4';
+        preBridge.emitMusicState({
+          trackId: 's21_p_a4',
+          status: 'error',
+          isPlaying: false,
+          positionMs: 2_000,
+          durationMs: 180_000,
+          errorMessage: 'A4 runtime error',
+          timestamp: s21Clock.now(),
+        });
+        await s21Clock.flushMicrotasks();
+        assertEqual(prePendingPlayId, 's21_p_b4', '16b21: failure recovery began preparing B4');
+        await preEngine.stop();
+        await s21Clock.flushMicrotasks();
+        holdPrepareForTrackId = null;
+        prePendingPlayId = null;
+        assertEqual(preEngine.getState().playbackStatus, 'stopped', '16b22: preemption during recovery queue-advance preserves stopped status (no error overwrite)');
+        assertEqual(preEngine.getState().lastError, null, '16b23: preemption clears lastError without restoring failure summary');
+
+        // B.6: Stale recovery resolving after a LIVE session boundary (LIVE_ENDED -> new room) cannot alter new session
+        await preEngine.stop();
+        preEngine.clearQueue();
+        const pRoom1 = makeRemoteItem('s21_p_r1', 'Room 1 Track', 'https://cdn.example.com/p/r1.mp3', 180);
+        const pRoom1Next = makeRemoteItem('s21_p_r1_next', 'Room 1 Next', 'https://cdn.example.com/p/r1n.mp3', 180);
+        await preEngine.enqueueAndPlayItem(pRoom1);
+        await preEngine.enqueueAndPlayItem(pRoom1Next);
+
+        preBridge.holdStops = true;
+        preBridge.emitMusicState({
+          trackId: 's21_p_r1',
+          status: 'error',
+          isPlaying: false,
+          positionMs: 1_000,
+          durationMs: 180_000,
+          errorMessage: 'Room 1 error',
+          timestamp: s21Clock.now(),
+        });
+        assertEqual(preBridge.pendingStopResolvers.length, 1, '16b24: Room 1 recovery paused on deferred stop');
+
+        // End Room 1 LIVE session and start Room 2 session with a fresh track
+        preBridge.holdStops = false;
+        preEngine.handleLiveTransportStatus({
+          state: 'waiting_for_live',
+          roomStatus: 'not_live',
+          errorCode: 'LIVE_ENDED',
+          roomId: 'room_s21_preempt',
+          username: 'host_preempt',
+          timestampMs: s21Clock.now() + 10,
+        });
+        preEngine.handleLiveTransportStatus({
+          state: 'connected_direct',
+          roomStatus: 'live',
+          roomId: 'room_s21_new',
+          username: 'host_new',
+          timestampMs: s21Clock.now() + 20,
+        });
+        const pRoom2 = makeRemoteItem('s21_p_r2', 'Room 2 Fresh Track', 'https://cdn.example.com/p/r2.mp3', 180);
+        const pRoom2Q = makeRemoteItem('s21_p_r2_q', 'Room 2 Queued', 'https://cdn.example.com/p/r2q.mp3', 180);
+        await preEngine.enqueueAndPlayItem(pRoom2);
+        await preEngine.enqueueAndPlayItem(pRoom2Q);
+
+        // Now resolve Room 1 recovery's stale deferred stop
+        preBridge.resolveAllStops();
+        await s21Clock.flushMicrotasks();
+        assertEqual(preEngine.getState().currentTrack?.id, 's21_p_r2', '16b25: stale Room 1 recovery cannot affect Room 2 track');
+        assertEqual(preEngine.getState().playbackStatus, 'playing', '16b26: Room 2 track continues playing');
+        assertEqual(preEngine.getState().queue.length, 1, '16b27: Room 2 queue untouched by Room 1 stale recovery');
+        assertEqual(preEngine.getState().queue[0].id, 's21_p_r2_q', '16b28: Room 2 queued track preserved');
+      } finally {
+        preEngine.destroy();
+      }
+    } finally {
+      s21Clock.restore();
+    }
+
     console.log(`songRequestComplete.test.ts: PASS (${assertions} assertions)`);
   } finally {
     globalThis.fetch = originalFetch;

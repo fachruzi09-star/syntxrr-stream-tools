@@ -935,8 +935,15 @@ export class SongRequestEngine {
   private sessionGeneration = 0;
   private playbackGeneration = 0;
   private html5PreparingPlaybackGen = -1;
+  private html5PrepareRejection: {
+    playbackGeneration: number;
+    sessionGeneration: number;
+    message: string;
+  } | null = null;
   private activePlaybackSessionId: string | null = null;
   private requeueCounter = 0;
+  private failureRecoveryCounter = 0;
+  private activeFailureRecoveryId = 0;
   private handlingTrackEnd = false;
   private handlingPlaybackFailure = false;
   private lastEndedPlaybackGen = -1;
@@ -1079,6 +1086,74 @@ export class SongRequestEngine {
     return this.transportLifecyclePhase === 'terminated';
   }
 
+  private getMatchingHtml5PrepareRejection(
+    gen: number,
+    sessionGen: number
+  ): { playbackGeneration: number; sessionGeneration: number; message: string } | null {
+    const r = this.html5PrepareRejection;
+    if (r && r.playbackGeneration === gen && r.sessionGeneration === sessionGen) {
+      return r;
+    }
+    return null;
+  }
+
+  private rejectHtml5PrepareShortDuration(
+    audio: HTMLAudioElement,
+    actualDurationSec: number,
+    gen: number,
+    sessionGen: number
+  ) {
+    if (
+      this.html5PrepareRejection &&
+      this.html5PrepareRejection.playbackGeneration === gen &&
+      this.html5PrepareRejection.sessionGeneration === sessionGen
+    ) {
+      return;
+    }
+    const message = `Durasi audio aktual terlalu pendek (${Math.round(actualDurationSec)} detik < minimum ${MIN_FULL_LENGTH_DURATION_SEC} detik).`;
+    this.html5PrepareRejection = {
+      playbackGeneration: gen,
+      sessionGeneration: sessionGen,
+      message,
+    };
+    if (this.html5PreparingPlaybackGen === gen) {
+      this.html5PreparingPlaybackGen = -1;
+    }
+    this.activePlaybackSessionId = null;
+    this.clearAllPlaybackWatchdogs();
+    this.suppressAudioEvents = true;
+    try {
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+    } catch {
+      // ignore cleanup errors
+    } finally {
+      this.suppressAudioEvents = false;
+    }
+    if (this.activeLocalObjectUrl) {
+      try {
+        URL.revokeObjectURL(this.activeLocalObjectUrl);
+      } catch {
+        // ignore
+      }
+      this.activeLocalObjectUrl = null;
+    }
+    if (gen === this.playbackGeneration && sessionGen === this.sessionGeneration) {
+      this.updateState({
+        currentTrack: null,
+        isPlaying: false,
+        playbackStatus: 'error',
+        currentTimeSec: 0,
+        durationSec: 0,
+        audioPlaybackMode: 'idle',
+        audioSourceResolved: false,
+        audioRoutedToStream: false,
+        lastError: message,
+      });
+    }
+  }
+
   private async handleActivePlaybackFailure(params: {
     trackId: string;
     playbackGeneration: number;
@@ -1100,6 +1175,7 @@ export class SongRequestEngine {
       return;
     }
     if (
+      this.activeFailureRecoveryId !== 0 ||
       this.handlingPlaybackFailure ||
       this.lastHandledFailurePlaybackGen === params.playbackGeneration ||
       this.lastEndedPlaybackGen === params.playbackGeneration
@@ -1111,12 +1187,15 @@ export class SongRequestEngine {
       return;
     }
 
-    // Record failure and invalidate generation synchronously BEFORE any await
-    // so duplicate callbacks or immediate test assertions observe consistent state.
+    // Record failure and claim recovery ownership synchronously BEFORE any await
+    // so duplicate callbacks cannot double-advance and user actions (Stop/Skip/Play) preempt cleanly.
+    const recoveryId = ++this.failureRecoveryCounter;
+    this.activeFailureRecoveryId = recoveryId;
     this.handlingPlaybackFailure = true;
     this.lastHandledFailurePlaybackGen = params.playbackGeneration;
-    this.playbackGeneration += 1;
+    const failurePlaybackGen = ++this.playbackGeneration;
     this.html5PreparingPlaybackGen = -1;
+    this.html5PrepareRejection = null;
     this.clearAllPlaybackWatchdogs();
 
     const failedSessionId = this.activePlaybackSessionId;
@@ -1125,15 +1204,20 @@ export class SongRequestEngine {
       this.recordSessionHistory(active, 'error', params.errorMessage, failedSessionId);
     }
 
+    const stillOwnsFailureRecovery = (): boolean =>
+      this.activeFailureRecoveryId === recoveryId &&
+      params.sessionGeneration === this.sessionGeneration &&
+      !this.isSessionTerminated();
+
     try {
       await this.stopActivePlaybackOnly();
-      if (params.sessionGeneration !== this.sessionGeneration || this.isSessionTerminated()) {
+      if (!stillOwnsFailureRecovery() || this.playbackGeneration !== failurePlaybackGen) {
         return;
       }
 
       if (this.state.queue.length > 0) {
         const advancement = await this.playNextPlayableFromQueue();
-        if (params.sessionGeneration !== this.sessionGeneration || this.isSessionTerminated()) {
+        if (!stillOwnsFailureRecovery() || advancement.preempted) {
           return;
         }
         if (advancement.started && advancement.playedTrack) {
@@ -1174,7 +1258,10 @@ export class SongRequestEngine {
       });
       this.announce(`⚠️ Pemutaran "${active.title}" gagal: ${params.errorMessage}`);
     } finally {
-      this.handlingPlaybackFailure = false;
+      if (this.activeFailureRecoveryId === recoveryId) {
+        this.activeFailureRecoveryId = 0;
+        this.handlingPlaybackFailure = false;
+      }
     }
   }
 
@@ -1244,6 +1331,21 @@ export class SongRequestEngine {
         ) {
           return;
         }
+        if (
+          this.html5PrepareRejection &&
+          this.html5PrepareRejection.playbackGeneration === this.playbackGeneration &&
+          this.html5PrepareRejection.sessionGeneration === this.sessionGeneration
+        ) {
+          this.suppressAudioEvents = true;
+          try {
+            if (!audio.paused) audio.pause();
+          } catch {
+            // ignore
+          } finally {
+            this.suppressAudioEvents = false;
+          }
+          return;
+        }
         const active = this.state.currentTrack;
         const hasConfirmedDuration = Number.isFinite(audio.duration) && audio.duration > 0;
         if (
@@ -1252,6 +1354,13 @@ export class SongRequestEngine {
           audio.duration < MIN_FULL_LENGTH_DURATION_SEC
         ) {
           if (this.html5PreparingPlaybackGen === this.playbackGeneration) {
+            this.cancelPendingHtml5MetadataWait?.('Durasi audio aktual terlalu pendek (< 45 detik).');
+            this.rejectHtml5PrepareShortDuration(
+              audio,
+              audio.duration,
+              this.playbackGeneration,
+              this.sessionGeneration
+            );
             return;
           }
           void this.handleActivePlaybackFailure({
@@ -1264,7 +1373,9 @@ export class SongRequestEngine {
         }
 
         if (this.html5PreparingPlaybackGen === this.playbackGeneration) {
-          this.html5PreparingPlaybackGen = -1;
+          // While playItem() is awaiting audio.play(), defer history recording and final playing confirmation
+          // until playItem() revalidates actual duration after audio.play() resolves.
+          return;
         }
 
         const posMs = Math.max(0, Math.round((audio.currentTime || 0) * 1000));
@@ -1362,7 +1473,23 @@ export class SongRequestEngine {
             audio.duration < MIN_FULL_LENGTH_DURATION_SEC
           ) {
             if (this.html5PreparingPlaybackGen === this.playbackGeneration) {
-              // Prepare-time metadata waiter handles short duration before play()
+              if (this.cancelPendingHtml5MetadataWait !== null) {
+                // Pre-play metadata waiter handles short duration before play()
+                return;
+              }
+              this.rejectHtml5PrepareShortDuration(
+                audio,
+                audio.duration,
+                this.playbackGeneration,
+                this.sessionGeneration
+              );
+              return;
+            }
+            if (
+              this.html5PrepareRejection &&
+              this.html5PrepareRejection.playbackGeneration === this.playbackGeneration &&
+              this.html5PrepareRejection.sessionGeneration === this.sessionGeneration
+            ) {
               return;
             }
             void this.handleActivePlaybackFailure({
@@ -1371,6 +1498,13 @@ export class SongRequestEngine {
               sessionGeneration: this.sessionGeneration,
               errorMessage: `Durasi audio aktual terlalu pendek (${Math.round(audio.duration)} detik < minimum ${MIN_FULL_LENGTH_DURATION_SEC} detik).`,
             });
+            return;
+          }
+          if (
+            this.html5PrepareRejection &&
+            this.html5PrepareRejection.playbackGeneration === this.playbackGeneration &&
+            this.html5PrepareRejection.sessionGeneration === this.sessionGeneration
+          ) {
             return;
           }
           this.updateState({ durationSec: Math.round(audio.duration) });
@@ -2132,9 +2266,12 @@ export class SongRequestEngine {
   }
 
   private resetSessionForLiveBoundary(nextConnected: boolean) {
+    this.activeFailureRecoveryId = 0;
+    this.handlingPlaybackFailure = false;
     this.sessionGeneration += 1;
     this.playbackGeneration += 1;
     this.html5PreparingPlaybackGen = -1;
+    this.html5PrepareRejection = null;
     this.clearAllPlaybackWatchdogs();
     this.cancelPendingHtml5MetadataWait?.('Sesi TikTok LIVE berubah atau terputus.');
     this.cancelPendingNativeWaiter('Sesi TikTok LIVE berubah atau terputus.');
@@ -3152,6 +3289,9 @@ export class SongRequestEngine {
   }
 
   public async playItem(item: SongRequestItem): Promise<boolean> {
+    this.activeFailureRecoveryId = 0;
+    this.handlingPlaybackFailure = false;
+    this.html5PrepareRejection = null;
     const gen = ++this.playbackGeneration;
     const sessionGen = this.sessionGeneration;
     const prevTrack = this.state.currentTrack;
@@ -3473,17 +3613,20 @@ export class SongRequestEngine {
     });
 
     this.html5PreparingPlaybackGen = gen;
+    this.html5PrepareRejection = null;
     try {
-      if (
-        gen !== this.playbackGeneration ||
-        sessionGen !== this.sessionGeneration ||
-        playbackCoordinator.getSnapshot().activeChannel !== 'song_request'
-      ) {
+      if (gen !== this.playbackGeneration || sessionGen !== this.sessionGeneration) {
+        if (this.html5PreparingPlaybackGen === gen) {
+          this.html5PreparingPlaybackGen = -1;
+        }
+        return false;
+      }
+      if (playbackCoordinator.getSnapshot().activeChannel !== 'song_request') {
         if (this.html5PreparingPlaybackGen === gen) {
           this.html5PreparingPlaybackGen = -1;
         }
         await this.stopActivePlaybackOnly();
-        if (sessionGen === this.sessionGeneration) {
+        if (sessionGen === this.sessionGeneration && gen === this.playbackGeneration) {
           this.updateState({
             isPlaying: false,
             playbackStatus: this.state.currentTrack ? 'paused' : 'idle',
@@ -3498,16 +3641,18 @@ export class SongRequestEngine {
       let html5MetadataUnavailableNote: string | null = null;
       if (activeItem.sourceType === 'remote_url') {
         const metaCheck = await this.waitForHtml5RemoteMetadata(this.audioElement, gen, sessionGen);
-        if (
-          gen !== this.playbackGeneration ||
-          sessionGen !== this.sessionGeneration ||
-          playbackCoordinator.getSnapshot().activeChannel !== 'song_request'
-        ) {
+        if (gen !== this.playbackGeneration || sessionGen !== this.sessionGeneration) {
+          if (this.html5PreparingPlaybackGen === gen) {
+            this.html5PreparingPlaybackGen = -1;
+          }
+          return false;
+        }
+        if (playbackCoordinator.getSnapshot().activeChannel !== 'song_request') {
           if (this.html5PreparingPlaybackGen === gen) {
             this.html5PreparingPlaybackGen = -1;
           }
           await this.stopActivePlaybackOnly();
-          if (sessionGen === this.sessionGeneration) {
+          if (sessionGen === this.sessionGeneration && gen === this.playbackGeneration) {
             this.updateState({
               isPlaying: false,
               playbackStatus: this.state.currentTrack ? 'paused' : 'idle',
@@ -3526,9 +3671,11 @@ export class SongRequestEngine {
           if (gen !== this.playbackGeneration || sessionGen !== this.sessionGeneration) return false;
           const msg = metaCheck.errorMessage || 'Gagal memuat metadata audio.';
           this.updateState({
+            currentTrack: null,
             isPlaying: false,
             playbackStatus: 'error',
             currentTimeSec: 0,
+            durationSec: 0,
             audioPlaybackMode: 'idle',
             audioSourceResolved: false,
             audioRoutedToStream: false,
@@ -3547,9 +3694,11 @@ export class SongRequestEngine {
           if (gen !== this.playbackGeneration || sessionGen !== this.sessionGeneration) return false;
           const msg = `Durasi audio aktual terlalu pendek (${Math.round(metaCheck.durationSec)} detik < minimum ${MIN_FULL_LENGTH_DURATION_SEC} detik).`;
           this.updateState({
+            currentTrack: null,
             isPlaying: false,
             playbackStatus: 'error',
             currentTimeSec: 0,
+            durationSec: 0,
             audioPlaybackMode: 'idle',
             audioSourceResolved: false,
             audioRoutedToStream: false,
@@ -3563,16 +3712,22 @@ export class SongRequestEngine {
       }
 
       await this.audioElement.play();
+      const prepareRejection = this.getMatchingHtml5PrepareRejection(gen, sessionGen);
       if (this.html5PreparingPlaybackGen === gen) {
         this.html5PreparingPlaybackGen = -1;
       }
-      if (
-        gen !== this.playbackGeneration ||
-        sessionGen !== this.sessionGeneration ||
-        playbackCoordinator.getSnapshot().activeChannel !== 'song_request'
-      ) {
+      if (gen !== this.playbackGeneration || sessionGen !== this.sessionGeneration) {
+        if (prepareRejection) {
+          this.html5PrepareRejection = null;
+        }
+        return false;
+      }
+      if (playbackCoordinator.getSnapshot().activeChannel !== 'song_request') {
+        if (prepareRejection) {
+          this.html5PrepareRejection = null;
+        }
         await this.stopActivePlaybackOnly();
-        if (sessionGen === this.sessionGeneration) {
+        if (sessionGen === this.sessionGeneration && gen === this.playbackGeneration) {
           this.updateState({
             isPlaying: false,
             playbackStatus: this.state.currentTrack ? 'paused' : 'idle',
@@ -3580,8 +3735,56 @@ export class SongRequestEngine {
         }
         return false;
       }
+      if (prepareRejection) {
+        this.html5PrepareRejection = null;
+        if (this.activePlaybackSessionId === sessionId) {
+          this.activePlaybackSessionId = null;
+        }
+        await this.stopActivePlaybackOnly();
+        if (gen !== this.playbackGeneration || sessionGen !== this.sessionGeneration) {
+          return false;
+        }
+        this.updateState({
+          currentTrack: null,
+          isPlaying: false,
+          playbackStatus: 'error',
+          currentTimeSec: 0,
+          durationSec: 0,
+          audioPlaybackMode: 'idle',
+          audioSourceResolved: false,
+          audioRoutedToStream: false,
+          lastError: prepareRejection.message,
+        });
+        return false;
+      }
       const hasConfirmedDuration =
         Number.isFinite(this.audioElement.duration) && this.audioElement.duration > 0;
+      if (
+        activeItem.sourceType === 'remote_url' &&
+        hasConfirmedDuration &&
+        this.audioElement.duration < MIN_FULL_LENGTH_DURATION_SEC
+      ) {
+        const msg = `Durasi audio aktual terlalu pendek (${Math.round(this.audioElement.duration)} detik < minimum ${MIN_FULL_LENGTH_DURATION_SEC} detik).`;
+        if (this.activePlaybackSessionId === sessionId) {
+          this.activePlaybackSessionId = null;
+        }
+        await this.stopActivePlaybackOnly();
+        if (gen !== this.playbackGeneration || sessionGen !== this.sessionGeneration) {
+          return false;
+        }
+        this.updateState({
+          currentTrack: null,
+          isPlaying: false,
+          playbackStatus: 'error',
+          currentTimeSec: 0,
+          durationSec: 0,
+          audioPlaybackMode: 'idle',
+          audioSourceResolved: false,
+          audioRoutedToStream: false,
+          lastError: msg,
+        });
+        return false;
+      }
       const actualDur = hasConfirmedDuration
         ? Math.round(this.audioElement.duration)
         : activeItem.durationSec || 0;
@@ -3627,20 +3830,28 @@ export class SongRequestEngine {
       }
       return true;
     } catch (err: any) {
+      const prepareRejection = this.getMatchingHtml5PrepareRejection(gen, sessionGen);
+      if (prepareRejection) {
+        this.html5PrepareRejection = null;
+      }
       if (this.html5PreparingPlaybackGen === gen) {
         this.html5PreparingPlaybackGen = -1;
       }
       if (gen !== this.playbackGeneration || sessionGen !== this.sessionGeneration) return false;
-      const msg = err?.message || 'Pemutaran audio ditolak oleh browser atau format tidak didukung.';
+      const msg = prepareRejection
+        ? prepareRejection.message
+        : err?.message || 'Pemutaran audio ditolak oleh browser atau format tidak didukung.';
       if (this.activePlaybackSessionId === sessionId) {
         this.activePlaybackSessionId = null;
       }
       await this.stopActivePlaybackOnly();
       if (gen !== this.playbackGeneration || sessionGen !== this.sessionGeneration) return false;
       this.updateState({
+        currentTrack: null,
         isPlaying: false,
         playbackStatus: 'error',
         currentTimeSec: 0,
+        durationSec: 0,
         audioPlaybackMode: 'idle',
         audioSourceResolved: false,
         audioRoutedToStream: false,
@@ -3681,6 +3892,7 @@ export class SongRequestEngine {
 
   private async playNextPlayableFromQueue(): Promise<{
     started: boolean;
+    preempted?: boolean;
     playedTrack?: SongRequestItem;
     skippedInvalidCount: number;
     failedCount: number;
@@ -3695,9 +3907,10 @@ export class SongRequestEngine {
     let lastFailureMessage: string | undefined;
 
     while (this.state.queue.length > 0) {
-      if (startSessionGen !== this.sessionGeneration) {
+      if (startSessionGen !== this.sessionGeneration || this.isSessionTerminated()) {
         return {
           started: false,
+          preempted: true,
           skippedInvalidCount,
           failedCount,
           lastSkippedTitle,
@@ -3719,9 +3932,10 @@ export class SongRequestEngine {
 
       const genBeforePlay = this.playbackGeneration;
       const started = await this.playItem(candidate);
-      if (startSessionGen !== this.sessionGeneration) {
+      if (startSessionGen !== this.sessionGeneration || this.isSessionTerminated()) {
         return {
           started: false,
+          preempted: true,
           skippedInvalidCount,
           failedCount,
           lastSkippedTitle,
@@ -3741,10 +3955,10 @@ export class SongRequestEngine {
         // Preempted by stop() / skipTrack() / another playItem() call while preparing
         return {
           started: false,
+          preempted: true,
           skippedInvalidCount,
           failedCount,
           lastSkippedTitle,
-          lastFailureMessage: this.state.lastError || undefined,
         };
       }
 
@@ -3754,9 +3968,10 @@ export class SongRequestEngine {
         this.state.lastError || `Gagal memutar "${candidate.title}".`;
     }
 
-    if (startSessionGen !== this.sessionGeneration) {
+    if (startSessionGen !== this.sessionGeneration || this.isSessionTerminated()) {
       return {
         started: false,
+        preempted: true,
         skippedInvalidCount,
         failedCount,
         lastSkippedTitle,
@@ -3764,9 +3979,14 @@ export class SongRequestEngine {
     }
 
     if (failedCount > 0 || skippedInvalidCount > 0) {
+      const preStopGen = this.playbackGeneration;
       await this.stopActivePlaybackOnly();
-      if (startSessionGen !== this.sessionGeneration) {
-        return { started: false, skippedInvalidCount, failedCount, lastSkippedTitle };
+      if (
+        startSessionGen !== this.sessionGeneration ||
+        this.playbackGeneration !== preStopGen ||
+        this.isSessionTerminated()
+      ) {
+        return { started: false, preempted: true, skippedInvalidCount, failedCount, lastSkippedTitle };
       }
       const summaryMessage =
         failedCount > 0 && skippedInvalidCount > 0
@@ -3807,15 +4027,25 @@ export class SongRequestEngine {
   }
 
   public async handleSkipCommand(username: string = 'Streamer', isSimulation: boolean = false): Promise<boolean> {
+    this.activeFailureRecoveryId = 0;
+    this.handlingPlaybackFailure = false;
+    this.html5PreparingPlaybackGen = -1;
+    this.html5PrepareRejection = null;
     const startSessionGen = this.sessionGeneration;
     const skippedTrack = this.state.currentTrack;
     const skippedSessionId = this.activePlaybackSessionId;
     this.activePlaybackSessionId = null;
-    this.playbackGeneration++;
-    await this.stopActivePlaybackOnly();
-    if (startSessionGen !== this.sessionGeneration) return false;
+    const skipGen = ++this.playbackGeneration;
     if (skippedTrack && skippedSessionId) {
       this.recordSessionHistory(skippedTrack, 'skipped', undefined, skippedSessionId);
+    }
+    await this.stopActivePlaybackOnly();
+    if (
+      startSessionGen !== this.sessionGeneration ||
+      skipGen !== this.playbackGeneration ||
+      this.isSessionTerminated()
+    ) {
+      return false;
     }
 
     if (this.state.queue.length === 0) {
@@ -3838,7 +4068,9 @@ export class SongRequestEngine {
 
     this.updateState({ lastError: null });
     const advancement = await this.playNextPlayableFromQueue();
-    if (startSessionGen !== this.sessionGeneration) return false;
+    if (startSessionGen !== this.sessionGeneration || advancement.preempted) {
+      return false;
+    }
     if (advancement.started && advancement.playedTrack) {
       const notes: string[] = [];
       if (advancement.skippedInvalidCount > 0) {
@@ -3886,7 +4118,7 @@ export class SongRequestEngine {
   }
 
   public async handleTrackEnded() {
-    if (this.handlingTrackEnd || this.handlingPlaybackFailure) return;
+    if (this.handlingTrackEnd || this.activeFailureRecoveryId !== 0 || this.handlingPlaybackFailure) return;
     if (
       this.lastEndedPlaybackGen === this.playbackGeneration ||
       this.lastHandledFailurePlaybackGen === this.playbackGeneration
@@ -3894,6 +4126,7 @@ export class SongRequestEngine {
       return;
     }
     const endedSessionGen = this.sessionGeneration;
+    const endedGen = this.playbackGeneration;
     this.handlingTrackEnd = true;
     this.lastEndedPlaybackGen = this.playbackGeneration;
     this.clearAllPlaybackWatchdogs();
@@ -3908,7 +4141,7 @@ export class SongRequestEngine {
 
       if (this.state.queue.length > 0) {
         const advancement = await this.playNextPlayableFromQueue();
-        if (endedSessionGen !== this.sessionGeneration) return;
+        if (endedSessionGen !== this.sessionGeneration || advancement.preempted) return;
         if (advancement.started && advancement.playedTrack) {
           this.announce(
             `🎶 Otomatis memutar lagu berikutnya: "${advancement.playedTrack.title}" (@${advancement.playedTrack.requester})`
@@ -3923,8 +4156,11 @@ export class SongRequestEngine {
         }
       }
 
+      if (endedSessionGen !== this.sessionGeneration || endedGen !== this.playbackGeneration) {
+        return;
+      }
       await this.stopActivePlaybackOnly();
-      if (endedSessionGen !== this.sessionGeneration) return;
+      if (endedSessionGen !== this.sessionGeneration || endedGen !== this.playbackGeneration) return;
       this.updateState({
         currentTrack: null,
         isPlaying: false,
@@ -4275,13 +4511,16 @@ export class SongRequestEngine {
   }
 
   public async stop(): Promise<void> {
+    this.activeFailureRecoveryId = 0;
+    this.handlingPlaybackFailure = false;
+    const stopSessionGen = this.sessionGeneration;
     const stoppedTrack = this.state.currentTrack;
     const stoppedSessionId = this.activePlaybackSessionId;
     this.activePlaybackSessionId = null;
-    this.playbackGeneration++;
+    const stopGen = ++this.playbackGeneration;
     this.html5PreparingPlaybackGen = -1;
+    this.html5PrepareRejection = null;
     this.clearAllPlaybackWatchdogs();
-    await this.stopActivePlaybackOnly();
     if (stoppedTrack && stoppedSessionId) {
       this.recordSessionHistory(stoppedTrack, 'skipped', undefined, stoppedSessionId);
     }
@@ -4296,6 +4535,10 @@ export class SongRequestEngine {
       audioRoutedToStream: false,
       lastError: null,
     });
+    await this.stopActivePlaybackOnly();
+    if (stopSessionGen !== this.sessionGeneration || stopGen !== this.playbackGeneration) {
+      return;
+    }
   }
 
   public removeQueueItem(id: string) {
@@ -4520,9 +4763,12 @@ export class SongRequestEngine {
   }
 
   public destroy() {
+    this.activeFailureRecoveryId = 0;
+    this.handlingPlaybackFailure = false;
     this.playbackGeneration += 1;
     this.sessionGeneration += 1;
     this.html5PreparingPlaybackGen = -1;
+    this.html5PrepareRejection = null;
     this.clearAllPlaybackWatchdogs();
     this.cancelPendingHtml5MetadataWait?.('SongRequestEngine dihancurkan.');
     this.cancelPendingNativeWaiter('SongRequestEngine dihancurkan.');
