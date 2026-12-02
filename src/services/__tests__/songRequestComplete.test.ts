@@ -3684,6 +3684,421 @@ async function runTests(): Promise<void> {
       s21Clock.restore();
     }
 
+    // =========================================================================
+    // 17. Stage 2.2: Preserve Internal Failure-Recovery Ownership
+    // =========================================================================
+    console.log('\n--- Section 17: Stage 2.2 Internal Failure-Recovery Ownership ---');
+
+    const s22Clock = createDeterministicClock(1_760_100_000_000);
+    s22Clock.install();
+    try {
+      class DeferredRecoveryBridge extends MockNativeAudioBridge {
+        public heldPlayTrackIds = new Set<string>();
+        public pendingPlayResolvers = new Map<string, (outcome: 'playing' | 'error', errorMessage?: string) => void>();
+        public holdStops = false;
+        public pendingStopResolvers: Array<() => void> = [];
+
+        public override async stopMusicTrack() {
+          this.stopCalls += 1;
+          if (this.holdStops) {
+            await new Promise<void>((resolve) => {
+              this.pendingStopResolvers.push(resolve);
+            });
+          }
+          this.currentStatus = {
+            trackId: '',
+            title: '',
+            artist: '',
+            status: 'stopped',
+            isPlaying: false,
+            positionMs: 0,
+            durationMs: 0,
+            isNative: true,
+          };
+          return { success: true, isNative: true };
+        }
+
+        public resolveNextStop(): void {
+          const next = this.pendingStopResolvers.shift();
+          next?.();
+        }
+
+        public resolveAllStops(): void {
+          while (this.pendingStopResolvers.length > 0) {
+            this.resolveNextStop();
+          }
+        }
+      }
+
+      const s22Bridge = new DeferredRecoveryBridge();
+      s22Bridge.onPlayMusicTrackHandler = async (options) => {
+        if (s22Bridge.heldPlayTrackIds.has(options.trackId)) {
+          s22Bridge.pendingPlayResolvers.set(options.trackId, (outcome, errorMessage) => {
+            if (outcome === 'playing') {
+              s22Bridge.emitMusicState({
+                trackId: options.trackId,
+                status: 'playing',
+                isPlaying: true,
+                positionMs: 0,
+                durationMs: 180_000,
+                timestamp: s22Clock.now(),
+              });
+            } else {
+              s22Bridge.emitMusicState({
+                trackId: options.trackId,
+                status: 'error',
+                isPlaying: false,
+                positionMs: 0,
+                durationMs: 0,
+                errorMessage: errorMessage || `Prepare error for ${options.trackId}`,
+                timestamp: s22Clock.now(),
+              });
+            }
+          });
+          return { success: true, trackId: options.trackId, status: 'preparing', isNative: true };
+        }
+        queueMicrotask(() => {
+          s22Bridge.emitMusicState({
+            trackId: options.trackId,
+            status: 'playing',
+            isPlaying: true,
+            positionMs: 0,
+            durationMs: 180_000,
+            timestamp: s22Clock.now(),
+          });
+        });
+        return { success: true, trackId: options.trackId, status: 'preparing', isNative: true };
+      };
+
+      const s22Engine = new SongRequestEngine(new MusicCatalogOrchestrator(), {
+        nativeBridge: s22Bridge,
+        nativePrepareTimeoutMs: 500,
+      });
+      type InternalRecoveryInspection = {
+        activeFailureRecoveryId: number;
+        handlingPlaybackFailure: boolean;
+      };
+      const inspectRecovery = (): InternalRecoveryInspection =>
+        s22Engine as unknown as InternalRecoveryInspection;
+
+      try {
+        s22Engine.handleLiveTransportStatus({
+          state: 'connected_direct',
+          roomStatus: 'live',
+          roomId: 'room_s22',
+          username: 'host_s22',
+          timestampMs: s22Clock.now(),
+        });
+
+        // 17a. Internal recovery retains ownership across fallback playItem(B) preparation
+        const tA = makeRemoteItem('s22_a', 'S22 Track A', 'https://cdn.example.com/s22/a.mp3', 180);
+        const tB = makeRemoteItem('s22_b', 'S22 Track B', 'https://cdn.example.com/s22/b.mp3', 180);
+        const tC = makeRemoteItem('s22_c', 'S22 Track C', 'https://cdn.example.com/s22/c.mp3', 180);
+        await s22Engine.enqueueAndPlayItem(tA);
+        await s22Engine.enqueueAndPlayItem(tB);
+        await s22Engine.enqueueAndPlayItem(tC);
+        assertEqual(s22Engine.getState().currentTrack?.id, 's22_a', '17a1: Track A initially playing');
+        assertEqual(s22Engine.getState().queue.length, 2, '17a2: [B, C] queued');
+        const initialAnnouncementsLen17a = s22Engine.getState().recentAnnouncements.length;
+
+        // Hold B preparation pending so we can observe in-flight internal recovery ownership
+        s22Bridge.heldPlayTrackIds.add('s22_b');
+        const playsBeforeError = s22Bridge.playCalls.length;
+        s22Bridge.emitMusicState({
+          trackId: 's22_a',
+          status: 'error',
+          isPlaying: false,
+          positionMs: 12_000,
+          durationMs: 180_000,
+          errorMessage: 'A runtime decoder failure',
+          timestamp: s22Clock.now(),
+        });
+        await s22Clock.flushMicrotasks();
+
+        const midRecoveryId = inspectRecovery().activeFailureRecoveryId;
+        assert(midRecoveryId > 0, '17a3: internal fallback preserves activeFailureRecoveryId > 0 while B prepares');
+        assertEqual(inspectRecovery().handlingPlaybackFailure, true, '17a4: internal fallback preserves handlingPlaybackFailure === true while B prepares');
+        assertEqual(s22Bridge.pendingPlayResolvers.has('s22_b'), true, '17a5: fallback candidate B is actively preparing');
+        assertEqual(s22Engine.getState().queue.length, 1, '17a6: only C remains queued while B prepares');
+        assertEqual(s22Engine.getState().queue[0].id, 's22_c', '17a7: C remains at head of queue');
+
+        // Spoofed/stale internal token must be rejected without disturbing active recovery
+        const tSpoof = makeRemoteItem('s22_spoof', 'Spoofed Token Track', 'https://cdn.example.com/s22/spoof.mp3', 180);
+        const spoofResult = await s22Engine.playItem(tSpoof, { failureRecoveryToken: midRecoveryId + 999 });
+        assertEqual(spoofResult, false, '17a8: mismatched failureRecoveryToken rejected immediately');
+        assertEqual(inspectRecovery().activeFailureRecoveryId, midRecoveryId, '17a9: spoofed token does not alter activeFailureRecoveryId');
+
+        // Stale completed/error events from A + direct handleTrackEnded() while B prepares must be ignored by recovery guard
+        s22Bridge.emitMusicState({
+          trackId: 's22_a',
+          status: 'completed',
+          isPlaying: false,
+          positionMs: 12_000,
+          durationMs: 180_000,
+          timestamp: s22Clock.now() + 1,
+        });
+        s22Bridge.emitMusicState({
+          trackId: 's22_a',
+          status: 'error',
+          isPlaying: false,
+          positionMs: 12_000,
+          durationMs: 180_000,
+          errorMessage: 'Duplicate error for A',
+          timestamp: s22Clock.now() + 2,
+        });
+        await s22Engine.handleTrackEnded();
+        await s22Clock.flushMicrotasks();
+
+        assertEqual(s22Bridge.playCalls.length, playsBeforeError + 1, '17a10: only fallback B started; C was NOT prematurely triggered');
+        assertEqual(s22Engine.getState().queue.length, 1, '17a11: C stays queued during stale track-ended / duplicate error callbacks');
+        assertEqual(s22Engine.getState().queue[0].id, 's22_c', '17a12: C order intact');
+
+        // Resolve B preparation to playing
+        s22Bridge.heldPlayTrackIds.delete('s22_b');
+        s22Bridge.pendingPlayResolvers.get('s22_b')?.('playing');
+        s22Bridge.pendingPlayResolvers.delete('s22_b');
+        await s22Clock.flushMicrotasks();
+
+        assertEqual(s22Engine.getState().currentTrack?.id, 's22_b', '17a13: fallback candidate B plays successfully');
+        assertEqual(s22Engine.getState().playbackStatus, 'playing', '17a14: playbackStatus is playing on B');
+        assertEqual(s22Engine.getState().queue.length, 1, '17a15: C still queued untouched after recovery completes');
+        assertEqual(inspectRecovery().activeFailureRecoveryId, 0, '17a16: activeFailureRecoveryId resets to 0 when recovery finishes');
+        assertEqual(inspectRecovery().handlingPlaybackFailure, false, '17a17: handlingPlaybackFailure resets to false when recovery finishes');
+        assertEqual(
+          s22Engine
+            .getState()
+            .recentAnnouncements.filter((msg) => msg.includes('Melanjutkan ke "S22 Track B"')).length,
+          1,
+          '17a18: fallback recovery announcement emitted once because stillOwnsFailureRecovery() stayed true'
+        );
+        assert(
+          s22Engine.getState().recentAnnouncements.length >= initialAnnouncementsLen17a,
+          '17a18b: recentAnnouncements recorded recovery fallback message'
+        );
+
+        // Normal handleTrackEnded() after recovery still advances FIFO to C
+        s22Bridge.emitMusicState({
+          trackId: 's22_b',
+          status: 'completed',
+          isPlaying: false,
+          positionMs: 180_000,
+          durationMs: 180_000,
+          timestamp: s22Clock.now() + 5,
+        });
+        await s22Clock.flushMicrotasks();
+        assertEqual(s22Engine.getState().currentTrack?.id, 's22_c', '17a19: normal track completion after recovery advances cleanly to C');
+        assertEqual(s22Engine.getState().queue.length, 0, '17a20: queue now empty');
+
+        // 17b. Multi-candidate recovery ([A -> B_fails_prepare -> C_succeeds]) retains same recovery ownership until C succeeds
+        await s22Engine.stop();
+        s22Engine.clearQueue();
+        const mA = makeRemoteItem('s22_ma', 'Multi A', 'https://cdn.example.com/s22/ma.mp3', 180);
+        const mB = makeRemoteItem('s22_mb', 'Multi B Fail', 'https://cdn.example.com/s22/mb.mp3', 180);
+        const mC = makeRemoteItem('s22_mc', 'Multi C Good', 'https://cdn.example.com/s22/mc.mp3', 180);
+        await s22Engine.enqueueAndPlayItem(mA);
+        await s22Engine.enqueueAndPlayItem(mB);
+        await s22Engine.enqueueAndPlayItem(mC);
+
+        s22Bridge.heldPlayTrackIds.add('s22_mb');
+        s22Bridge.heldPlayTrackIds.add('s22_mc');
+        s22Bridge.emitMusicState({
+          trackId: 's22_ma',
+          status: 'error',
+          isPlaying: false,
+          positionMs: 2_000,
+          durationMs: 180_000,
+          errorMessage: 'Multi A error',
+          timestamp: s22Clock.now(),
+        });
+        await s22Clock.flushMicrotasks();
+
+        const multiRecoveryId = inspectRecovery().activeFailureRecoveryId;
+        assert(multiRecoveryId > 0, '17b1: multi-hop recovery active on B prepare');
+        // Fail B during prepare
+        s22Bridge.heldPlayTrackIds.delete('s22_mb');
+        s22Bridge.pendingPlayResolvers.get('s22_mb')?.('error', 'Multi B prepare rejected');
+        s22Bridge.pendingPlayResolvers.delete('s22_mb');
+        await s22Clock.flushMicrotasks();
+
+        assertEqual(inspectRecovery().activeFailureRecoveryId, multiRecoveryId, '17b2: same recovery ID retained when falling back from B to C');
+        assertEqual(inspectRecovery().handlingPlaybackFailure, true, '17b3: handlingPlaybackFailure remains true while C prepares');
+        assertEqual(s22Bridge.pendingPlayResolvers.has('s22_mc'), true, '17b4: candidate C now preparing');
+
+        // Succeed C
+        s22Bridge.heldPlayTrackIds.delete('s22_mc');
+        s22Bridge.pendingPlayResolvers.get('s22_mc')?.('playing');
+        s22Bridge.pendingPlayResolvers.delete('s22_mc');
+        await s22Clock.flushMicrotasks();
+
+        assertEqual(s22Engine.getState().currentTrack?.id, 's22_mc', '17b5: multi-hop fallback succeeds on C');
+        assertEqual(inspectRecovery().activeFailureRecoveryId, 0, '17b6: multi-hop recovery clears ownership on completion');
+        assertEqual(inspectRecovery().handlingPlaybackFailure, false, '17b7: handlingPlaybackFailure cleared on completion');
+        assertEqual(
+          s22Engine
+            .getState()
+            .recentAnnouncements.filter((msg) => msg.includes('Melanjutkan ke "Multi C Good"')).length,
+          1,
+          '17b8: multi-hop fallback announcement emitted once for C'
+        );
+
+        // 17c. User stop() preempts active recovery while fallback B is preparing
+        await s22Engine.stop();
+        s22Engine.clearQueue();
+        const sA = makeRemoteItem('s22_sa', 'Stop Preempt A', 'https://cdn.example.com/s22/sa.mp3', 180);
+        const sB = makeRemoteItem('s22_sb', 'Stop Preempt B', 'https://cdn.example.com/s22/sb.mp3', 180);
+        const sC = makeRemoteItem('s22_sc', 'Stop Preempt C', 'https://cdn.example.com/s22/sc.mp3', 180);
+        await s22Engine.enqueueAndPlayItem(sA);
+        await s22Engine.enqueueAndPlayItem(sB);
+        await s22Engine.enqueueAndPlayItem(sC);
+
+        s22Bridge.heldPlayTrackIds.add('s22_sb');
+        s22Bridge.emitMusicState({
+          trackId: 's22_sa',
+          status: 'error',
+          isPlaying: false,
+          positionMs: 1_000,
+          durationMs: 180_000,
+          errorMessage: 'Stop A error',
+          timestamp: s22Clock.now(),
+        });
+        await s22Clock.flushMicrotasks();
+        assert(inspectRecovery().activeFailureRecoveryId > 0, '17c1: recovery owns B preparation before user stop()');
+
+        await s22Engine.stop();
+        assertEqual(inspectRecovery().activeFailureRecoveryId, 0, '17c2: stop() immediately clears activeFailureRecoveryId');
+        assertEqual(inspectRecovery().handlingPlaybackFailure, false, '17c3: stop() immediately clears handlingPlaybackFailure');
+        assertEqual(s22Engine.getState().playbackStatus, 'stopped', '17c4: playback status is stopped');
+
+        // Late B resolution cannot restart or alter state
+        s22Bridge.heldPlayTrackIds.delete('s22_sb');
+        s22Bridge.pendingPlayResolvers.get('s22_sb')?.('playing');
+        s22Bridge.pendingPlayResolvers.delete('s22_sb');
+        await s22Clock.flushMicrotasks();
+        assertEqual(s22Engine.getState().playbackStatus, 'stopped', '17c5: late B playing cannot overwrite stopped state');
+        assertEqual(s22Engine.getState().currentTrack, null, '17c6: currentTrack remains null');
+        assertEqual(s22Engine.getState().queue.length, 1, '17c7: C remains queued untouched');
+
+        // 17d. User skipTrack() preempts active recovery while fallback B is preparing
+        await s22Engine.stop();
+        s22Engine.clearQueue();
+        const kA = makeRemoteItem('s22_ka', 'Skip Preempt A', 'https://cdn.example.com/s22/ka.mp3', 180);
+        const kB = makeRemoteItem('s22_kb', 'Skip Preempt B', 'https://cdn.example.com/s22/kb.mp3', 180);
+        const kC = makeRemoteItem('s22_kc', 'Skip Preempt C', 'https://cdn.example.com/s22/kc.mp3', 180);
+        await s22Engine.enqueueAndPlayItem(kA);
+        await s22Engine.enqueueAndPlayItem(kB);
+        await s22Engine.enqueueAndPlayItem(kC);
+
+        s22Bridge.heldPlayTrackIds.add('s22_kb');
+        s22Bridge.emitMusicState({
+          trackId: 's22_ka',
+          status: 'error',
+          isPlaying: false,
+          positionMs: 1_000,
+          durationMs: 180_000,
+          errorMessage: 'Skip A error',
+          timestamp: s22Clock.now(),
+        });
+        await s22Clock.flushMicrotasks();
+        assert(inspectRecovery().activeFailureRecoveryId > 0, '17d1: recovery active during B prepare');
+
+        const skipOk = await s22Engine.skipTrack('StreamerSkip');
+        assertEqual(skipOk, true, '17d2: skipTrack() preempts recovery and starts C');
+        assertEqual(s22Engine.getState().currentTrack?.id, 's22_kc', '17d3: C is now active track');
+        assertEqual(inspectRecovery().activeFailureRecoveryId, 0, '17d4: ownership cleared after skip preemption');
+
+        // Late B resolution cannot hijack C
+        s22Bridge.heldPlayTrackIds.delete('s22_kb');
+        s22Bridge.pendingPlayResolvers.get('s22_kb')?.('playing');
+        s22Bridge.pendingPlayResolvers.delete('s22_kb');
+        await s22Clock.flushMicrotasks();
+        assertEqual(s22Engine.getState().currentTrack?.id, 's22_kc', '17d5: C remains playing after stale B resolves');
+        assertEqual(s22Engine.getState().queue.length, 0, '17d6: queue remains empty');
+
+        // 17e. Manual playItem(Manual) preempts recovery while B is preparing AND stale recovery #1 finally cannot clear newer recovery #2 ownership
+        await s22Engine.stop();
+        s22Engine.clearQueue();
+        const pA = makeRemoteItem('s22_pa', 'Recovery1 Track A', 'https://cdn.example.com/s22/pa.mp3', 180);
+        const pB = makeRemoteItem('s22_pb', 'Queued B', 'https://cdn.example.com/s22/pb.mp3', 180);
+        const pManual = makeRemoteItem('s22_pm', 'Manual Preempt Track', 'https://cdn.example.com/s22/pm.mp3', 180);
+        await s22Engine.enqueueAndPlayItem(pA);
+        await s22Engine.enqueueAndPlayItem(pB);
+
+        // Hold Recovery #1 inside stopActivePlaybackOnly()
+        s22Bridge.holdStops = true;
+        s22Bridge.emitMusicState({
+          trackId: 's22_pa',
+          status: 'error',
+          isPlaying: false,
+          positionMs: 2_000,
+          durationMs: 180_000,
+          errorMessage: 'Recovery1 A error',
+          timestamp: s22Clock.now(),
+        });
+        const recovery1Id = inspectRecovery().activeFailureRecoveryId;
+        assert(recovery1Id > 0, '17e1: Recovery #1 owns lock while stop pending');
+        assertEqual(s22Bridge.pendingStopResolvers.length, 1, '17e2: Recovery #1 awaiting deferred stop');
+
+        // Allow manual track's own stop to run immediately, leaving Recovery #1's stop deferred
+        s22Bridge.holdStops = false;
+        const manualStarted = await s22Engine.playItem(pManual);
+        assertEqual(manualStarted, true, '17e3: manual playItem preempts Recovery #1');
+        assertEqual(s22Engine.getState().currentTrack?.id, 's22_pm', '17e4: Manual track active');
+        assertEqual(inspectRecovery().activeFailureRecoveryId, 0, '17e5: Recovery #1 lock cleared by manual playItem');
+        assertEqual(inspectRecovery().handlingPlaybackFailure, false, '17e6: handlingPlaybackFailure cleared by manual playItem');
+        assertEqual(s22Engine.getState().queue.length, 1, '17e7: B untouched in queue');
+
+        // Trigger genuine error on ManualTrack -> starts Recovery #2 while B preparation is held pending
+        s22Bridge.heldPlayTrackIds.add('s22_pb');
+        s22Bridge.emitMusicState({
+          trackId: 's22_pm',
+          status: 'error',
+          isPlaying: false,
+          positionMs: 4_000,
+          durationMs: 180_000,
+          errorMessage: 'Manual track genuine failure',
+          timestamp: s22Clock.now() + 10,
+        });
+        await s22Clock.flushMicrotasks();
+
+        const recovery2Id = inspectRecovery().activeFailureRecoveryId;
+        assert(recovery2Id > recovery1Id, '17e8: Recovery #2 acquired distinct newer recoveryId');
+        assertEqual(inspectRecovery().handlingPlaybackFailure, true, '17e9: Recovery #2 active while B prepares');
+
+        // Now resolve Recovery #1's stale deferred stop so Recovery #1's finally runs — must NOT clear Recovery #2!
+        s22Bridge.resolveAllStops();
+        await s22Clock.flushMicrotasks();
+        assertEqual(inspectRecovery().activeFailureRecoveryId, recovery2Id, '17e10: Recovery #1 finally block does NOT clear Recovery #2 activeFailureRecoveryId');
+        assertEqual(inspectRecovery().handlingPlaybackFailure, true, '17e11: Recovery #2 handlingPlaybackFailure remains true');
+
+        // Call handleTrackEnded() while Recovery #2 is preparing B — must remain guarded
+        await s22Engine.handleTrackEnded();
+        assertEqual(s22Engine.getState().queue.length, 0, '17e12: queue popped B once for Recovery #2');
+        assertEqual(s22Bridge.pendingPlayResolvers.has('s22_pb'), true, '17e13: B still waiting for Recovery #2 prepare completion');
+
+        // Finish Recovery #2 cleanly
+        s22Bridge.heldPlayTrackIds.delete('s22_pb');
+        s22Bridge.pendingPlayResolvers.get('s22_pb')?.('playing');
+        s22Bridge.pendingPlayResolvers.delete('s22_pb');
+        await s22Clock.flushMicrotasks();
+
+        assertEqual(s22Engine.getState().currentTrack?.id, 's22_pb', '17e14: Recovery #2 finishes cleanly on B');
+        assertEqual(s22Engine.getState().playbackStatus, 'playing', '17e15: B playing');
+        assertEqual(inspectRecovery().activeFailureRecoveryId, 0, '17e16: Recovery #2 releases lock cleanly upon completion');
+        assertEqual(inspectRecovery().handlingPlaybackFailure, false, '17e17: handlingPlaybackFailure false after Recovery #2 finishes');
+        assertEqual(
+          s22Engine
+            .getState()
+            .recentAnnouncements.filter((msg) => msg.includes('Melanjutkan ke "Queued B"')).length,
+          1,
+          '17e18: Recovery #2 emits its fallback announcement cleanly'
+        );
+      } finally {
+        s22Engine.destroy();
+      }
+    } finally {
+      s22Clock.restore();
+    }
+
     console.log(`songRequestComplete.test.ts: PASS (${assertions} assertions)`);
   } finally {
     globalThis.fetch = originalFetch;

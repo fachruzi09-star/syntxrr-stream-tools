@@ -1216,7 +1216,9 @@ export class SongRequestEngine {
       }
 
       if (this.state.queue.length > 0) {
-        const advancement = await this.playNextPlayableFromQueue();
+        const advancement = await this.playNextPlayableFromQueue({
+          failureRecoveryToken: recoveryId,
+        });
         if (!stillOwnsFailureRecovery() || advancement.preempted) {
           return;
         }
@@ -3288,9 +3290,22 @@ export class SongRequestEngine {
     return btoa(binary);
   }
 
-  public async playItem(item: SongRequestItem): Promise<boolean> {
-    this.activeFailureRecoveryId = 0;
-    this.handlingPlaybackFailure = false;
+  public async playItem(
+    item: SongRequestItem,
+    internalOptions?: { failureRecoveryToken?: number }
+  ): Promise<boolean> {
+    const recoveryToken = internalOptions?.failureRecoveryToken;
+    const hasRecoveryToken =
+      typeof recoveryToken === 'number' && recoveryToken > 0;
+    const preservesActiveRecovery =
+      hasRecoveryToken && recoveryToken === this.activeFailureRecoveryId;
+    if (hasRecoveryToken && !preservesActiveRecovery) {
+      return false;
+    }
+    if (!preservesActiveRecovery) {
+      this.activeFailureRecoveryId = 0;
+      this.handlingPlaybackFailure = false;
+    }
     this.html5PrepareRejection = null;
     const gen = ++this.playbackGeneration;
     const sessionGen = this.sessionGeneration;
@@ -3890,7 +3905,9 @@ export class SongRequestEngine {
     }
   }
 
-  private async playNextPlayableFromQueue(): Promise<{
+  private async playNextPlayableFromQueue(options?: {
+    failureRecoveryToken?: number;
+  }): Promise<{
     started: boolean;
     preempted?: boolean;
     playedTrack?: SongRequestItem;
@@ -3899,6 +3916,12 @@ export class SongRequestEngine {
     lastSkippedTitle?: string;
     lastFailureMessage?: string;
   }> {
+    const failureRecoveryToken =
+      typeof options?.failureRecoveryToken === 'number' && options.failureRecoveryToken > 0
+        ? options.failureRecoveryToken
+        : undefined;
+    const isRecoveryPreempted = (): boolean =>
+      failureRecoveryToken !== undefined && this.activeFailureRecoveryId !== failureRecoveryToken;
     const startSessionGen = this.sessionGeneration;
     let skippedInvalidCount = 0;
     let failedCount = 0;
@@ -3907,7 +3930,7 @@ export class SongRequestEngine {
     let lastFailureMessage: string | undefined;
 
     while (this.state.queue.length > 0) {
-      if (startSessionGen !== this.sessionGeneration || this.isSessionTerminated()) {
+      if (startSessionGen !== this.sessionGeneration || this.isSessionTerminated() || isRecoveryPreempted()) {
         return {
           started: false,
           preempted: true,
@@ -3931,8 +3954,11 @@ export class SongRequestEngine {
       }
 
       const genBeforePlay = this.playbackGeneration;
-      const started = await this.playItem(candidate);
-      if (startSessionGen !== this.sessionGeneration || this.isSessionTerminated()) {
+      const started = await this.playItem(
+        candidate,
+        failureRecoveryToken !== undefined ? { failureRecoveryToken } : undefined
+      );
+      if (startSessionGen !== this.sessionGeneration || this.isSessionTerminated() || isRecoveryPreempted()) {
         return {
           started: false,
           preempted: true,
@@ -3968,7 +3994,7 @@ export class SongRequestEngine {
         this.state.lastError || `Gagal memutar "${candidate.title}".`;
     }
 
-    if (startSessionGen !== this.sessionGeneration || this.isSessionTerminated()) {
+    if (startSessionGen !== this.sessionGeneration || this.isSessionTerminated() || isRecoveryPreempted()) {
       return {
         started: false,
         preempted: true,
@@ -3984,7 +4010,8 @@ export class SongRequestEngine {
       if (
         startSessionGen !== this.sessionGeneration ||
         this.playbackGeneration !== preStopGen ||
-        this.isSessionTerminated()
+        this.isSessionTerminated() ||
+        isRecoveryPreempted()
       ) {
         return { started: false, preempted: true, skippedInvalidCount, failedCount, lastSkippedTitle };
       }
