@@ -43,4 +43,29 @@ public class ModeBScreenCaptureLayerSpecTest {
         assertThrows(IllegalArgumentException.class, () -> new ModeBScreenCaptureLayerSpec(
                 true, 0f, 0f, 100f, 100f, 45, 100f, 1f, "fit", false));
     }
+
+    @Test public void requireActiveAndFromJsonFailClosedOnInvalidOrDisabledLayer() {
+        assertTrue(ModeBScreenCaptureLayerSpec.requireActiveFromJson(null).enabled);
+        assertTrue(ModeBScreenCaptureLayerSpec.requireActiveFromJson("   ").enabled);
+
+        ModeBScreenCaptureLayerSpec valid = ModeBScreenCaptureLayerSpec.requireActiveFromJson(
+                "{\"enabled\":true,\"x\":5,\"y\":10,\"width\":90,\"height\":80,\"rotation\":90,\"opacity\":100,\"cropMode\":\"fit\",\"grouped\":false}");
+        assertEquals(90, valid.rotation);
+
+        assertThrows(IllegalArgumentException.class, () -> ModeBScreenCaptureLayerSpec.disabled().requireActive());
+        assertThrows(IllegalArgumentException.class, () -> ModeBScreenCaptureLayerSpec.requireActiveFromJson(
+                "{\"enabled\":false,\"x\":0,\"y\":0,\"width\":100,\"height\":100,\"opacity\":100,\"cropMode\":\"fit\"}"));
+        assertThrows(IllegalArgumentException.class, () -> ModeBScreenCaptureLayerSpec.requireActiveFromJson(
+                "{\"enabled\":true,\"x\":0,\"y\":0,\"width\":100,\"height\":100,\"opacity\":0,\"cropMode\":\"fit\"}"));
+        assertThrows(IllegalArgumentException.class, () -> ModeBScreenCaptureLayerSpec.requireActiveFromJson(
+                "{\"enabled\":true,\"x\":0,\"y\":0,\"width\":0,\"height\":100,\"opacity\":100,\"cropMode\":\"fit\"}"));
+        assertThrows(IllegalArgumentException.class, () -> ModeBScreenCaptureLayerSpec.requireActiveFromJson(
+                "{\"enabled\":true,\"x\":100,\"y\":0,\"width\":10,\"height\":100,\"opacity\":100,\"cropMode\":\"fit\"}"));
+        assertThrows(IllegalArgumentException.class, () -> ModeBScreenCaptureLayerSpec.requireActiveFromJson(
+                "{\"enabled\":true,\"x\":0,\"y\":0,\"width\":100,\"height\":100,\"opacity\":100,\"cropMode\":\"cover\"}"));
+        assertThrows(IllegalArgumentException.class, () -> ModeBScreenCaptureLayerSpec.requireActiveFromJson(
+                "{\"enabled\":true,\"x\":0,\"y\":0,\"width\":100,\"height\":100,\"rotation\":45,\"opacity\":100,\"cropMode\":\"fit\"}"));
+        assertThrows(IllegalArgumentException.class, () -> ModeBScreenCaptureLayerSpec.requireActiveFromJson(
+                "{\"enabled\":true,\"x\":\"bad\",\"y\":0,\"width\":100,\"height\":100,\"opacity\":100,\"cropMode\":\"fit\"}"));
+    }
 }

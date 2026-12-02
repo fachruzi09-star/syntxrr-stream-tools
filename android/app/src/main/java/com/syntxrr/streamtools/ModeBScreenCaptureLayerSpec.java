@@ -57,6 +57,71 @@ final class ModeBScreenCaptureLayerSpec {
                 && grouped == other.grouped;
     }
 
+    ModeBScreenCaptureLayerSpec requireActive() {
+        if (!enabled || opacity <= 0f || opacity > 100f) {
+            throw new IllegalArgumentException(
+                    "Elemen Tangkapan Layar Mode B tidak aktif. Aktifkan Tangkapan Layar pada Studio sebelum LIVE Mode B.");
+        }
+        if (x < 0f || x >= 100f || y < 0f || y >= 100f || width <= 0f || width > 100f
+                || height <= 0f || height > 100f) {
+            throw new IllegalArgumentException(
+                    "Batas geometri layer Tangkapan Layar Mode B berada di luar kanvas.");
+        }
+        if (!"fit".equals(cropMode) || !isSupportedQuarterTurn(rotation)) {
+            throw new IllegalArgumentException("Crop atau rotasi layer Tangkapan Layar Mode B tidak didukung.");
+        }
+        return this;
+    }
+
+    static ModeBScreenCaptureLayerSpec requireActiveFromJson(String json) {
+        if (json == null || json.trim().isEmpty()) return fullFrame();
+        try {
+            JSONObject object = new JSONObject(json);
+            if (!object.optBoolean("enabled", true)) {
+                throw new IllegalArgumentException(
+                        "Elemen Tangkapan Layar Mode B tidak aktif. Aktifkan Tangkapan Layar pada Studio sebelum LIVE Mode B.");
+            }
+            String cropMode = object.optString("cropMode", "fit");
+            if (!"fit".equals(cropMode)) {
+                throw new IllegalArgumentException("Crop Mode Tangkapan Layar Mode B hanya mendukung Fit.");
+            }
+            double x = requireFiniteField(object, "x", 0d);
+            double y = requireFiniteField(object, "y", 0d);
+            double width = requireFiniteField(object, "width", 100d);
+            double height = requireFiniteField(object, "height", 100d);
+            double opacity = requireFiniteField(object, "opacity", 100d);
+            double layer = object.has("layer") && !object.isNull("layer") ? object.optDouble("layer", 0d) : 0d;
+            if (x < 0d || x >= 100d || y < 0d || y >= 100d) {
+                throw new IllegalArgumentException("Posisi X/Y layer Tangkapan Layar Mode B tidak valid.");
+            }
+            if (width <= 0d || width > 100d || height <= 0d || height > 100d) {
+                throw new IllegalArgumentException("Ukuran layer Tangkapan Layar Mode B harus berada di atas 0 hingga 100%.");
+            }
+            if (opacity <= 0d || opacity > 100d) {
+                throw new IllegalArgumentException("Opasitas layer Tangkapan Layar Mode B harus lebih besar dari 0%.");
+            }
+            double rawRot = requireFiniteField(object, "rotation", 0d);
+            int rotation = normalizeRotation((int) Math.round(rawRot));
+            if (!isSupportedQuarterTurn(rotation)) {
+                throw new IllegalArgumentException("Rotasi Tangkapan Layar Mode B saat ini hanya mendukung 0°, 90°, 180°, atau 270°.");
+            }
+            return new ModeBScreenCaptureLayerSpec(
+                    true,
+                    (float) x,
+                    (float) y,
+                    (float) width,
+                    (float) height,
+                    rotation,
+                    (float) opacity,
+                    Double.isFinite(layer) ? (float) layer : 0f,
+                    cropMode,
+                    object.optBoolean("grouped", false)
+            ).requireActive();
+        } catch (JSONException exception) {
+            throw new IllegalArgumentException("Konfigurasi layer Tangkapan Layar Mode B tidak valid.", exception);
+        }
+    }
+
     static ModeBScreenCaptureLayerSpec fromJson(String json) {
         if (json == null || json.trim().isEmpty()) return fullFrame();
         try {
@@ -81,6 +146,19 @@ final class ModeBScreenCaptureLayerSpec {
         } catch (JSONException exception) {
             throw new IllegalArgumentException("Konfigurasi layer Tangkapan Layar Mode B tidak valid.", exception);
         }
+    }
+
+    private static double requireFiniteField(JSONObject object, String key, double fallback) throws JSONException {
+        if (!object.has(key) || object.isNull(key)) return fallback;
+        Object raw = object.get(key);
+        if (!(raw instanceof Number)) {
+            throw new IllegalArgumentException("Nilai numerik layer Tangkapan Layar Mode B tidak valid (" + key + ").");
+        }
+        double value = ((Number) raw).doubleValue();
+        if (!Double.isFinite(value)) {
+            throw new IllegalArgumentException("Nilai numerik layer Tangkapan Layar Mode B tidak valid (" + key + ").");
+        }
+        return value;
     }
 
     static int normalizeRotation(int value) {

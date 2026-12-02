@@ -17,6 +17,7 @@ final class ModeBStreamStatusSnapshot {
     final int outputWidth;
     final int outputHeight;
     final int outputFps;
+    final ModeBCaptureDiagnostics.Snapshot captureDiagnostics;
 
     private ModeBStreamStatusSnapshot(
             String status,
@@ -25,7 +26,8 @@ final class ModeBStreamStatusSnapshot {
             long bitrateKbps,
             int outputWidth,
             int outputHeight,
-            int outputFps) {
+            int outputFps,
+            ModeBCaptureDiagnostics.Snapshot captureDiagnostics) {
         this.status = status == null || status.trim().isEmpty() ? "idle" : status;
         this.message = message == null ? "" : message;
         this.streaming = streaming;
@@ -35,6 +37,7 @@ final class ModeBStreamStatusSnapshot {
         this.outputWidth = activeWithConfig ? outputWidth : 0;
         this.outputHeight = activeWithConfig ? outputHeight : 0;
         this.outputFps = activeWithConfig ? outputFps : 0;
+        this.captureDiagnostics = captureDiagnostics;
     }
 
     static int normalizeDimension(int rawWidthOrHeight) {
@@ -65,7 +68,7 @@ final class ModeBStreamStatusSnapshot {
     static final class Holder {
         private final Object lock = new Object();
         private ModeBStreamStatusSnapshot current = new ModeBStreamStatusSnapshot(
-                "idle", "Mode B belum dimulai.", false, 0L, 0, 0, 0);
+                "idle", "Mode B belum dimulai.", false, 0L, 0, 0, 0, null);
         private int configuredWidth;
         private int configuredHeight;
         private int configuredFps;
@@ -84,7 +87,7 @@ final class ModeBStreamStatusSnapshot {
                 if (current.outputWidth != 0 || current.outputHeight != 0 || current.outputFps != 0) {
                     current = new ModeBStreamStatusSnapshot(
                             current.status, current.message, current.streaming, current.bitrateKbps,
-                            0, 0, 0);
+                            0, 0, 0, current.captureDiagnostics);
                 }
             }
         }
@@ -107,6 +110,11 @@ final class ModeBStreamStatusSnapshot {
         }
 
         ModeBStreamStatusSnapshot publish(String status, String message, boolean streaming, long bitrateKbps) {
+            return publish(status, message, streaming, bitrateKbps, null);
+        }
+
+        ModeBStreamStatusSnapshot publish(String status, String message, boolean streaming, long bitrateKbps,
+                                          ModeBCaptureDiagnostics.Snapshot diagnostics) {
             synchronized (lock) {
                 if (!isSessionStatusEligibleForOutputConfig(status)) {
                     configuredWidth = 0;
@@ -115,7 +123,8 @@ final class ModeBStreamStatusSnapshot {
                 }
                 current = new ModeBStreamStatusSnapshot(
                         status, message, streaming, bitrateKbps,
-                        configuredWidth, configuredHeight, configuredFps);
+                        configuredWidth, configuredHeight, configuredFps,
+                        diagnostics);
                 return current;
             }
         }

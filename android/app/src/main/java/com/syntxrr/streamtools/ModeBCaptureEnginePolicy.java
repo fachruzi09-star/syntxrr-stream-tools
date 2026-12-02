@@ -19,4 +19,13 @@ final class ModeBCaptureEnginePolicy {
         }
         return Engine.DIRECT_SCREEN_SOURCE;
     }
+
+    static Engine requireActiveEngine(ModeBScreenCaptureLayerSpec spec, boolean hasBackgroundAsset) {
+        Engine resolved = resolve(spec, hasBackgroundAsset);
+        if (resolved == Engine.NONE) {
+            throw new IllegalArgumentException(
+                    "Elemen Tangkapan Layar Mode B tidak aktif; sesi siaran tidak boleh dijalankan tanpa MediaProjection aktif.");
+        }
+        return resolved;
+    }
 }

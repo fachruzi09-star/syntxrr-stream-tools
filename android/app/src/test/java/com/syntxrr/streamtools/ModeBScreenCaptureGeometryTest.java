@@ -112,5 +112,36 @@ public final class ModeBScreenCaptureGeometryTest {
     public void invalidCanvasDimensionsAreRejected() {
         assertThrows(IllegalArgumentException.class,
                 () -> ModeBScreenCaptureGeometry.fit(0, 720, spec(0f, 0f, 100f, 100f, 0)));
+        assertThrows(IllegalArgumentException.class,
+                () -> ModeBScreenCaptureGeometry.fit(720, 1280, spec(0f, 0f, 100f, 100f, 0), 0, 576));
+    }
+
+    @Test
+    public void landscapeSourceFitsInsidePortraitCanvasWithoutStretching() {
+        ModeBScreenCaptureGeometry.Result result = ModeBScreenCaptureGeometry.fit(
+                720, 1280, spec(0f, 0f, 100f, 100f, 0), 1280, 576);
+        assertEquals(100f, result.scaleXPercent, 0.001f);
+        // 720 / (1280 / 576) = 324px -> 324 / 1280 * 100 = 25.3125%
+        assertEquals(25.3125f, result.scaleYPercent, 0.001f);
+        assertEquals(0f, result.positionXPercent, 0.001f);
+        assertEquals((100f - 25.3125f) / 2f, result.positionYPercent, 0.001f);
+        assertEquals(720f, result.fittedWidthPixels, 0.01f);
+        assertEquals(324f, result.fittedHeightPixels, 0.01f);
+    }
+
+    @Test
+    public void portraitSourceFitsInsideLandscapeCanvasWithAndWithoutRotation() {
+        ModeBScreenCaptureGeometry.Result unrotated = ModeBScreenCaptureGeometry.fit(
+                1280, 720, spec(0f, 0f, 100f, 100f, 0), 576, 1280);
+        assertEquals(100f, unrotated.scaleYPercent, 0.001f);
+        // 720 * (576 / 1280) = 324px -> 324 / 1280 * 100 = 25.3125%
+        assertEquals(25.3125f, unrotated.scaleXPercent, 0.001f);
+
+        ModeBScreenCaptureGeometry.Result rotated90 = ModeBScreenCaptureGeometry.fit(
+                1280, 720, spec(0f, 0f, 100f, 100f, 90), 576, 1280);
+        // After 90deg quarter turn, 576x1280 source has effective landscape aspect 1280/576 in 1280x720 canvas
+        assertEquals(100f, rotated90.scaleXPercent, 0.001f);
+        assertEquals(270, rotated90.spriteRotation);
+        assertEquals(576f, rotated90.fittedHeightPixels, 0.01f);
     }
 }

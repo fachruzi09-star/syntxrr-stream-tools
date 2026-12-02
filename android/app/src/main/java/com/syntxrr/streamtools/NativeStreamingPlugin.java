@@ -201,6 +201,12 @@ public final class NativeStreamingPlugin extends Plugin implements ModeBStreamSe
             call.reject(ModeBStreamService.getNewSessionBlockMessage());
             return;
         }
+        JSObject options = call.getData();
+        String captureValidationError = validateRequiredScreenCaptureLayer(options);
+        if (captureValidationError != null) {
+            call.reject(captureValidationError);
+            return;
+        }
         String audioSource = call.getString("audioSource", "mix");
         if (!ModeBStreamPolicy.isSupportedAudioSource(audioSource)) {
             call.reject("Sumber audio Mode B tidak dikenali.");
@@ -220,6 +226,24 @@ public final class NativeStreamingPlugin extends Plugin implements ModeBStreamSe
             return;
         }
         requestCameraPermissionIfNeeded(call);
+    }
+
+    private String validateRequiredScreenCaptureLayer(JSObject options) {
+        JSONObject screenCaptureLayer = options == null ? null : options.optJSONObject("screenCaptureLayer");
+        String screenCaptureLayerJson = screenCaptureLayer == null ? null : screenCaptureLayer.toString();
+        if (screenCaptureLayerJson != null && screenCaptureLayerJson.length() > 4096) {
+            return "Konfigurasi layer Tangkapan Layar terlalu besar.";
+        }
+        String backgroundAssetId = options == null ? null : options.optString("backgroundAssetId", null);
+        boolean hasBackground = backgroundAssetId != null && !backgroundAssetId.trim().isEmpty();
+        try {
+            ModeBScreenCaptureLayerSpec captureSpec =
+                    ModeBScreenCaptureLayerSpec.requireActiveFromJson(screenCaptureLayerJson);
+            ModeBCaptureEnginePolicy.requireActiveEngine(captureSpec, hasBackground);
+            return null;
+        } catch (RuntimeException invalidCapture) {
+            return safeError(invalidCapture);
+        }
     }
 
     @PermissionCallback
@@ -314,6 +338,11 @@ public final class NativeStreamingPlugin extends Plugin implements ModeBStreamSe
         String screenCaptureLayerJson = screenCaptureLayer == null ? null : screenCaptureLayer.toString();
         if (screenCaptureLayerJson != null && screenCaptureLayerJson.length() > 4096) {
             call.reject("Konfigurasi layer Tangkapan Layar terlalu besar.");
+            return;
+        }
+        String captureValidationError = validateRequiredScreenCaptureLayer(options);
+        if (captureValidationError != null) {
+            call.reject(captureValidationError);
             return;
         }
         serviceIntent.putExtra(ModeBStreamService.EXTRA_SCREEN_CAPTURE_LAYER, screenCaptureLayerJson);
@@ -532,6 +561,27 @@ public final class NativeStreamingPlugin extends Plugin implements ModeBStreamSe
             call.reject("Konfigurasi screen capture scene baru terlalu besar.");
             return;
         }
+        String backgroundAssetId = data.optString("backgroundAssetId", "");
+        if (backgroundAssetId != null && !backgroundAssetId.trim().isEmpty()
+                && !ModeBStreamPolicy.isValidOverlayAssetId(backgroundAssetId)) {
+            deleteStagedNamespaceQuietly(assetNamespace);
+            deleteStagedNamespaceQuietly(backgroundAssetNamespace);
+            deleteStagedNamespaceQuietly(screensaverAssetNamespace);
+            call.reject("ID background scene baru tidak valid.");
+            return;
+        }
+        try {
+            ModeBScreenCaptureLayerSpec nextSpec =
+                    ModeBScreenCaptureLayerSpec.requireActiveFromJson(screenCaptureJson);
+            ModeBCaptureEnginePolicy.requireActiveEngine(
+                    nextSpec, backgroundAssetId != null && !backgroundAssetId.trim().isEmpty());
+        } catch (RuntimeException invalidCapture) {
+            deleteStagedNamespaceQuietly(assetNamespace);
+            deleteStagedNamespaceQuietly(backgroundAssetNamespace);
+            deleteStagedNamespaceQuietly(screensaverAssetNamespace);
+            call.reject(safeError(invalidCapture));
+            return;
+        }
         final int transitionOutMs;
         final int transitionInMs;
         final String screensaverJson;
@@ -546,15 +596,6 @@ public final class NativeStreamingPlugin extends Plugin implements ModeBStreamSe
             deleteStagedNamespaceQuietly(backgroundAssetNamespace);
             deleteStagedNamespaceQuietly(screensaverAssetNamespace);
             call.reject(safeError(transitionError));
-            return;
-        }
-        String backgroundAssetId = data.optString("backgroundAssetId", "");
-        if (backgroundAssetId != null && !backgroundAssetId.trim().isEmpty()
-                && !ModeBStreamPolicy.isValidOverlayAssetId(backgroundAssetId)) {
-            deleteStagedNamespaceQuietly(assetNamespace);
-            deleteStagedNamespaceQuietly(backgroundAssetNamespace);
-            deleteStagedNamespaceQuietly(screensaverAssetNamespace);
-            call.reject("ID background scene baru tidak valid.");
             return;
         }
         boolean queued = ModeBStreamService.requestLiveOverlaySceneReplacement(
@@ -608,6 +649,44 @@ public final class NativeStreamingPlugin extends Plugin implements ModeBStreamSe
         }
         if (snapshot.hasOutputFps()) {
             payload.put("outputFps", snapshot.outputFps);
+        }
+        if (snapshot.captureDiagnostics != null) {
+            ModeBCaptureDiagnostics.Snapshot d = snapshot.captureDiagnostics;
+            JSObject diag = new JSObject();
+            diag.put("permissionGranted", d.permissionGranted);
+            diag.put("projectionGeneration", d.projectionGeneration);
+            diag.put("captureEngine", d.captureEngine);
+            diag.put("captureLayerEnabled", d.captureLayerEnabled);
+            diag.put("virtualDisplayCreated", d.virtualDisplayCreated);
+            diag.put("resizedCount", d.resizedCount);
+            diag.put("capturedFrameCount", d.capturedFrameCount);
+            diag.put("glForwardConfirmed", d.glForwardConfirmed);
+            diag.put("firstFrameTimedOut", d.firstFrameTimedOut);
+            diag.put("capturedContentVisible", d.capturedContentVisible);
+            diag.put("eglOutputAckAvailable", d.eglOutputAckAvailable);
+            if (d.capturedWidth > 0 && d.capturedHeight > 0) {
+                diag.put("capturedWidth", d.capturedWidth);
+                diag.put("capturedHeight", d.capturedHeight);
+            }
+            if (d.firstFrameArrivedAtMs > 0L) {
+                diag.put("firstFrameArrivedAtMs", d.firstFrameArrivedAtMs);
+            }
+            if (d.lastFrameArrivedAtMs > 0L) {
+                diag.put("lastFrameArrivedAtMs", d.lastFrameArrivedAtMs);
+            }
+            if (!d.virtualDisplayFailedReason.isEmpty()) {
+                diag.put("virtualDisplayFailedReason", d.virtualDisplayFailedReason);
+            }
+            if (!d.projectionStoppedReason.isEmpty()) {
+                diag.put("projectionStoppedReason", d.projectionStoppedReason);
+            }
+            if (!d.reshareState.isEmpty()) {
+                diag.put("reshareState", d.reshareState);
+            }
+            if (!d.rendererFailure.isEmpty()) {
+                diag.put("rendererFailure", d.rendererFailure);
+            }
+            payload.put("diagnostics", diag);
         }
         if (includeTimestamp) {
             payload.put("timestamp", System.currentTimeMillis());

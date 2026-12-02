@@ -53,6 +53,28 @@ export interface PreparedModeBOverlayAssets {
   screensaverAssetNamespace: string;
 }
 
+export interface ModeBCaptureDiagnosticsSnapshot {
+  permissionGranted: boolean;
+  projectionGeneration: number;
+  captureEngine: 'NONE' | 'DIRECT_SCREEN_SOURCE' | 'COMPATIBILITY_OBJECT_LAYER';
+  captureLayerEnabled: boolean;
+  virtualDisplayCreated: boolean;
+  virtualDisplayFailedReason?: string;
+  capturedWidth?: number;
+  capturedHeight?: number;
+  resizedCount: number;
+  firstFrameArrivedAtMs?: number;
+  lastFrameArrivedAtMs?: number;
+  capturedFrameCount: number;
+  glForwardConfirmed: boolean;
+  firstFrameTimedOut: boolean;
+  capturedContentVisible: boolean;
+  projectionStoppedReason?: string;
+  reshareState?: string;
+  rendererFailure?: string;
+  eglOutputAckAvailable: boolean;
+}
+
 export interface ModeBStreamSnapshot {
   status: ModeBStreamStatus;
   message: string;
@@ -63,6 +85,7 @@ export interface ModeBStreamSnapshot {
   outputFps?: number;
   canStartNewSession?: boolean;
   timestamp?: number;
+  diagnostics?: ModeBCaptureDiagnosticsSnapshot;
 }
 
 export interface NativeModeBLiveEvent {
@@ -221,6 +244,60 @@ function normalizePositiveMetricInt(value: unknown): number | undefined {
   return rounded > 0 ? rounded : undefined;
 }
 
+function normalizeNonNegativeInt(value: unknown, fallback = 0): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return fallback;
+  }
+  return Math.round(value);
+}
+
+function normalizeCaptureDiagnostics(raw: unknown): ModeBCaptureDiagnosticsSnapshot | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const engine =
+    obj.captureEngine === 'DIRECT_SCREEN_SOURCE' ||
+    obj.captureEngine === 'COMPATIBILITY_OBJECT_LAYER' ||
+    obj.captureEngine === 'NONE'
+      ? obj.captureEngine
+      : 'NONE';
+  const normalized: ModeBCaptureDiagnosticsSnapshot = {
+    permissionGranted: obj.permissionGranted === true,
+    projectionGeneration: normalizeNonNegativeInt(obj.projectionGeneration),
+    captureEngine: engine,
+    captureLayerEnabled: obj.captureLayerEnabled === true,
+    virtualDisplayCreated: obj.virtualDisplayCreated === true,
+    resizedCount: normalizeNonNegativeInt(obj.resizedCount),
+    capturedFrameCount: normalizeNonNegativeInt(obj.capturedFrameCount),
+    glForwardConfirmed: obj.glForwardConfirmed === true,
+    firstFrameTimedOut: obj.firstFrameTimedOut === true,
+    capturedContentVisible: obj.capturedContentVisible === true,
+    eglOutputAckAvailable: obj.eglOutputAckAvailable === true,
+  };
+  const cw = normalizePositiveMetricInt(obj.capturedWidth);
+  const ch = normalizePositiveMetricInt(obj.capturedHeight);
+  if (cw !== undefined && ch !== undefined) {
+    normalized.capturedWidth = cw;
+    normalized.capturedHeight = ch;
+  }
+  const firstFrameAt = normalizePositiveMetricInt(obj.firstFrameArrivedAtMs);
+  if (firstFrameAt !== undefined) normalized.firstFrameArrivedAtMs = firstFrameAt;
+  const lastFrameAt = normalizePositiveMetricInt(obj.lastFrameArrivedAtMs);
+  if (lastFrameAt !== undefined) normalized.lastFrameArrivedAtMs = lastFrameAt;
+  if (typeof obj.virtualDisplayFailedReason === 'string' && obj.virtualDisplayFailedReason.trim()) {
+    normalized.virtualDisplayFailedReason = obj.virtualDisplayFailedReason.trim();
+  }
+  if (typeof obj.projectionStoppedReason === 'string' && obj.projectionStoppedReason.trim()) {
+    normalized.projectionStoppedReason = obj.projectionStoppedReason.trim();
+  }
+  if (typeof obj.reshareState === 'string' && obj.reshareState.trim()) {
+    normalized.reshareState = obj.reshareState.trim();
+  }
+  if (typeof obj.rendererFailure === 'string' && obj.rendererFailure.trim()) {
+    normalized.rendererFailure = obj.rendererFailure.trim();
+  }
+  return normalized;
+}
+
 export function normalizeModeBStreamSnapshot(snapshot: ModeBStreamSnapshot): ModeBStreamSnapshot {
   const normalized: ModeBStreamSnapshot = { ...snapshot };
   const eligible =
@@ -244,6 +321,15 @@ export function normalizeModeBStreamSnapshot(snapshot: ModeBStreamSnapshot): Mod
     normalized.outputFps = fps;
   } else {
     delete normalized.outputFps;
+  }
+
+  const normalizedDiagnostics = snapshot != null && typeof snapshot === 'object'
+    ? normalizeCaptureDiagnostics(snapshot.diagnostics)
+    : undefined;
+  if (normalizedDiagnostics) {
+    normalized.diagnostics = normalizedDiagnostics;
+  } else {
+    delete normalized.diagnostics;
   }
 
   return normalized;
@@ -981,7 +1067,11 @@ export async function replaceModeBLiveOverlayScene(
       message: 'Snapshot overlay scene terlalu besar untuk diganti saat LIVE.',
     };
   }
-  if (options.screenCaptureLayer) {
+  if (options.screenCaptureLayer !== undefined) {
+    const captureLayerError = validateScreenCaptureLayerPayload(options.screenCaptureLayer);
+    if (captureLayerError) {
+      return { success: false, message: captureLayerError };
+    }
     const captureJson = JSON.stringify(options.screenCaptureLayer);
     if (captureJson.length > MAX_MODE_B_SCREEN_CAPTURE_JSON_LENGTH) {
       return {
@@ -1105,6 +1195,59 @@ export async function setModeBHostWait(enabled: boolean): Promise<ModeBStreamSna
   }
 }
 
+function validateScreenCaptureLayerPayload(layer: unknown): string | null {
+  if (!layer || typeof layer !== 'object') {
+    return 'Konfigurasi layer Tangkapan Layar Mode B wajib tersedia dan aktif.';
+  }
+  const spec = layer as Partial<NativeModeBScreenCaptureLayer>;
+  if (spec.enabled !== true) {
+    return 'Elemen Tangkapan Layar Mode B tidak aktif. Aktifkan Tangkapan Layar sebelum LIVE Mode B.';
+  }
+  if (
+    typeof spec.x !== 'number' ||
+    !Number.isFinite(spec.x) ||
+    spec.x < 0 ||
+    spec.x >= 100 ||
+    typeof spec.y !== 'number' ||
+    !Number.isFinite(spec.y) ||
+    spec.y < 0 ||
+    spec.y >= 100
+  ) {
+    return 'Posisi Tangkapan Layar Mode B tidak valid.';
+  }
+  if (
+    typeof spec.width !== 'number' ||
+    !Number.isFinite(spec.width) ||
+    spec.width <= 0 ||
+    spec.width > 100 ||
+    typeof spec.height !== 'number' ||
+    !Number.isFinite(spec.height) ||
+    spec.height <= 0 ||
+    spec.height > 100
+  ) {
+    return 'Ukuran Tangkapan Layar Mode B harus berada di atas 0 hingga 100%.';
+  }
+  if (
+    typeof spec.opacity !== 'number' ||
+    !Number.isFinite(spec.opacity) ||
+    spec.opacity <= 0 ||
+    spec.opacity > 100
+  ) {
+    return 'Opasitas Tangkapan Layar Mode B harus lebih besar dari 0%.';
+  }
+  if (spec.cropMode !== 'fit') {
+    return 'Mode B saat ini hanya mendukung Crop Mode Fit untuk Tangkapan Layar.';
+  }
+  if (typeof spec.rotation !== 'number' || !Number.isFinite(spec.rotation)) {
+    return 'Rotasi Tangkapan Layar Mode B tidak valid.';
+  }
+  const normalizedRotation = ((Math.round(spec.rotation) % 360) + 360) % 360;
+  if (![0, 90, 180, 270].includes(normalizedRotation)) {
+    return 'Rotasi Tangkapan Layar Mode B hanya mendukung 0°, 90°, 180°, atau 270°.';
+  }
+  return null;
+}
+
 function validateStartModeBStreamOptions(options: StartModeBStreamOptions): string | null {
   if (!options || typeof options !== 'object') {
     return 'Konfigurasi Mode B tidak valid.';
@@ -1151,7 +1294,11 @@ function validateStartModeBStreamOptions(options: StartModeBStreamOptions): stri
       return 'Preset Studio terlalu besar untuk dikirim ke encoder. Kurangi elemen atau properti media lalu coba lagi.';
     }
   }
-  if (options.screenCaptureLayer !== undefined && options.screenCaptureLayer !== null) {
+  if (options.screenCaptureLayer !== undefined) {
+    const captureLayerError = validateScreenCaptureLayerPayload(options.screenCaptureLayer);
+    if (captureLayerError) {
+      return captureLayerError;
+    }
     if (JSON.stringify(options.screenCaptureLayer).length > MAX_MODE_B_SCREEN_CAPTURE_JSON_LENGTH) {
       return 'Konfigurasi layer Tangkapan Layar terlalu besar.';
     }

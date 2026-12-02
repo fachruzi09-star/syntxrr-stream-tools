@@ -50,9 +50,12 @@ final class ModeBScreenCaptureVideoSource extends VideoSource {
     private Surface producerSurface;
     private VirtualDisplay virtualDisplay;
     private long projectionGeneration;
+    private int encoderWidth;
+    private int encoderHeight;
     private int captureWidth;
     private int captureHeight;
     private int captureRotation;
+    private volatile ModeBCaptureDiagnostics captureDiagnostics;
 
     ModeBScreenCaptureVideoSource(Context context,
                                   MediaProjection mediaProjection,
@@ -68,13 +71,54 @@ final class ModeBScreenCaptureVideoSource extends VideoSource {
         this.stoppedCallback = stoppedCallback;
     }
 
+    void setCaptureDiagnostics(ModeBCaptureDiagnostics diagnostics) {
+        this.captureDiagnostics = diagnostics;
+    }
+
+    void setInitialCaptureDimensions(int width, int height) {
+        if (width <= 0 || height <= 0) return;
+        synchronized (lock) {
+            this.captureWidth = ModeBScreenCaptureResizePolicy.alignEvenDimension(width);
+            this.captureHeight = ModeBScreenCaptureResizePolicy.alignEvenDimension(height);
+        }
+    }
+
+    boolean updateCaptureDimensions(int width, int height, long expectedGeneration) {
+        if (width <= 0 || height <= 0) return false;
+        int alignedW = ModeBScreenCaptureResizePolicy.alignEvenDimension(width);
+        int alignedH = ModeBScreenCaptureResizePolicy.alignEvenDimension(height);
+        synchronized (lock) {
+            if (stopping.get() || expectedGeneration != projectionGeneration || mediaProjection == null) {
+                return false;
+            }
+            if (captureWidth == alignedW && captureHeight == alignedH) {
+                return false;
+            }
+            captureWidth = alignedW;
+            captureHeight = alignedH;
+            if (inputTexture != null && virtualDisplay != null) {
+                inputTexture.setDefaultBufferSize(alignedW, alignedH);
+                int densityDpi = context.getResources().getDisplayMetrics().densityDpi;
+                virtualDisplay.resize(alignedW, alignedH, densityDpi);
+                return true;
+            }
+            return false;
+        }
+    }
+
     @Override
     protected boolean create(int width, int height, int fps, int rotation) {
         boolean valid = width > 0 && height > 0 && (width & 1) == 0 && (height & 1) == 0 && rotation == 0;
         if (!valid) return false;
-        this.captureWidth = width;
-        this.captureHeight = height;
-        this.captureRotation = rotation;
+        synchronized (lock) {
+            this.encoderWidth = width;
+            this.encoderHeight = height;
+            if (this.captureWidth <= 0 || this.captureHeight <= 0) {
+                this.captureWidth = width;
+                this.captureHeight = height;
+            }
+            this.captureRotation = rotation;
+        }
         return true;
     }
 
@@ -90,7 +134,9 @@ final class ModeBScreenCaptureVideoSource extends VideoSource {
             handlerThread.start();
             handler = new Handler(handlerThread.getLooper());
             producerSurface = new Surface(surfaceTexture);
-            surfaceTexture.setDefaultBufferSize(captureWidth, captureHeight);
+            int targetW = captureWidth > 0 ? captureWidth : encoderWidth;
+            int targetH = captureHeight > 0 ? captureHeight : encoderHeight;
+            surfaceTexture.setDefaultBufferSize(targetW, targetH);
             installFrameListenerLocked(projectionGeneration);
             createVirtualDisplayLocked(projectionGeneration);
         }
@@ -127,6 +173,10 @@ final class ModeBScreenCaptureVideoSource extends VideoSource {
 
             try {
                 if (frameForwarder != null) frameForwarder.onFrameAvailable(frame);
+                ModeBCaptureDiagnostics diagnostics = captureDiagnostics;
+                if (diagnostics != null) {
+                    diagnostics.recordSurfaceFrameArrived(callbackGeneration, System.currentTimeMillis(), true);
+                }
             } catch (RuntimeException renderQueueClosed) {
                 if (!stopping.get()) throw renderQueueClosed;
                 return;
@@ -213,6 +263,9 @@ final class ModeBScreenCaptureVideoSource extends VideoSource {
             firstFrameDelivered.set(false);
             frameCallbackGate.resume();
             try {
+                int targetW = captureWidth > 0 ? captureWidth : encoderWidth;
+                int targetH = captureHeight > 0 ? captureHeight : encoderHeight;
+                inputTexture.setDefaultBufferSize(targetW, targetH);
                 installFrameListenerLocked(newGeneration);
                 createVirtualDisplayLocked(newGeneration);
             } catch (RuntimeException failure) {
@@ -253,11 +306,13 @@ final class ModeBScreenCaptureVideoSource extends VideoSource {
         if (creationAttempted) throw new IllegalStateException("Token MediaProjection ini sudah membuat VirtualDisplay.");
         creationAttempted = true;
         try {
+            int targetW = captureWidth > 0 ? captureWidth : encoderWidth;
+            int targetH = captureHeight > 0 ? captureHeight : encoderHeight;
             int densityDpi = context.getResources().getDisplayMetrics().densityDpi;
             virtualDisplay = mediaProjection.createVirtualDisplay(
                     "SYNTXRR_Mode_B_Direct_Screen_Source",
-                    captureWidth,
-                    captureHeight,
+                    targetW,
+                    targetH,
                     densityDpi,
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                     producerSurface,
@@ -274,8 +329,16 @@ final class ModeBScreenCaptureVideoSource extends VideoSource {
                     handler
             );
             if (virtualDisplay == null) throw new IllegalStateException("Android gagal membuat VirtualDisplay direct source.");
+            ModeBCaptureDiagnostics diagnostics = captureDiagnostics;
+            if (diagnostics != null) {
+                diagnostics.recordVirtualDisplayCreated(expectedGeneration, targetW, targetH);
+            }
         } catch (RuntimeException exception) {
             virtualDisplay = null;
+            ModeBCaptureDiagnostics diagnostics = captureDiagnostics;
+            if (diagnostics != null) {
+                diagnostics.recordVirtualDisplayFailed(expectedGeneration, exception.getMessage());
+            }
             throw exception;
         }
     }
@@ -354,7 +417,7 @@ final class ModeBScreenCaptureVideoSource extends VideoSource {
 
     @Override
     public OrientationConfig getOrientationConfig() {
-        boolean isPortrait = ((captureRotation == 90 || captureRotation == 270) != (captureHeight > captureWidth));
+        boolean isPortrait = ((captureRotation == 90 || captureRotation == 270) != (encoderHeight > encoderWidth));
         return new OrientationConfig(0, isPortrait, OrientationForced.NONE);
     }
 

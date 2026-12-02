@@ -324,11 +324,21 @@ async function runTests(): Promise<void> {
   assertEqual(screenLayer.cropMode, 'fit', 'Fit crop mode retained');
   assertEqual(createModeBOverlaySnapshot([screenCaptureElement]).length, 0, 'screen capture excluded from overlay snapshot');
   assertEqual(createModeBScreenCaptureLayer([]).width, 100, 'default full-frame layer retained');
-  assertEqual(
-    createModeBScreenCaptureLayer([{ ...screenCaptureElement, visible: false }]).enabled,
-    false,
-    'hidden screen capture disables visual layer only',
-  );
+  let hiddenScreenCaptureRejected = false;
+  try {
+    createModeBScreenCaptureLayer([{ ...screenCaptureElement, visible: false }]);
+  } catch (error) {
+    hiddenScreenCaptureRejected = error instanceof Error && error.message.includes('Tangkapan Layar');
+  }
+  assert(hiddenScreenCaptureRejected, 'hidden screen capture fails closed instead of disabling capture');
+
+  let zeroOpacityRejected = false;
+  try {
+    createModeBScreenCaptureLayer([{ ...screenCaptureElement, opacity: 0 }]);
+  } catch (error) {
+    zeroOpacityRejected = error instanceof Error && error.message.includes('Tangkapan Layar');
+  }
+  assert(zeroOpacityRejected, 'zero-opacity screen capture fails closed');
 
   // 2. Non-Android / browser unavailability behavior (must never simulate streaming)
   await __resetNativeStreamingBridgeForTests();
@@ -724,6 +734,125 @@ async function runTests(): Promise<void> {
   assertEqual(streamedMetrics[1].outputHeight, undefined, 'stopped snapshot strips stale outputHeight');
   assertEqual(streamedMetrics[1].outputFps, undefined, 'stopped snapshot strips stale outputFps');
   await metricsSub?.remove();
+
+  // 9. Fail-closed disabled screenCaptureLayer checks + capture diagnostics snapshot parity
+  __setNativeStreamingBridgeTestAdapter({ plugin: mock.plugin, isNativeAvailable: true });
+  mock.calls.length = 0;
+  const disabledLayerStart = await startModeBStream({
+    rtmpUrl: 'rtmps://a.rtmp.example.com/live/stream_key_1',
+    width: 1280,
+    height: 720,
+    videoBitrate: 4_000_000,
+    audioBitrate: 128_000,
+    fps: 30,
+    sceneAssetNamespace: 'scene_valid_12345',
+    overlayElements: snapshot,
+    screenCaptureLayer: { ...screenLayer, enabled: false },
+  });
+  assertEqual(disabledLayerStart.status, 'error', 'startModeBStream fails closed when screenCaptureLayer.enabled=false');
+  assertEqual(disabledLayerStart.isStreaming, false, 'failed startModeBStream reports isStreaming=false');
+  assert(disabledLayerStart.canStartNewSession !== true, 'failed startModeBStream never claims canStartNewSession=true');
+  assertEqual(
+    mock.calls.some((c) => c.method === 'startStream'),
+    false,
+    'disabled screenCaptureLayer never invokes native startStream',
+  );
+
+  mock.calls.length = 0;
+  const disabledReplaceRes = await replaceModeBLiveOverlayScene({
+    overlayElements: snapshot,
+    screenCaptureLayer: { ...screenLayer, opacity: 0 },
+    transitionOut: { type: 'fade', durationMs: 250 },
+    transitionIn: { type: 'fade', durationMs: 300 },
+    screensaver: { on: false, text: '', mediaType: 'image' },
+  });
+  assertEqual(disabledReplaceRes.success, false, 'replaceModeBLiveOverlayScene fails closed when opacity=0');
+  assertEqual(
+    mock.calls.some((c) => c.method === 'replaceLiveScene'),
+    false,
+    'invalid screenCaptureLayer never invokes native replaceLiveScene',
+  );
+
+  const diagPlugin = createMockPlugin({
+    async getStatus() {
+      return {
+        status: 'live',
+        message: 'LIVE aktif',
+        isStreaming: true,
+        bitrateKbps: 3900,
+        outputWidth: 720,
+        outputHeight: 1280,
+        outputFps: 30,
+        canStartNewSession: false,
+        diagnostics: {
+          permissionGranted: true,
+          projectionGeneration: 4,
+          captureEngine: 'COMPATIBILITY_OBJECT_LAYER',
+          captureLayerEnabled: true,
+          virtualDisplayCreated: true,
+          virtualDisplayFailedReason: '',
+          capturedWidth: 1280,
+          capturedHeight: 576,
+          resizedCount: 2,
+          firstFrameArrivedAtMs: 1710000001000,
+          lastFrameArrivedAtMs: 1710000005000,
+          capturedFrameCount: 145,
+          glForwardConfirmed: true,
+          firstFrameTimedOut: false,
+          capturedContentVisible: true,
+          projectionStoppedReason: '',
+          reshareState: '',
+          rendererFailure: '',
+          eglOutputAckAvailable: false,
+        },
+      };
+    },
+  });
+  __setNativeStreamingBridgeTestAdapter({ plugin: diagPlugin.plugin, isNativeAvailable: true });
+  const diagStatus = await getModeBStreamStatus();
+  assert(diagStatus.diagnostics !== undefined, 'getStatus preserves layered capture diagnostics');
+  assertEqual(diagStatus.diagnostics?.projectionGeneration, 4, 'diagnostics preserves projectionGeneration');
+  assertEqual(diagStatus.diagnostics?.captureEngine, 'COMPATIBILITY_OBJECT_LAYER', 'diagnostics preserves captureEngine');
+  assertEqual(diagStatus.diagnostics?.virtualDisplayCreated, true, 'diagnostics preserves virtualDisplayCreated');
+  assertEqual(diagStatus.diagnostics?.capturedWidth, 1280, 'diagnostics preserves capturedWidth');
+  assertEqual(diagStatus.diagnostics?.capturedHeight, 576, 'diagnostics preserves capturedHeight');
+  assertEqual(diagStatus.diagnostics?.resizedCount, 2, 'diagnostics preserves resizedCount');
+  assertEqual(diagStatus.diagnostics?.glForwardConfirmed, true, 'diagnostics preserves glForwardConfirmed');
+  assertEqual(diagStatus.diagnostics?.eglOutputAckAvailable, false, 'diagnostics honestly exposes eglOutputAckAvailable=false');
+
+  const diagStreamEvents: ModeBStreamSnapshot[] = [];
+  const diagSub = await onModeBStreamState((s) => diagStreamEvents.push(s));
+  diagPlugin.emitState({
+    status: 'reshare_waiting',
+    message: 'Menunggu reshare layar',
+    isStreaming: true,
+    bitrateKbps: 3200,
+    diagnostics: {
+      permissionGranted: true,
+      projectionGeneration: 4,
+      captureEngine: 'DIRECT_SCREEN_SOURCE',
+      captureLayerEnabled: true,
+      virtualDisplayCreated: false,
+      virtualDisplayFailedReason: '',
+      capturedWidth: 1280,
+      capturedHeight: 576,
+      resizedCount: 2,
+      firstFrameArrivedAtMs: 1710000001000,
+      lastFrameArrivedAtMs: 1710000005000,
+      capturedFrameCount: 145,
+      glForwardConfirmed: true,
+      firstFrameTimedOut: false,
+      capturedContentVisible: false,
+      projectionStoppedReason: 'callback_onStop',
+      reshareState: 'reshare_waiting',
+      rendererFailure: '',
+      eglOutputAckAvailable: false,
+    },
+  });
+  assertEqual(diagStreamEvents.length, 1, 'streamState delivers diagnostics payload');
+  assertEqual(diagStreamEvents[0].diagnostics?.projectionStoppedReason, 'callback_onStop', 'streamState preserves projectionStoppedReason');
+  assertEqual(diagStreamEvents[0].diagnostics?.reshareState, 'reshare_waiting', 'streamState preserves reshareState');
+  await diagSub?.remove();
 
   await __resetNativeStreamingBridgeForTests();
   const browserFallbackStatus = await getModeBStreamStatus();

@@ -11,8 +11,11 @@ import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.graphics.Point;
+import android.graphics.Rect;
 import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.hardware.display.DisplayManager;
@@ -23,8 +26,10 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.view.Display;
 import android.view.View;
 import android.view.Surface;
+import android.view.WindowManager;
 
 import java.io.File;
 
@@ -102,6 +107,8 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
             new ModeBSessionReadinessPolicy.Tracker();
     private static final ModeBStreamStatusSnapshot.Holder SNAPSHOT_HOLDER =
             new ModeBStreamStatusSnapshot.Holder();
+    private static final ModeBCaptureDiagnostics CAPTURE_DIAGNOSTICS =
+            new ModeBCaptureDiagnostics();
 
     private RtmpStream stream;
     private MediaProjection mediaProjection;
@@ -166,6 +173,12 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
     private Runnable sceneReplacementAssetPoll;
     private ValueAnimator sceneTransitionAnimator;
     private ModeBScreenCaptureVideoSource directScreenCaptureVideoSource;
+    private ModeBDirectAspectFilterRender directAspectFilterRender;
+    private int lastReportedCaptureRawWidth;
+    private int lastReportedCaptureRawHeight;
+    private int activeCaptureDisplayWidth;
+    private int activeCaptureDisplayHeight;
+    private DisplayManager.DisplayListener captureDisplayListener;
     private ModeBCaptureEnginePolicy.Engine captureEngine = ModeBCaptureEnginePolicy.Engine.NONE;
     private VirtualDisplay screenCaptureVirtualDisplay;
     private final Object screenCaptureLock = new Object();
@@ -176,6 +189,7 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
     private final AtomicBoolean screenCaptureFirstFrameReady = new AtomicBoolean(false);
     private final Runnable reshareFrameTimeout = () -> {
         if (reshareInProgress && !screenCaptureFirstFrameReady.get()) {
+            CAPTURE_DIAGNOSTICS.recordFirstFrameTimeout(projectionGeneration);
             returnReshareToWaiting(projectionGeneration, "Belum ada frame layar baru. LIVE tetap berjalan; tekan Bagikan Layar Lagi untuk mencoba kembali.");
         }
     };
@@ -189,6 +203,7 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         boolean firstFrameReady = screenCaptureFirstFrameReady.get();
         if (ModeBStreamReadinessPolicy.shouldFailCaptureTimeout(
                 screenCaptureLayerRequired, firstFrameReady, stopRequested.get())) {
+            CAPTURE_DIAGNOSTICS.recordFirstFrameTimeout(projectionGeneration);
             endSession("error", "Layer Tangkapan Layar tidak siap. Android tidak mengirim frame layar pertama ke compositor; periksa izin berbagi layar lalu coba mulai lagi.");
         }
     };
@@ -260,7 +275,7 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
 
     private static void publish(String status, String message, boolean streaming, long bitrateKbps) {
         final ModeBStreamStatusSnapshot snapshot =
-                SNAPSHOT_HOLDER.publish(status, message, streaming, bitrateKbps);
+                SNAPSHOT_HOLDER.publish(status, message, streaming, bitrateKbps, CAPTURE_DIAGNOSTICS.snapshot());
         Listener listener = listenerRef.get();
         if (listener != null) {
             MAIN.post(() -> listener.onModeBStreamState(snapshot));
@@ -469,6 +484,34 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
                     + "Mode Internal tetap menangkap audio perangkat dan tidak dialihkan ke mikrofon.");
         }
 
+        ModeBScreenCaptureLayerSpec captureSpec = ModeBScreenCaptureLayerSpec.requireActiveFromJson(
+                intent.getStringExtra(EXTRA_SCREEN_CAPTURE_LAYER));
+        String backgroundAssetId = intent.getStringExtra(EXTRA_BACKGROUND_ASSET_ID);
+        if (backgroundAssetId != null && !backgroundAssetId.trim().isEmpty()
+                && !ModeBStreamPolicy.isValidOverlayAssetId(backgroundAssetId)) {
+            throw new IllegalArgumentException("ID aset background preset tidak valid.");
+        }
+        ModeBCaptureEnginePolicy.Engine validatedEngine = ModeBCaptureEnginePolicy.requireActiveEngine(
+                captureSpec, backgroundAssetId != null && !backgroundAssetId.trim().isEmpty());
+        screenCaptureLayerRequired = true;
+        captureEngine = validatedEngine;
+        activeCaptureSpec = captureSpec;
+        screensaverPolicy = ModeBScreensaverPolicy.fromJson(intent.getStringExtra(EXTRA_SCREENSAVER));
+        activeBackgroundAssetId = backgroundAssetId == null ? "" : backgroundAssetId.trim();
+        activeSceneAssetNamespace = intent.getStringExtra(EXTRA_SCENE_ASSET_NAMESPACE);
+        activeBackgroundAssetNamespace = intent.getStringExtra(EXTRA_BACKGROUND_ASSET_NAMESPACE);
+        activeScreensaverAssetNamespace = intent.getStringExtra(EXTRA_SCREENSAVER_ASSET_NAMESPACE);
+        if (!ModeBAssetNamespace.isValid(activeSceneAssetNamespace)) {
+            throw new IllegalArgumentException("Namespace aset overlay scene tidak valid. Siapkan ulang media preset.");
+        }
+        if (!activeBackgroundAssetId.isEmpty() && !ModeBAssetNamespace.isValid(activeBackgroundAssetNamespace)) {
+            throw new IllegalArgumentException("Namespace background preset tidak valid. Siapkan ulang gambar background.");
+        }
+        if (activeBackgroundAssetId.isEmpty()) activeBackgroundAssetNamespace = "";
+        if (activeScreensaverAssetNamespace == null || !ModeBAssetNamespace.isValid(activeScreensaverAssetNamespace)) {
+            activeScreensaverAssetNamespace = "";
+        }
+
         // One queue is shared by the current audio source and the Screensaver MP4 decoder.
         // It is session-scoped and closed only after all native media readers are retired.
         screensaverAudioQueue = new ModeBScreensaverAudioPcmQueue();
@@ -481,6 +524,19 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         mediaProjection = projectionManager.getMediaProjection(resultCode, resultData);
         if (mediaProjection == null) throw new IllegalStateException("Android gagal membuat sesi berbagi layar.");
         projectionGeneration++;
+        CAPTURE_DIAGNOSTICS.reset();
+        CAPTURE_DIAGNOSTICS.recordPermissionAndEngine(true, projectionGeneration, captureEngine, true);
+
+        int[] initialCaptureSize = resolveCurrentCaptureDisplayDimensions();
+        ModeBScreenCaptureResizePolicy.Dimensions resolvedCaptureDims =
+                ModeBScreenCaptureResizePolicy.resolveVirtualDisplaySize(
+                        initialCaptureSize[0], initialCaptureSize[1], width, height);
+        lastReportedCaptureRawWidth = initialCaptureSize[0];
+        lastReportedCaptureRawHeight = initialCaptureSize[1];
+        activeCaptureDisplayWidth = resolvedCaptureDims.width;
+        activeCaptureDisplayHeight = resolvedCaptureDims.height;
+        CAPTURE_DIAGNOSTICS.recordCapturedResize(
+                projectionGeneration, activeCaptureDisplayWidth, activeCaptureDisplayHeight, false);
 
         // Build the selected source before prepareAudio(). Internal audio remains a strict
         // playback-capture route and is never silently replaced with microphone-only audio.
@@ -506,32 +562,6 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
             }
         }
 
-        ModeBScreenCaptureLayerSpec captureSpec = ModeBScreenCaptureLayerSpec.fromJson(
-                intent.getStringExtra(EXTRA_SCREEN_CAPTURE_LAYER));
-        String backgroundAssetId = intent.getStringExtra(EXTRA_BACKGROUND_ASSET_ID);
-        if (backgroundAssetId != null && !backgroundAssetId.trim().isEmpty()
-                && !ModeBStreamPolicy.isValidOverlayAssetId(backgroundAssetId)) {
-            throw new IllegalArgumentException("ID aset background preset tidak valid.");
-        }
-        screenCaptureLayerRequired = captureSpec != null && captureSpec.enabled && captureSpec.opacity > 0f;
-        captureEngine = ModeBCaptureEnginePolicy.resolve(captureSpec,
-                backgroundAssetId != null && !backgroundAssetId.trim().isEmpty());
-        activeCaptureSpec = captureSpec;
-        screensaverPolicy = ModeBScreensaverPolicy.fromJson(intent.getStringExtra(EXTRA_SCREENSAVER));
-        activeBackgroundAssetId = backgroundAssetId == null ? "" : backgroundAssetId.trim();
-        activeSceneAssetNamespace = intent.getStringExtra(EXTRA_SCENE_ASSET_NAMESPACE);
-        activeBackgroundAssetNamespace = intent.getStringExtra(EXTRA_BACKGROUND_ASSET_NAMESPACE);
-        activeScreensaverAssetNamespace = intent.getStringExtra(EXTRA_SCREENSAVER_ASSET_NAMESPACE);
-        if (!ModeBAssetNamespace.isValid(activeSceneAssetNamespace)) {
-            throw new IllegalArgumentException("Namespace aset overlay scene tidak valid. Siapkan ulang media preset.");
-        }
-        if (!activeBackgroundAssetId.isEmpty() && !ModeBAssetNamespace.isValid(activeBackgroundAssetNamespace)) {
-            throw new IllegalArgumentException("Namespace background preset tidak valid. Siapkan ulang gambar background.");
-        }
-        if (activeBackgroundAssetId.isEmpty()) activeBackgroundAssetNamespace = "";
-        if (activeScreensaverAssetNamespace == null || !ModeBAssetNamespace.isValid(activeScreensaverAssetNamespace)) {
-            activeScreensaverAssetNamespace = "";
-        }
         streamOutputWidth = width;
         streamOutputHeight = height;
         streamOutputFps = fps;
@@ -580,8 +610,14 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
                     MAIN.post(() -> handleCapturedContentVisibility(initialProjectionGeneration, isVisible));
                 }
             }
+            @Override public void onCapturedContentResize(int contentWidth, int contentHeight) {
+                if (Build.VERSION.SDK_INT >= 34) {
+                    MAIN.post(() -> handleCapturedContentResize(initialProjectionGeneration, contentWidth, contentHeight));
+                }
+            }
         };
         mediaProjection.registerCallback(projectionCallback, MAIN);
+        registerCaptureDisplayListenerIfNeeded();
 
         // The mix source deliberately performs no AudioRecord allocation in prepareAudio().
         // Its real playback-capture handshake happens in start(). Preflight it NOW, before
@@ -693,29 +729,14 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
     /** A stopped projection may be replaced only while the already-published RTMP session is healthy. */
     private void onProjectionStopped(long expectedGeneration) {
         if (expectedGeneration != projectionGeneration || stopRequested.get() || cleanedUp.get()) return;
+        CAPTURE_DIAGNOSTICS.recordProjectionStopped(expectedGeneration, "Android atau pengguna menghentikan MediaProjection.");
         if (reshareInProgress) {
             returnReshareToWaiting(expectedGeneration,
                     "Berbagi layar baru terputus sebelum siap. LIVE tetap berjalan; bagikan layar lagi untuk mencoba kembali.");
             return;
         }
-        final boolean projectionDependent = screenCaptureLayerRequired
-                || ModeBAudioResharePolicy.requiresProjectionAudio(activeAudioRoute);
-        if (!projectionDependent) {
-            MediaProjection unusedProjection = mediaProjection;
-            MediaProjection.Callback unusedCallback = projectionCallback;
-            mediaProjection = null;
-            projectionCallback = null;
-            projectionGeneration = expectedGeneration + 1L;
-            if (unusedProjection != null && unusedCallback != null) {
-                try { unusedProjection.unregisterCallback(unusedCallback); } catch (RuntimeException ignored) { }
-            }
-            RtmpStream activeStream = stream;
-            if (sessionWasLive && activeStream != null && activeStream.isStreaming()) {
-                publish("live", "Siaran tetap berjalan; scene aktif tidak menggunakan MediaProjection.",
-                        true, latestConnectedBitrateKbps);
-                return;
-            }
-            endSession("capture_lost", "Izin berbagi layar terputus sebelum sesi LIVE siap. Mulai ulang siaran untuk meminta izin baru.");
+        if (!screenCaptureLayerRequired || captureEngine == ModeBCaptureEnginePolicy.Engine.NONE) {
+            endSession("capture_lost", "Izin berbagi layar terputus. Sesi Mode B dihentikan.");
             return;
         }
         RtmpStream current = stream;
@@ -733,11 +754,14 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
     private void enterReshareWaiting(long stoppedGeneration) {
         if (stoppedGeneration != projectionGeneration || reshareWaiting || reshareInProgress) return;
         MAIN.removeCallbacks(screenCaptureReadyTimeout);
+        unregisterCaptureDisplayListener();
         screenCaptureFirstFrameReady.set(false);
         reshareWaiting = true;
         reshareInProgress = false;
         reshareFinishing = false;
         capturedContentVisible = false;
+        CAPTURE_DIAGNOSTICS.recordCapturedContentVisible(stoppedGeneration, false);
+        CAPTURE_DIAGNOSTICS.recordReshareState("reshare_waiting");
         hostWaitActive = false;
         hostWaitGeneration++;
         cancelHostWaitAnimator();
@@ -886,6 +910,18 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         // A single-app visibility callback can arrive while reshare is still attaching the
         // VirtualDisplay; keep that latest value instead of overwriting it on completion.
         capturedContentVisible = true;
+        CAPTURE_DIAGNOSTICS.recordPermissionAndEngine(true, newGeneration, captureEngine, screenCaptureLayerRequired);
+        CAPTURE_DIAGNOSTICS.recordReshareState("resharing");
+        int[] currentCaptureSize = resolveCurrentCaptureDisplayDimensions();
+        ModeBScreenCaptureResizePolicy.Dimensions reshareDims =
+                ModeBScreenCaptureResizePolicy.resolveVirtualDisplaySize(
+                        currentCaptureSize[0], currentCaptureSize[1], streamOutputWidth, streamOutputHeight);
+        lastReportedCaptureRawWidth = currentCaptureSize[0];
+        lastReportedCaptureRawHeight = currentCaptureSize[1];
+        activeCaptureDisplayWidth = reshareDims.width;
+        activeCaptureDisplayHeight = reshareDims.height;
+        CAPTURE_DIAGNOSTICS.recordCapturedResize(
+                newGeneration, activeCaptureDisplayWidth, activeCaptureDisplayHeight, false);
         projectionCallback = new MediaProjection.Callback() {
             @Override public void onStop() {
                 MAIN.post(() -> onProjectionStopped(newGeneration));
@@ -895,8 +931,14 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
                     MAIN.post(() -> handleCapturedContentVisibility(newGeneration, isVisible));
                 }
             }
+            @Override public void onCapturedContentResize(int contentWidth, int contentHeight) {
+                if (Build.VERSION.SDK_INT >= 34) {
+                    MAIN.post(() -> handleCapturedContentResize(newGeneration, contentWidth, contentHeight));
+                }
+            }
         };
         newProjection.registerCallback(projectionCallback, MAIN);
+        registerCaptureDisplayListenerIfNeeded();
         reshareInProgress = true;
         reshareFinishing = false;
         screenCaptureFirstFrameReady.set(false);
@@ -937,21 +979,26 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
             }
         }
 
-        if (screenCaptureLayerRequired) {
-            if (captureEngine == ModeBCaptureEnginePolicy.Engine.DIRECT_SCREEN_SOURCE) {
-                if (directScreenCaptureVideoSource == null) throw new IllegalStateException("Direct screen source tidak tersedia untuk reshare.");
-                directScreenCaptureVideoSource.reattachProjection(newProjection, newGeneration);
-            } else if (captureEngine == ModeBCaptureEnginePolicy.Engine.COMPATIBILITY_OBJECT_LAYER) {
-                attachFreshProjectionToCompatibilityLayer(newProjection, newGeneration);
-            } else {
-                throw new IllegalStateException("Capture engine aktif tidak mendukung reshare.");
-            }
-            MAIN.removeCallbacks(reshareFrameTimeout);
-            MAIN.postDelayed(reshareFrameTimeout, SCREEN_CAPTURE_READY_TIMEOUT_MS);
-        } else {
-            screenCaptureFirstFrameReady.set(true);
-            finishReshareAfterFirstFrame();
+        if (!screenCaptureLayerRequired || captureEngine == ModeBCaptureEnginePolicy.Engine.NONE) {
+            throw new IllegalStateException("Capture engine Mode B tidak aktif untuk reshare.");
         }
+        if (captureEngine == ModeBCaptureEnginePolicy.Engine.DIRECT_SCREEN_SOURCE) {
+            if (directScreenCaptureVideoSource == null) throw new IllegalStateException("Direct screen source tidak tersedia untuk reshare.");
+            directScreenCaptureVideoSource.setInitialCaptureDimensions(activeCaptureDisplayWidth, activeCaptureDisplayHeight);
+            if (directAspectFilterRender != null && streamOutputWidth > 0 && streamOutputHeight > 0) {
+                ModeBScreenCaptureResizePolicy.DirectContentScale scale =
+                        ModeBScreenCaptureResizePolicy.resolveDirectContentScale(
+                                activeCaptureDisplayWidth, activeCaptureDisplayHeight, streamOutputWidth, streamOutputHeight);
+                directAspectFilterRender.setContentScale(scale.scaleX, scale.scaleY);
+            }
+            directScreenCaptureVideoSource.reattachProjection(newProjection, newGeneration);
+        } else if (captureEngine == ModeBCaptureEnginePolicy.Engine.COMPATIBILITY_OBJECT_LAYER) {
+            attachFreshProjectionToCompatibilityLayer(newProjection, newGeneration);
+        } else {
+            throw new IllegalStateException("Capture engine aktif tidak mendukung reshare.");
+        }
+        MAIN.removeCallbacks(reshareFrameTimeout);
+        MAIN.postDelayed(reshareFrameTimeout, SCREEN_CAPTURE_READY_TIMEOUT_MS);
         publish("resharing", "Izin baru diterima. Menyambungkan layar ke sesi LIVE yang sama…", true, latestConnectedBitrateKbps);
     }
 
@@ -968,25 +1015,43 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
             }
             Surface surface = screenCaptureFilterRender.getSurface();
             if (surface == null || !surface.isValid()) throw new IllegalStateException("Surface screen capture tidak valid.");
+            int targetW = activeCaptureDisplayWidth > 0 ? activeCaptureDisplayWidth : streamOutputWidth;
+            int targetH = activeCaptureDisplayHeight > 0 ? activeCaptureDisplayHeight : streamOutputHeight;
+            screenCaptureLayerWidth = targetW;
+            screenCaptureLayerHeight = targetH;
+            if (activeCaptureSpec != null && streamOutputWidth > 0 && streamOutputHeight > 0) {
+                ModeBScreenCaptureGeometry.Result geometry = ModeBScreenCaptureGeometry.fit(
+                        streamOutputWidth, streamOutputHeight, activeCaptureSpec, targetW, targetH);
+                screenCaptureFilterRender.setScale(geometry.scaleXPercent, geometry.scaleYPercent);
+                screenCaptureFilterRender.setPosition(geometry.positionXPercent, geometry.positionYPercent);
+                screenCaptureFilterRender.setRotation(geometry.spriteRotation);
+            }
             SurfaceTexture texture = screenCaptureSurfaceTexture;
-            texture.setDefaultBufferSize(screenCaptureLayerWidth, screenCaptureLayerHeight);
+            texture.setDefaultBufferSize(targetW, targetH);
             texture.setOnFrameAvailableListener(frameSource -> {
                 if (generation != projectionGeneration || stopRequested.get()) return;
+                CAPTURE_DIAGNOSTICS.recordSurfaceFrameArrived(generation, System.currentTimeMillis(), false);
                 if (screenCaptureFirstFrameReady.compareAndSet(false, true)) {
                     MAIN.removeCallbacks(reshareFrameTimeout);
                     finishReshareAfterFirstFrame();
                 }
             }, MAIN);
-            screenCaptureVirtualDisplay = projection.createVirtualDisplay(
-                    "SYNTXRR_Mode_B_Compositor_Reshare", screenCaptureLayerWidth, screenCaptureLayerHeight,
-                    getResources().getDisplayMetrics().densityDpi,
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface,
-                    new VirtualDisplay.Callback() {
-                        @Override public void onStopped() {
-                            MAIN.post(() -> onProjectionStopped(generation));
-                        }
-                    }, MAIN);
-            if (screenCaptureVirtualDisplay == null) throw new IllegalStateException("Android gagal membuat VirtualDisplay baru.");
+            try {
+                screenCaptureVirtualDisplay = projection.createVirtualDisplay(
+                        "SYNTXRR_Mode_B_Compositor_Reshare", targetW, targetH,
+                        getResources().getDisplayMetrics().densityDpi,
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface,
+                        new VirtualDisplay.Callback() {
+                            @Override public void onStopped() {
+                                MAIN.post(() -> onProjectionStopped(generation));
+                            }
+                        }, MAIN);
+                if (screenCaptureVirtualDisplay == null) throw new IllegalStateException("Android gagal membuat VirtualDisplay baru.");
+                CAPTURE_DIAGNOSTICS.recordVirtualDisplayCreated(generation, targetW, targetH);
+            } catch (RuntimeException creationFailure) {
+                CAPTURE_DIAGNOSTICS.recordVirtualDisplayFailed(generation, creationFailure.getMessage());
+                throw creationFailure;
+            }
         }
     }
 
@@ -1044,16 +1109,24 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         reshareFinishing = false;
         hostWaitActive = false;
         hostWaitGeneration++;
+        CAPTURE_DIAGNOSTICS.recordReshareState("completed");
         if (hostWaitAnimator != null) { try { hostWaitAnimator.cancel(); } catch (RuntimeException ignored) { } }
         hostWaitAnimator = null;
         audioSilencedForReshare = false;
         hideReshareFloatingControlInternal();
         if (studioOverlayView != null) studioOverlayView.startVideoPlayback();
-        updateStreamingNotification("LIVE · layar tersambung kembali");
-        if (screensaverPolicy.enabled) showHostWaitFloatingControl();
-        String message = "Layar berhasil dibagikan kembali. Sesi RTMP yang sama tetap berjalan." + screensaverPolicy.runtimeNotice();
-        if (studioOverlayView != null) message += " " + studioOverlayView.getRenderSummary();
-        publish("live", message, true, latestConnectedBitrateKbps);
+        if (ModeBStreamReadinessPolicy.canPublishLive(
+                connectionEstablished, retryPending.get(), screenCaptureLayerRequired,
+                screenCaptureFirstFrameReady.get(), stopRequested.get())
+                && captureEngine != ModeBCaptureEnginePolicy.Engine.NONE) {
+            updateStreamingNotification("LIVE · layar tersambung kembali");
+            if (screensaverPolicy.enabled) showHostWaitFloatingControl();
+            String message = "Layar berhasil dibagikan kembali. Sesi RTMP yang sama tetap berjalan." + screensaverPolicy.runtimeNotice();
+            if (studioOverlayView != null) message += " " + studioOverlayView.getRenderSummary();
+            publish("live", message, true, latestConnectedBitrateKbps);
+        } else {
+            publishLiveWhenProjectionReady();
+        }
         // Android may report that the selected single-app target is still outside the
         // foreground while reshare is attaching. The callback is recorded during that
         // phase, then the host-wait card is applied only after the reshare card is retired.
@@ -1067,9 +1140,11 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
     private void returnReshareToWaiting(long expectedGeneration, String message) {
         if (expectedGeneration != projectionGeneration || stopRequested.get() || cleanedUp.get()) return;
         MAIN.removeCallbacks(reshareFrameTimeout);
+        unregisterCaptureDisplayListener();
         reshareInProgress = false;
         reshareFinishing = false;
         reshareWaiting = true;
+        CAPTURE_DIAGNOSTICS.recordReshareState("reshare_waiting");
         hostWaitGeneration++;
         cancelHostWaitAnimator();
         if (reshareWaitingView != null) reshareWaitingView.setCardOpacity(1f);
@@ -1129,6 +1204,7 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
     private void handleCapturedContentVisibility(long expectedGeneration, boolean isVisible) {
         if (expectedGeneration != projectionGeneration || stopRequested.get() || cleanedUp.get()) return;
         capturedContentVisible = isVisible;
+        CAPTURE_DIAGNOSTICS.recordCapturedContentVisible(expectedGeneration, isVisible);
         if (!screensaverPolicy.enabled || !screenCaptureLayerRequired || reshareWaiting || reshareInProgress) return;
         if (!isVisible) setHostWaitFromUser(true);
         else if (hostWaitActive) setHostWaitFromUser(false);
@@ -1161,8 +1237,16 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
                 });
             } catch (RuntimeException renderFailure) {
                 hostWaitActive = false;
-                publish("live", "Layar tunggu gagal dipasang: " + safeMessage(renderFailure, "renderer tidak tersedia."),
-                        true, latestConnectedBitrateKbps);
+                CAPTURE_DIAGNOSTICS.recordRendererFailure(safeMessage(renderFailure, "renderer layar tunggu tidak tersedia."));
+                if (ModeBStreamReadinessPolicy.canPublishLive(
+                        connectionEstablished, retryPending.get(), screenCaptureLayerRequired,
+                        screenCaptureFirstFrameReady.get(), stopRequested.get())
+                        && captureEngine != ModeBCaptureEnginePolicy.Engine.NONE) {
+                    publish("live", "Layar tunggu gagal dipasang: " + safeMessage(renderFailure, "renderer tidak tersedia."),
+                            true, latestConnectedBitrateKbps);
+                } else {
+                    publishLiveWhenProjectionReady();
+                }
             }
         } else {
             long generation = ++hostWaitGeneration;
@@ -1225,7 +1309,7 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         ModeBSceneReplacementFilter filter = reshareWaitingFilter;
         if (filter == null) {
             hostWaitActive = false;
-            publish("live", "Tampilan LIVE dilanjutkan.", true, latestConnectedBitrateKbps);
+            publishLiveWhenProjectionReady();
             showHostWaitFloatingControl();
             return;
         }
@@ -1237,8 +1321,15 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
             reshareWaitingView = null;
             hostWaitActive = false;
             showHostWaitFloatingControl();
-            updateStreamingNotification("LIVE · siaran aktif");
-            publish("live", "Tampilan LIVE dilanjutkan.", true, latestConnectedBitrateKbps);
+            if (ModeBStreamReadinessPolicy.canPublishLive(
+                    connectionEstablished, retryPending.get(), screenCaptureLayerRequired,
+                    screenCaptureFirstFrameReady.get(), stopRequested.get())
+                    && captureEngine != ModeBCaptureEnginePolicy.Engine.NONE) {
+                updateStreamingNotification("LIVE · siaran aktif");
+                publish("live", "Tampilan LIVE dilanjutkan.", true, latestConnectedBitrateKbps);
+            } else {
+                publishLiveWhenProjectionReady();
+            }
         }));
         filter.setNextOutputFrameListener(() -> {
             if (generation != hostWaitGeneration || reshareWaiting) return;
@@ -1297,6 +1388,10 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
     }
 
     private VideoSource createVideoSource(ModeBCaptureEnginePolicy.Engine engine) {
+        if (engine == null || engine == ModeBCaptureEnginePolicy.Engine.NONE) {
+            directScreenCaptureVideoSource = null;
+            throw new IllegalStateException("Engine Tangkapan Layar Mode B tidak aktif; sesi tanpa MediaProjection ditolak.");
+        }
         if (engine != ModeBCaptureEnginePolicy.Engine.DIRECT_SCREEN_SOURCE) {
             directScreenCaptureVideoSource = null;
             return new NoVideoSource();
@@ -1322,6 +1417,10 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
                 }),
                 expectedGeneration -> MAIN.post(() -> onProjectionStopped(expectedGeneration))
         );
+        source.setCaptureDiagnostics(CAPTURE_DIAGNOSTICS);
+        if (activeCaptureDisplayWidth > 0 && activeCaptureDisplayHeight > 0) {
+            source.setInitialCaptureDimensions(activeCaptureDisplayWidth, activeCaptureDisplayHeight);
+        }
         directScreenCaptureVideoSource = source;
         return source;
     }
@@ -1418,6 +1517,7 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
             String message = "Worker render scene gagal dan tidak dapat melanjutkan siaran. Sesi dihentikan "
                     + "untuk melindungi compositor.";
             if (detail != null && !detail.trim().isEmpty()) message += " Detail: " + detail;
+            CAPTURE_DIAGNOSTICS.recordRendererFailure(message);
             endSession("error", message);
         }));
         return filter;
@@ -1474,6 +1574,7 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
             String message = "Renderer GL gagal dan tidak dapat melanjutkan siaran. Sesi dihentikan "
                     + "untuk melindungi compositor.";
             if (detail != null && !detail.trim().isEmpty()) message += " Detail: " + detail;
+            CAPTURE_DIAGNOSTICS.recordRendererFailure(message);
             endSession("error", message);
         }));
         return created;
@@ -1518,12 +1619,20 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
 
     /** Adds the MediaProjection output as a movable/resizable GL object layer. */
     private void attachScreenCaptureLayer(ModeBScreenCaptureLayerSpec spec, int width, int height) {
-        screenCaptureLayerRequired = spec != null && spec.enabled && spec.opacity > 0f;
-        if (!screenCaptureLayerRequired) {
-            captureLayerNotice = "Elemen Tangkapan Layar disembunyikan; output tidak memuat gambar layar.";
-            return;
+        if (spec == null || !spec.enabled || spec.opacity <= 0f
+                || captureEngine == ModeBCaptureEnginePolicy.Engine.NONE) {
+            throw new IllegalStateException("Elemen Tangkapan Layar Mode B wajib aktif sebelum memasang capture layer.");
         }
+        screenCaptureLayerRequired = true;
+        int captureW = activeCaptureDisplayWidth > 0 ? activeCaptureDisplayWidth : width;
+        int captureH = activeCaptureDisplayHeight > 0 ? activeCaptureDisplayHeight : height;
         if (captureEngine == ModeBCaptureEnginePolicy.Engine.DIRECT_SCREEN_SOURCE) {
+            directAspectFilterRender = new ModeBDirectAspectFilterRender();
+            ModeBScreenCaptureResizePolicy.DirectContentScale contentScale =
+                    ModeBScreenCaptureResizePolicy.resolveDirectContentScale(captureW, captureH, width, height);
+            directAspectFilterRender.setContentScale(contentScale.scaleX, contentScale.scaleY);
+            stream.getGlInterface().addFilter(directAspectFilterRender);
+            nextFilterPosition++;
             captureLayerNotice = "Screen capture memakai direct source; overlay Studio dirender di atas layar.";
             return;
         }
@@ -1538,7 +1647,8 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         // quarter turns, Fit must use the rotated source aspect while keeping the fitted output
         // rectangle at the Studio element's own x/y/width/height. Arbitrary angles are rejected
         // because the current normalized-UV sprite cannot preserve pixel geometry on all canvases.
-        ModeBScreenCaptureGeometry.Result geometry = ModeBScreenCaptureGeometry.fit(width, height, spec);
+        ModeBScreenCaptureGeometry.Result geometry =
+                ModeBScreenCaptureGeometry.fit(width, height, spec, captureW, captureH);
         screenCaptureFilterRender.setScale(geometry.scaleXPercent, geometry.scaleYPercent);
         screenCaptureFilterRender.setPosition(geometry.positionXPercent, geometry.positionYPercent);
         screenCaptureFilterRender.setRotation(geometry.spriteRotation);
@@ -1555,6 +1665,7 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
      */
     private void createScreenCaptureVirtualDisplay(SurfaceTexture surfaceTexture, int width, int height) {
         String failureMessage = null;
+        final long expectedProjectionGeneration = projectionGeneration;
         synchronized (screenCaptureLock) {
             if (stopRequested.get() || cleanedUp.get() || mediaProjection == null) return;
             if (!screenCaptureGuard.tryBeginCreation()) return;
@@ -1562,18 +1673,21 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
                 if (screenCaptureFilterRender == null || surfaceTexture == null) {
                     throw new IllegalStateException("Surface GL untuk Tangkapan Layar belum siap.");
                 }
+                int targetW = activeCaptureDisplayWidth > 0 ? activeCaptureDisplayWidth : width;
+                int targetH = activeCaptureDisplayHeight > 0 ? activeCaptureDisplayHeight : height;
                 screenCaptureSurfaceTexture = surfaceTexture;
-                screenCaptureLayerWidth = width;
-                screenCaptureLayerHeight = height;
+                screenCaptureLayerWidth = targetW;
+                screenCaptureLayerHeight = targetH;
                 Surface surface = screenCaptureFilterRender.getSurface();
                 if (surface == null || !surface.isValid()) {
                     throw new IllegalStateException("Surface GL Tangkapan Layar tidak valid.");
                 }
-                surfaceTexture.setDefaultBufferSize(width, height);
+                surfaceTexture.setDefaultBufferSize(targetW, targetH);
                 screenCaptureFirstFrameReady.set(false);
-                final long expectedProjectionGeneration = projectionGeneration;
                 surfaceTexture.setOnFrameAvailableListener(frameSource -> {
                     if (expectedProjectionGeneration != projectionGeneration || stopRequested.get()) return;
+                    CAPTURE_DIAGNOSTICS.recordSurfaceFrameArrived(
+                            expectedProjectionGeneration, System.currentTimeMillis(), false);
                     if (screenCaptureFirstFrameReady.compareAndSet(false, true)) {
                         MAIN.removeCallbacks(screenCaptureReadyTimeout);
                         if (reshareInProgress) finishReshareAfterFirstFrame();
@@ -1583,8 +1697,8 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
                 int densityDpi = getResources().getDisplayMetrics().densityDpi;
                 screenCaptureVirtualDisplay = mediaProjection.createVirtualDisplay(
                         "SYNTXRR_Mode_B_Compositor",
-                        width,
-                        height,
+                        targetW,
+                        targetH,
                         densityDpi,
                         DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                         surface,
@@ -1598,7 +1712,9 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
                 if (screenCaptureVirtualDisplay == null) {
                     throw new IllegalStateException("Android gagal membuat VirtualDisplay untuk layer Tangkapan Layar.");
                 }
+                CAPTURE_DIAGNOSTICS.recordVirtualDisplayCreated(expectedProjectionGeneration, targetW, targetH);
             } catch (RuntimeException exception) {
+                CAPTURE_DIAGNOSTICS.recordVirtualDisplayFailed(expectedProjectionGeneration, exception.getMessage());
                 failureMessage = "Gagal menghubungkan MediaProjection ke compositor: "
                         + safeMessage(exception, "periksa izin berbagi layar Android.");
             }
@@ -1608,6 +1724,143 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         }
         // Do not publish LIVE here. The first real projection buffer callback is the
         // readiness boundary and will cancel the timeout after SurfaceTexture receives it.
+    }
+
+    private void handleCapturedContentResize(long expectedGeneration, int rawWidth, int rawHeight) {
+        if (expectedGeneration != projectionGeneration || stopRequested.get()
+                || cleanedUp.get() || mediaProjection == null || stream == null) return;
+        if (rawWidth <= 0 || rawHeight <= 0 || streamOutputWidth <= 0 || streamOutputHeight <= 0) return;
+        if (rawWidth == lastReportedCaptureRawWidth && rawHeight == lastReportedCaptureRawHeight) return;
+
+        try {
+            ModeBScreenCaptureResizePolicy.Dimensions targetDims =
+                    ModeBScreenCaptureResizePolicy.resolveVirtualDisplaySize(
+                            rawWidth, rawHeight, streamOutputWidth, streamOutputHeight);
+            lastReportedCaptureRawWidth = rawWidth;
+            lastReportedCaptureRawHeight = rawHeight;
+
+            if (captureEngine == ModeBCaptureEnginePolicy.Engine.DIRECT_SCREEN_SOURCE) {
+                if (directScreenCaptureVideoSource != null) {
+                    directScreenCaptureVideoSource.updateCaptureDimensions(
+                            targetDims.width, targetDims.height, expectedGeneration);
+                }
+                if (directAspectFilterRender != null) {
+                    ModeBScreenCaptureResizePolicy.DirectContentScale scale =
+                            ModeBScreenCaptureResizePolicy.resolveDirectContentScale(
+                                    targetDims.width, targetDims.height, streamOutputWidth, streamOutputHeight);
+                    directAspectFilterRender.setContentScale(scale.scaleX, scale.scaleY);
+                }
+                activeCaptureDisplayWidth = targetDims.width;
+                activeCaptureDisplayHeight = targetDims.height;
+                CAPTURE_DIAGNOSTICS.recordCapturedResize(
+                        expectedGeneration, targetDims.width, targetDims.height, true);
+            } else if (captureEngine == ModeBCaptureEnginePolicy.Engine.COMPATIBILITY_OBJECT_LAYER) {
+                synchronized (screenCaptureLock) {
+                    if (stopRequested.get() || cleanedUp.get() || expectedGeneration != projectionGeneration) return;
+                    if (screenCaptureVirtualDisplay != null && screenCaptureSurfaceTexture != null) {
+                        screenCaptureLayerWidth = targetDims.width;
+                        screenCaptureLayerHeight = targetDims.height;
+                        screenCaptureSurfaceTexture.setDefaultBufferSize(targetDims.width, targetDims.height);
+                        screenCaptureVirtualDisplay.resize(
+                                targetDims.width, targetDims.height, getResources().getDisplayMetrics().densityDpi);
+                        if (screenCaptureFilterRender != null && activeCaptureSpec != null) {
+                            ModeBScreenCaptureGeometry.Result geometry = ModeBScreenCaptureGeometry.fit(
+                                    streamOutputWidth, streamOutputHeight, activeCaptureSpec,
+                                    targetDims.width, targetDims.height);
+                            screenCaptureFilterRender.setScale(geometry.scaleXPercent, geometry.scaleYPercent);
+                            screenCaptureFilterRender.setPosition(geometry.positionXPercent, geometry.positionYPercent);
+                            screenCaptureFilterRender.setRotation(geometry.spriteRotation);
+                        }
+                        activeCaptureDisplayWidth = targetDims.width;
+                        activeCaptureDisplayHeight = targetDims.height;
+                        CAPTURE_DIAGNOSTICS.recordCapturedResize(
+                                expectedGeneration, targetDims.width, targetDims.height, true);
+                    }
+                }
+            }
+        } catch (RuntimeException resizeFailure) {
+            CAPTURE_DIAGNOSTICS.recordRendererFailure(
+                    "Penyesuaian ukuran Tangkapan Layar gagal: " + safeMessage(resizeFailure, "gagal resize VirtualDisplay."));
+        }
+    }
+
+    private int[] resolveCurrentCaptureDisplayDimensions() {
+        DisplayManager displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        Display defaultDisplay = displayManager == null ? null : displayManager.getDisplay(Display.DEFAULT_DISPLAY);
+        if (defaultDisplay != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    Context displayContext = createDisplayContext(defaultDisplay);
+                    WindowManager windowManager = displayContext.getSystemService(WindowManager.class);
+                    if (windowManager != null) {
+                        Rect bounds = windowManager.getMaximumWindowMetrics().getBounds();
+                        if (bounds.width() > 0 && bounds.height() > 0) {
+                            return new int[] { bounds.width(), bounds.height() };
+                        }
+                    }
+                } catch (RuntimeException ignored) { }
+            }
+            try {
+                Point size = new Point();
+                @SuppressWarnings("deprecation")
+                Display legacyDisplay = defaultDisplay;
+                legacyDisplay.getRealSize(size);
+                if (size.x > 0 && size.y > 0) {
+                    return new int[] { size.x, size.y };
+                }
+            } catch (RuntimeException ignored) { }
+        }
+        android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
+        if (metrics != null && metrics.widthPixels > 0 && metrics.heightPixels > 0) {
+            return new int[] { metrics.widthPixels, metrics.heightPixels };
+        }
+        return new int[] {
+                streamOutputWidth > 0 ? streamOutputWidth : 1280,
+                streamOutputHeight > 0 ? streamOutputHeight : 720
+        };
+    }
+
+    private void registerCaptureDisplayListenerIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 34) return;
+        unregisterCaptureDisplayListener();
+        DisplayManager displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        if (displayManager == null) return;
+        final long listenerGeneration = projectionGeneration;
+        captureDisplayListener = new DisplayManager.DisplayListener() {
+            @Override public void onDisplayAdded(int displayId) { }
+            @Override public void onDisplayRemoved(int displayId) { }
+            @Override public void onDisplayChanged(int displayId) {
+                if (displayId != Display.DEFAULT_DISPLAY) return;
+                MAIN.post(() -> {
+                    if (listenerGeneration != projectionGeneration || stopRequested.get()
+                            || cleanedUp.get() || reshareWaiting || reshareInProgress) return;
+                    int[] dims = resolveCurrentCaptureDisplayDimensions();
+                    handleCapturedContentResize(listenerGeneration, dims[0], dims[1]);
+                });
+            }
+        };
+        displayManager.registerDisplayListener(captureDisplayListener, MAIN);
+    }
+
+    private void unregisterCaptureDisplayListener() {
+        DisplayManager.DisplayListener listener = captureDisplayListener;
+        captureDisplayListener = null;
+        if (listener == null) return;
+        DisplayManager displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        if (displayManager != null) {
+            try { displayManager.unregisterDisplayListener(listener); } catch (RuntimeException ignored) { }
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (Build.VERSION.SDK_INT < 34 && mediaProjection != null
+                && !stopRequested.get() && !cleanedUp.get() && !reshareWaiting && !reshareInProgress) {
+            final long currentGeneration = projectionGeneration;
+            int[] dims = resolveCurrentCaptureDisplayDimensions();
+            handleCapturedContentResize(currentGeneration, dims[0], dims[1]);
+        }
     }
 
     /** Adds the aggregate Studio overlay as one stable GL filter slot. */
@@ -2342,11 +2595,18 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
                 return;
             case LIVE:
             default:
-                if (screensaverPolicy.enabled) showHostWaitFloatingControl();
-                else hideReshareFloatingControlInternal();
-                updateStreamingNotification("LIVE · siaran aktif");
-                publish("live", changeLabel
-                        + " tanpa menghentikan koneksi RTMP atau sesi MediaProjection.", true, getLastBitrateKbps());
+                if (ModeBStreamReadinessPolicy.canPublishLive(
+                        connectionEstablished, retryPending.get(), screenCaptureLayerRequired,
+                        screenCaptureFirstFrameReady.get(), stopRequested.get())
+                        && captureEngine != ModeBCaptureEnginePolicy.Engine.NONE) {
+                    if (screensaverPolicy.enabled) showHostWaitFloatingControl();
+                    else hideReshareFloatingControlInternal();
+                    updateStreamingNotification("LIVE · siaran aktif");
+                    publish("live", changeLabel
+                            + " tanpa menghentikan koneksi RTMP atau sesi MediaProjection.", true, getLastBitrateKbps());
+                } else {
+                    publishLiveWhenProjectionReady();
+                }
         }
     }
 
@@ -2507,8 +2767,15 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         screenCaptureFilterRender = null;
         screenCaptureVirtualDisplay = null;
         directScreenCaptureVideoSource = null;
+        directAspectFilterRender = null;
+        lastReportedCaptureRawWidth = 0;
+        lastReportedCaptureRawHeight = 0;
+        activeCaptureDisplayWidth = 0;
+        activeCaptureDisplayHeight = 0;
+        unregisterCaptureDisplayListener();
         captureEngine = ModeBCaptureEnginePolicy.Engine.NONE;
         activeCaptureSpec = null;
+        CAPTURE_DIAGNOSTICS.reset();
         activeBackgroundAssetId = "";
         activeSceneAssetNamespace = "";
         activeBackgroundAssetNamespace = "";
@@ -2598,6 +2865,8 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         stopStreamHealthMonitor();
         MAIN.removeCallbacks(screenCaptureReadyTimeout);
         MAIN.removeCallbacks(reshareFrameTimeout);
+        unregisterCaptureDisplayListener();
+        directAspectFilterRender = null;
         cancelHostWaitAnimator();
         hostWaitActive = false;
         if (sceneReplacementTimeout != null) MAIN.removeCallbacks(sceneReplacementTimeout);

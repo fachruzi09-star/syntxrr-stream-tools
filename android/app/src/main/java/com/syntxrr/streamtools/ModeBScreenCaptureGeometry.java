@@ -42,8 +42,13 @@ final class ModeBScreenCaptureGeometry {
     private ModeBScreenCaptureGeometry() { }
 
     static Result fit(int canvasWidth, int canvasHeight, ModeBScreenCaptureLayerSpec spec) {
-        if (canvasWidth <= 0 || canvasHeight <= 0 || spec == null) {
-            throw new IllegalArgumentException("Ukuran canvas dan spesifikasi Tangkapan Layar harus valid.");
+        return fit(canvasWidth, canvasHeight, spec, canvasWidth, canvasHeight);
+    }
+
+    static Result fit(int canvasWidth, int canvasHeight, ModeBScreenCaptureLayerSpec spec,
+                      int sourceWidth, int sourceHeight) {
+        if (canvasWidth <= 0 || canvasHeight <= 0 || sourceWidth <= 0 || sourceHeight <= 0 || spec == null) {
+            throw new IllegalArgumentException("Ukuran canvas, sumber capture, dan spesifikasi Tangkapan Layar harus valid.");
         }
         if (!spec.enabled || spec.opacity <= 0f) {
             throw new IllegalArgumentException("Layer Tangkapan Layar tidak aktif.");
@@ -54,8 +59,8 @@ final class ModeBScreenCaptureGeometry {
         float boxLeft = canvasWidth * spec.x / 100f;
         float boxTop = canvasHeight * spec.y / 100f;
         float sourceAspect = (spec.rotation == 90 || spec.rotation == 270)
-                ? canvasHeight / (float) canvasWidth
-                : canvasWidth / (float) canvasHeight;
+                ? sourceHeight / (float) sourceWidth
+                : sourceWidth / (float) sourceHeight;
         float targetAspect = boxWidth / Math.max(1f, boxHeight);
 
         float fittedWidth = boxWidth;

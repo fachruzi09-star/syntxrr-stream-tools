@@ -831,9 +831,53 @@ async function runTests(): Promise<void> {
       resolveAssets: async () => [],
     });
 
-    assertEqual(goLiveHiddenRes.snapshot.status, 'starting', 'Go Live with grouped preset enters starting cleanly');
+    assertEqual(goLiveHiddenRes.snapshot.status, 'error', 'Go Live with screen_capture inside hidden Group fails closed');
+    assertEqual(goLiveHiddenRes.snapshot.canStartNewSession, false, 'failed Go Live reports canStartNewSession=false');
+    assert(
+      !calls.some((c) => c.method === 'startStream'),
+      'Go Live never invokes native startStream when screen_capture is inside a hidden Group',
+    );
+
+    // Companion check: when screen_capture is visible, hidden Group & Supergroup still exclude child overlays cleanly
+    const overlayOnlyHiddenGroup = {
+      ...groupScreenAndHidden,
+      elementIds: ['el_text_hidden_group'],
+    };
+    const visibleScreenPreset = createPreset({
+      id: 'preset_grouped_hidden_overlays_only',
+      elements: groupedElements,
+      groups: [overlayOnlyHiddenGroup, groupSuperChild, groupLockedVisible],
+      superGroups: [superHidden],
+    });
+    nativeStatus = {
+      status: 'idle',
+      message: 'Ready',
+      isStreaming: false,
+      bitrateKbps: 0,
+      canStartNewSession: true,
+    };
+    calls.length = 0;
+
+    const goLiveVisibleScreenRes = await prepareAndStartModeBStream({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        operatingMode: 'MODE_B_STREAMING_ENCODER',
+        rtmpServer: 'rtmp://live.twitch.tv/app',
+        streamKey: 'valid_user_stream_key',
+      },
+      elements: groupedElements,
+      activePreset: visibleScreenPreset,
+      notificationAdapter: {
+        isNativeAndroid: () => true,
+        checkNotificationPermission: async () => ({ granted: true }),
+        requestNotificationPermission: async () => ({ granted: true }),
+      },
+      resolveAssets: async () => [],
+    });
+
+    assertEqual(goLiveVisibleScreenRes.snapshot.status, 'starting', 'Go Live with visible screen_capture and hidden overlay groups enters starting');
     const goLiveStartCall = calls.find((c) => c.method === 'startStream');
-    assert(Boolean(goLiveStartCall), 'Go Live invokes native startStream for grouped preset');
+    assert(Boolean(goLiveStartCall), 'Go Live invokes native startStream when screen_capture is visible');
     const goLiveArgs = goLiveStartCall!.args as {
       overlayElements: Array<{ id: string; x: number; y: number }>;
       screenCaptureLayer: { enabled: boolean; grouped: boolean; x: number; y: number; width: number; height: number };
@@ -843,8 +887,8 @@ async function runTests(): Promise<void> {
     assert(!goLiveOverlayIds.includes('el_text_super_hidden'), 'Supergroup visible:false excludes child group overlay from Go Live output');
     assert(goLiveOverlayIds.includes('el_text_locked_group'), 'Group locked:true keeps visible child overlay in Go Live output');
     assert(goLiveOverlayIds.includes('el_loose_visible'), 'Non-group visible overlay remains in Go Live output');
-    assertEqual(goLiveArgs.screenCaptureLayer.enabled, false, 'screen_capture in hidden Group disables screenCaptureLayer on Go Live');
-    assertEqual(goLiveArgs.screenCaptureLayer.grouped, true, 'screen_capture in Group sets screenCaptureLayer.grouped=true even when hidden');
+    assertEqual(goLiveArgs.screenCaptureLayer.enabled, true, 'visible screenCaptureLayer remains enabled on Go Live');
+    assertEqual(goLiveArgs.screenCaptureLayer.grouped, false, 'ungrouped screen_capture sets grouped=false');
 
     // Group transform updates screen_capture & overlay coordinates in Go Live, and ungrouped screen_capture sets grouped=false
     const visibleScreenGroup = {

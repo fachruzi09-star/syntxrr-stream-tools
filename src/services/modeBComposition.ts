@@ -70,9 +70,9 @@ export function isVisibleModeBScreenCaptureElement(
     element &&
       element.type === 'screen_capture' &&
       element.visible !== false &&
-      (typeof element.width !== 'number' || element.width > 0) &&
-      (typeof element.height !== 'number' || element.height > 0) &&
-      (typeof element.opacity !== 'number' || element.opacity > 0),
+      (typeof element.width !== 'number' || (Number.isFinite(element.width) && element.width > 0)) &&
+      (typeof element.height !== 'number' || (Number.isFinite(element.height) && element.height > 0)) &&
+      (typeof element.opacity !== 'number' || (Number.isFinite(element.opacity) && element.opacity > 0)),
   );
 }
 
@@ -107,18 +107,9 @@ export function createModeBScreenCaptureLayer(
     throw new Error('Mode B hanya mendukung satu elemen Tangkapan Layar aktif per sesi MediaProjection.');
   }
   if (captures.length > 0 && visible.length === 0) {
-    return {
-      enabled: false,
-      x: 0,
-      y: 0,
-      width: 100,
-      height: 100,
-      rotation: 0,
-      opacity: 0,
-      layer: Number.MAX_SAFE_INTEGER,
-      cropMode: 'fit',
-      grouped,
-    };
+    throw new Error(
+      'Elemen Tangkapan Layar Mode B tidak aktif (disembunyikan, ukuran nol, atau opasitas nol). Aktifkan Tangkapan Layar pada Studio sebelum memulai atau mengganti scene LIVE Mode B.',
+    );
   }
   if (visible.length === 0) {
     return {
@@ -138,6 +129,24 @@ export function createModeBScreenCaptureLayer(
   const capture = visible[0];
   const finite = (value: unknown, fallback: number) =>
     typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+  const requireBoundedNumber = (
+    value: unknown,
+    fallback: number,
+    min: number,
+    max: number,
+    inclusiveMin: boolean,
+    label: string,
+  ): number => {
+    if (value === undefined) return fallback;
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      throw new Error(`Nilai ${label} Tangkapan Layar Mode B tidak valid.`);
+    }
+    const minOk = inclusiveMin ? value >= min : value > min;
+    if (!minOk || value > max || (max === 100 && !inclusiveMin && value <= 0)) {
+      throw new Error(`Nilai ${label} Tangkapan Layar Mode B berada di luar batas yang didukung.`);
+    }
+    return value;
+  };
   const layer = finite(capture.layer, 0);
   const laterOverlayConflict = source.some(
     (element) =>
@@ -157,19 +166,28 @@ export function createModeBScreenCaptureLayer(
     throw new Error('Mode B saat ini mendukung Crop Mode “Fit” untuk layer Tangkapan Layar.');
   }
 
+  if (capture.rotation !== undefined && (typeof capture.rotation !== 'number' || !Number.isFinite(capture.rotation))) {
+    throw new Error('Rotasi Tangkapan Layar Mode B tidak valid.');
+  }
   const rotation = ((Math.round(finite(capture.rotation, 0)) % 360) + 360) % 360;
   if (![0, 90, 180, 270].includes(rotation)) {
     throw new Error('Rotasi Tangkapan Layar Mode B saat ini hanya mendukung 0°, 90°, 180°, atau 270°.');
   }
 
+  const x = requireBoundedNumber(capture.x, 0, 0, 99.99, true, 'posisi X');
+  const y = requireBoundedNumber(capture.y, 0, 0, 99.99, true, 'posisi Y');
+  const width = requireBoundedNumber(capture.width, 100, 0, 100, false, 'lebar');
+  const height = requireBoundedNumber(capture.height, 100, 0, 100, false, 'tinggi');
+  const opacity = requireBoundedNumber(capture.opacity, 100, 0, 100, false, 'opasitas');
+
   return {
     enabled: true,
-    x: Math.max(0, Math.min(100, finite(capture.x, 0))),
-    y: Math.max(0, Math.min(100, finite(capture.y, 0))),
-    width: Math.max(1, Math.min(100, finite(capture.width, 100))),
-    height: Math.max(1, Math.min(100, finite(capture.height, 100))),
+    x,
+    y,
+    width,
+    height,
     rotation,
-    opacity: Math.max(0, Math.min(100, finite(capture.opacity, 100))),
+    opacity,
     layer,
     cropMode: 'fit',
     grouped,

@@ -636,6 +636,7 @@ export async function prepareAndStartModeBStream(
             : 'Gagal menyiapkan aset dan konfigurasi siaran Mode B.',
         isStreaming: false,
         bitrateKbps: 0,
+        canStartNewSession: false,
       },
     };
   }
