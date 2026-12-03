@@ -2420,9 +2420,11 @@ async function runBatch3bReplayAndIsolationTests(): Promise<void> {
             t.staleIpcBacklog === true &&
             t.commandsAllowed === true &&
             t.ttsAllowed === false &&
-            t.outcome === 'dispatched_to_bus'
+            t.outcome === 'dispatched_to_bus' &&
+            t.lastSuccessfulStage === 'dispatched_to_bus' &&
+            t.dispatchedToBusOnly === true
         ),
-        'Case 17: getCommandDiagnostics() records staleIpcBacklog + commandsAllowed=true trace'
+        'Case 17: getCommandDiagnostics() records staleIpcBacklog + commandsAllowed=true + bus dispatch stage trace'
       );
     } finally {
       unsubNormal();

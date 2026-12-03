@@ -1023,6 +1023,8 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
                           {track.licenseType ? ` · ${track.licenseType}` : ''}
                           {track.playable
                             ? ' · Full-Length Playable'
+                            : track.canonicalStatus === 'requires_rights_review'
+                            ? ' · Perlu Tinjauan Hak Siar'
                             : track.canonicalStatus === 'rejected_by_policy'
                             ? track.rejectionCategory === 'duration_too_short'
                               ? ' · Ditolak Durasi (<45d)'

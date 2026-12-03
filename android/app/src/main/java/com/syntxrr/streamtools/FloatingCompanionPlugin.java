@@ -248,11 +248,42 @@ public class FloatingCompanionPlugin extends Plugin {
                     JSONObject ownedEvent = obtainLiveRuntime().stampLiveEvent(sequencedEvent);
                     FloatingCompanionPlugin plugin = getActivePlugin();
                     if (plugin == null) {
+                        if (isChatCommandEvent(sequencedEvent)) {
+                            obtainLiveRuntime().getRuntime().recordCommandBufferedNativeOnly(
+                                    sequencedEvent.optLong("nativeSessionId", sEventBuffer.getCurrentSessionId()),
+                                    sequencedEvent.optLong("nativeSequence", 0L),
+                                    "webview-plugin-detached"
+                            );
+                        }
                         return;
                     }
                     plugin.enqueueTikTokEventForBatch(ownedEvent);
                 }
             };
+
+    private static boolean isChatCommandEvent(@Nullable JSONObject eventJson) {
+        if (eventJson == null) {
+            return false;
+        }
+        if (!"WebcastChatMessage".equals(eventJson.optString("method", ""))) {
+            return false;
+        }
+        String[] candidates = {
+                eventJson.optString("content", ""),
+                eventJson.optString("comment", ""),
+                eventJson.optString("message", ""),
+                eventJson.optString("detail", "")
+        };
+        for (String text : candidates) {
+            if (text != null) {
+                String trimmed = text.trim();
+                if (!trimmed.isEmpty()) {
+                    return trimmed.startsWith("!");
+                }
+            }
+        }
+        return false;
+    }
 
     @Nullable
     private static FloatingCompanionPlugin getActivePlugin() {
@@ -1361,8 +1392,16 @@ public class FloatingCompanionPlugin extends Plugin {
         }
 
         // 3. Fallback terakhir jika seluruh antrean berisi chat/gift: evict event tertua.
-        if (mPendingEventQueue.pollFirst() != null) {
+        JSONObject evicted = mPendingEventQueue.pollFirst();
+        if (evicted != null) {
             mDroppedPendingCount++;
+            if (isChatCommandEvent(evicted)) {
+                obtainLiveRuntime().getRuntime().recordCommandDispatchFailed(
+                        evicted.optLong("nativeSessionId", sEventBuffer.getCurrentSessionId()),
+                        evicted.optLong("nativeSequence", 0L),
+                        "batch-queue-evicted"
+                );
+            }
         }
     }
 
@@ -1388,13 +1427,14 @@ public class FloatingCompanionPlugin extends Plugin {
             batchEpoch = mBatchSessionEpoch;
         }
 
-        if (mBatchEpochGate.getCurrentEpoch() != batchEpoch) {
-            return;
-        }
-
         long firstSeq = drained.get(0).optLong("nativeSequence", 0L);
         long lastSeq = drained.get(drained.size() - 1).optLong("nativeSequence", firstSeq);
         long sessionId = drained.get(0).optLong("nativeSessionId", sEventBuffer.getCurrentSessionId());
+
+        if (mBatchEpochGate.getCurrentEpoch() != batchEpoch) {
+            recordDrainedCommandDispatchOutcome(drained, sessionId, false, false, false, true);
+            return;
+        }
 
         JSONArray eventsArray = new JSONArray();
         for (JSONObject evt : drained) {
@@ -1413,14 +1453,17 @@ public class FloatingCompanionPlugin extends Plugin {
         }
 
         final boolean[] emitted = { false };
+        final boolean[] hadBridge = { false };
         boolean executed = mBatchEpochGate.runIfCurrent(batchEpoch, new Runnable() {
             @Override
             public void run() {
                 if (getBridge() != null) {
+                    hadBridge[0] = true;
                     emitted[0] = tryEmitToJs("tiktokLiveEventBatch", toJsObject(rawBatch));
                 }
             }
         });
+        recordDrainedCommandDispatchOutcome(drained, sessionId, executed, hadBridge[0], emitted[0], false);
         if (executed && !emitted[0]) {
             synchronized (mBatchLock) {
                 if (mBatchSessionEpoch == batchEpoch) {
@@ -1431,14 +1474,60 @@ public class FloatingCompanionPlugin extends Plugin {
         }
     }
 
+    private static void recordDrainedCommandDispatchOutcome(
+            @NonNull List<JSONObject> drained,
+            long fallbackSessionId,
+            boolean executed,
+            boolean hadBridge,
+            boolean emitted,
+            boolean supersededBeforeGate
+    ) {
+        NativeLiveRuntime runtime = obtainLiveRuntime().getRuntime();
+        for (JSONObject evt : drained) {
+            if (!isChatCommandEvent(evt)) {
+                continue;
+            }
+            long cmdSessionId = evt.optLong("nativeSessionId", fallbackSessionId);
+            long cmdSeq = evt.optLong("nativeSequence", 0L);
+            if (supersededBeforeGate || !executed) {
+                runtime.recordCommandBufferedNativeOnly(cmdSessionId, cmdSeq, "batch-epoch-superseded");
+            } else if (emitted) {
+                runtime.recordCommandDispatchedToJs(cmdSessionId, cmdSeq, "js-batch-emitted");
+            } else {
+                runtime.recordCommandDispatchFailed(
+                        cmdSessionId,
+                        cmdSeq,
+                        hadBridge ? "js-batch-emit-failed" : "webview-bridge-null"
+                );
+            }
+        }
+    }
+
     private void clearPendingTikTokEventBatch() {
+        List<JSONObject> clearedCommands = new ArrayList<>();
         synchronized (mBatchLock) {
             mBatchSessionEpoch = mBatchEpochGate.advanceEpoch();
+            for (JSONObject pending : mPendingEventQueue) {
+                if (isChatCommandEvent(pending)) {
+                    clearedCommands.add(pending);
+                }
+            }
             mPendingEventQueue.clear();
             mDroppedPendingCount = 0;
             mCoalescedViewerCount = 0;
             mBatchFlushScheduled = false;
             mBatchImmediateFlushScheduled = false;
+        }
+        if (!clearedCommands.isEmpty()) {
+            NativeLiveRuntime runtime = obtainLiveRuntime().getRuntime();
+            long fallbackSession = sEventBuffer.getCurrentSessionId();
+            for (JSONObject evt : clearedCommands) {
+                runtime.recordCommandDispatchFailed(
+                        evt.optLong("nativeSessionId", fallbackSession),
+                        evt.optLong("nativeSequence", 0L),
+                        "batch-queue-cleared"
+                );
+            }
         }
         mMainHandler.removeCallbacks(mFlushTikTokBatchRunnable);
     }

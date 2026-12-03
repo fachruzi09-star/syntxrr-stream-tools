@@ -14,6 +14,7 @@ import {
   MIN_FULL_LENGTH_DURATION_SEC,
   classifyAudiusCommercialCcLicense,
   classifyCommercialCcLicenseUrl,
+  hasNonEmptyStreamConditions,
   isCommercialClearedLicenseUrl,
   parseArchiveDurationSeconds,
 } from '../musicCatalogProviders';
@@ -4494,24 +4495,135 @@ async function runTests(): Promise<void> {
       const ttDiagnostics = bgConnector.getCommandDiagnostics();
       const srDiagnostics = bgEngine.getCommandDiagnostics();
       assert(
-        ttDiagnostics.some((d) => d.msgId === 'bg_sr_2' && d.staleIpcBacklog === true && d.commandsAllowed === true),
-        '19e1: TikTokLiveConnector diagnostics captured background command with staleIpcBacklog & commandsAllowed=true'
+        ttDiagnostics.some(
+          (d) =>
+            d.msgId === 'bg_sr_2' &&
+            d.staleIpcBacklog === true &&
+            d.commandsAllowed === true &&
+            d.lastSuccessfulStage === 'dispatched_to_bus' &&
+            d.dispatchedToBusOnly === true
+        ),
+        '19e1: TikTokLiveConnector diagnostics captured background command with staleIpcBacklog, commandsAllowed=true, and bus-dispatch stage'
       );
       assert(
-        ttDiagnostics.some((d) => d.msgId === 'host_next_5' && d.outcome === 'dropped_duplicate_sequence'),
-        '19e2: TikTokLiveConnector diagnostics captured duplicate sequence block'
+        ttDiagnostics.some(
+          (d) =>
+            d.msgId === 'host_next_5' &&
+            d.outcome === 'dropped_duplicate_sequence' &&
+            d.lastSuccessfulStage === 'dropped_before_bus' &&
+            d.dispatchedToBusOnly === false
+        ),
+        '19e2: TikTokLiveConnector diagnostics captured duplicate sequence block at dropped_before_bus'
       );
       assert(
-        srDiagnostics.some((d) => d.command === '!sr' && d.status === 'queued' && d.resolvedProvider === 'audius'),
-        '19e3: SongRequestEngine diagnostics recorded !sr -> queued on audius'
+        srDiagnostics.some(
+          (d) =>
+            d.command === '!sr' &&
+            d.status === 'queued' &&
+            d.lastSuccessfulStage === 'queued' &&
+            d.resolvedProvider === 'audius'
+        ),
+        '19e3: SongRequestEngine diagnostics recorded !sr -> lastSuccessfulStage=queued on audius'
       );
       assert(
-        srDiagnostics.some((d) => d.command === '!next' && d.status === 'blocked' && d.reason === 'unauthorized_host'),
-        '19e4: SongRequestEngine diagnostics recorded unauthorized_host block for spoofed !next'
+        srDiagnostics.some(
+          (d) =>
+            d.command === '!next' &&
+            d.status === 'blocked' &&
+            d.reason === 'unauthorized_host' &&
+            d.lastSuccessfulStage === 'command_parsed'
+        ),
+        '19e4: SongRequestEngine diagnostics recorded unauthorized_host block at command_parsed'
       );
       assert(
-        srDiagnostics.some((d) => d.status === 'blocked' && d.reason === 'watermark'),
-        '19e5: SongRequestEngine diagnostics recorded pre-session watermark block'
+        srDiagnostics.some(
+          (d) =>
+            d.command === '!next' &&
+            d.status === 'completed' &&
+            d.lastSuccessfulStage === 'playback_started' &&
+            d.resolvedTrackTitle === 'Background Song Beta'
+        ),
+        '19e4b: verified host !next advances to playback_started stage cleanly'
+      );
+      assert(
+        srDiagnostics.some(
+          (d) =>
+            d.status === 'blocked' &&
+            d.reason === 'watermark' &&
+            d.lastSuccessfulStage === 'received_on_bus'
+        ),
+        '19e5: SongRequestEngine diagnostics recorded pre-session watermark block at received_on_bus'
+      );
+
+      // 19f: When WebView was truly inactive/destroyed and native buffered event only reaches JS via replay,
+      // replay isolation blocks execution and diagnostics NEVER claim command processing succeeded.
+      const replayOnlyChat: NativeTikTokRawEventPayload = {
+        method: 'WebcastChatMessage',
+        msgId: 'dead_webview_replay_7',
+        userId: 'viewer_replay_7',
+        username: 'replay_viewer',
+        content: '!play Foreground Song Alpha',
+        createTime: Date.now() - 100,
+        nativeSessionId: 901,
+        nativeSequence: 7,
+        nativeDeliveryMode: 'replay',
+        nativeSideEffectApplied: false,
+      };
+      // Simulate replay payload routed cleanly via replay delivery without pretending live command execution
+      streamEventBus.emit({
+        id: 'dead_webview_replay_7_bus',
+        type: 'chat',
+        username: 'replay_viewer',
+        detail: '!play Foreground Song Alpha',
+        timestamp: Date.now() - 100,
+        nativeDeliveryMode: 'replay',
+        commandsAllowed: false,
+        sideEffectsAllowed: false,
+        displayOnly: true,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assertEqual(
+        bgEngine.getCommandDiagnostics().some(
+          (d) =>
+            d.eventId === 'dead_webview_replay_7_bus' &&
+            d.status === 'blocked' &&
+            d.reason === 'replay' &&
+            d.lastSuccessfulStage === 'received_on_bus'
+        ),
+        true,
+        '19f1: dead-WebView replay command blocked at received_on_bus without claiming execution'
+      );
+      assertEqual(
+        replayOnlyChat.nativeDeliveryMode,
+        'replay',
+        '19f2: replay payload remains explicitly marked replay'
+      );
+
+      // 19g: Live command whose query returns no tracks stops at policy_validated (never claims catalog_resolved)
+      nativeRawCb!({
+        method: 'WebcastChatMessage',
+        msgId: 'missing_track_8',
+        userId: 'viewer_miss_8',
+        username: 'miss_viewer',
+        content: '!play Lagu Tidak Ada XYZ 9999',
+        createTime: Date.now(),
+        nativeSessionId: 901,
+        nativeSequence: 8,
+        nativeDeliveryMode: 'live',
+        nativeSideEffectApplied: false,
+        nativeReceivedAtMs: Date.now(),
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assertEqual(
+        bgEngine.getCommandDiagnostics().some(
+          (d) =>
+            d.query === 'Lagu Tidak Ada XYZ 9999' &&
+            d.status === 'failed' &&
+            d.reason === 'not_found' &&
+            d.lastSuccessfulStage === 'policy_validated'
+        ),
+        true,
+        '19g: unresolved live !play records failed/not_found with lastSuccessfulStage=policy_validated'
       );
     } finally {
       await bgConnector.destroy();
@@ -4522,16 +4634,24 @@ async function runTests(): Promise<void> {
     // 20. Track B: Audius Official API v1 & OML Licensing Matrix + Rejection Categories
     // =========================================================================
     const omlClass = classifyAudiusCommercialCcLicense({ license: 'Open Music License' });
-    assertEqual(omlClass.cleared, false, '20a: Audius OML is not commercially cleared');
+    assertEqual(omlClass.cleared, false, '20a: Audius OML is not auto-cleared for third-party TikTok LIVE rebroadcast');
+    assertEqual(omlClass.requiresRightsReview, true, '20a2: OML sets requiresRightsReview=true');
     assertEqual(omlClass.classification, 'oml', '20b: OML classified explicitly as oml');
     assert(
-      omlClass.reasonSummary.includes('Open Music License') && omlClass.reasonSummary.includes('non-komersial'),
-      '20c: OML explanation accurately cites personal/non-commercial API streaming limitation'
+      omlClass.reasonSummary.includes('Open Music License') &&
+        omlClass.reasonSummary.includes('Listener') &&
+        omlClass.reasonSummary.includes('Music Player') &&
+        !omlClass.reasonSummary.toLowerCase().includes('personal/non-komersial'),
+      '20c: OML explanation accurately distinguishes Listener vs Music Player rights and never claims personal/non-komersial'
     );
 
     const arrClass = classifyAudiusCommercialCcLicense({ license: 'All Rights Reserved', creative_commons: null });
     assertEqual(arrClass.cleared, false, '20d: All Rights Reserved rejected');
+    assertEqual(arrClass.requiresRightsReview, false, '20d1: All Rights Reserved is hard rejection, not rights review');
     assertEqual(arrClass.classification, 'all_rights_reserved', '20d2: All Rights Reserved classified explicitly');
+
+    const ccStringCc0 = classifyAudiusCommercialCcLicense({ creative_commons: 'CC0' });
+    assertEqual(ccStringCc0.cleared, true, '20e0: Audius v1 string creative_commons="CC0" accepted');
 
     const ccStringBy = classifyAudiusCommercialCcLicense({ creative_commons: 'BY' });
     assertEqual(ccStringBy.cleared, true, '20e: Audius v1 string creative_commons="BY" accepted');
@@ -4552,7 +4672,53 @@ async function runTests(): Promise<void> {
     assertEqual(ccMissing.cleared, false, '20i: missing license metadata rejected');
     assertEqual(ccMissing.classification, 'missing_metadata', '20i2: missing metadata classified explicitly');
 
+    assertEqual(hasNonEmptyStreamConditions({}), false, '20i3: empty object {} stream_conditions is NOT gated');
+    assertEqual(hasNonEmptyStreamConditions([]), false, '20i4: empty array [] stream_conditions is NOT gated');
+    assertEqual(
+      hasNonEmptyStreamConditions({ usdc_purchase: { price: 100 } }),
+      true,
+      '20i5: non-empty object stream_conditions IS gated'
+    );
+
     const audiusCheckAdapter = new AudiusCatalogAdapter();
+    const emptyCondsCcTrack = audiusCheckAdapter.mapAudiusTrack(
+      {
+        id: 'aud_empty_conds_1',
+        title: 'Open CC Track With Empty Conditions',
+        duration: 185,
+        is_streamable: true,
+        is_delete: false,
+        is_stream_gated: false,
+        stream_conditions: {},
+        access: { stream: true },
+        creative_commons: 'BY',
+        user: { name: 'Creator Open' },
+      },
+      'https://discoveryprovider.audius.co'
+    );
+    assertEqual(
+      emptyCondsCcTrack?.playable,
+      true,
+      '20j0: stream_conditions={} with is_stream_gated=false and CC BY is NOT falsely blocked'
+    );
+    assertEqual(emptyCondsCcTrack?.status, 'playable', '20j0b: status is playable');
+
+    const isStreamGatedFlagTrack = audiusCheckAdapter.mapAudiusTrack(
+      {
+        id: 'aud_gated_flag_only',
+        title: 'Flag Gated Track',
+        duration: 180,
+        is_streamable: true,
+        is_stream_gated: true,
+        creative_commons: 'CC0',
+        user: { name: 'Creator Gated' },
+      },
+      'https://discoveryprovider.audius.co'
+    );
+    assertEqual(isStreamGatedFlagTrack?.playable, false, '20j1a: is_stream_gated=true without access.stream=true rejected');
+    assertEqual(isStreamGatedFlagTrack?.status, 'unavailable', '20j1b: is_stream_gated=true status unavailable');
+    assertEqual(isStreamGatedFlagTrack?.rejectionCategory, 'stream_unavailable', '20j1c: rejectionCategory=stream_unavailable');
+
     const nonStreamTrack = audiusCheckAdapter.mapAudiusTrack(
       {
         id: 'aud_gated_1',
@@ -4570,7 +4736,52 @@ async function runTests(): Promise<void> {
     assertEqual(nonStreamTrack?.status, 'unavailable', '20j2: gated Audius track marked unavailable');
     assertEqual(nonStreamTrack?.rejectionCategory, 'stream_unavailable', '20j3: gated track rejectionCategory=stream_unavailable');
 
-    // Cross-provider fallback: Audius returns only OML rejected track, Wikimedia returns playable CC BY-SA track -> plays Wikimedia!
+    const deletedTrack = audiusCheckAdapter.mapAudiusTrack(
+      {
+        id: 'aud_deleted_1',
+        title: 'Deleted CC Track',
+        duration: 180,
+        is_streamable: true,
+        is_delete: true,
+        creative_commons: 'CC0',
+        user: { name: 'Creator' },
+      },
+      'https://discoveryprovider.audius.co'
+    );
+    assertEqual(deletedTrack?.playable, false, '20j4: is_delete=true track rejected');
+    assertEqual(deletedTrack?.rejectionCategory, 'stream_unavailable', '20j4b: deleted track stream_unavailable');
+
+    const incompleteStreamableTrack = audiusCheckAdapter.mapAudiusTrack(
+      {
+        id: 'aud_incomplete_1',
+        title: 'Missing is_streamable Track',
+        duration: 180,
+        creative_commons: 'BY',
+        user: { name: 'Creator' },
+      },
+      'https://discoveryprovider.audius.co'
+    );
+    assertEqual(
+      incompleteStreamableTrack?.playable,
+      false,
+      '20j5: missing is_streamable (incomplete metadata) never auto-passes as safe'
+    );
+    assertEqual(incompleteStreamableTrack?.status, 'unavailable', '20j5b: incomplete is_streamable marked unavailable');
+
+    const nonHttpsOriginTrack = audiusCheckAdapter.mapAudiusTrack(
+      {
+        id: 'aud_http_1',
+        title: 'HTTP Only Discovery',
+        duration: 180,
+        is_streamable: true,
+        creative_commons: 'BY',
+        user: { name: 'Creator' },
+      },
+      'http://discoveryprovider.audius.co'
+    );
+    assertEqual(nonHttpsOriginTrack?.playable, false, '20j6: non-HTTPS discovery origin rejected');
+
+    // Cross-provider fallback: Audius returns only OML track requiring rights review, Wikimedia returns playable CC BY-SA track -> plays Wikimedia!
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const urlStr = typeof input === 'string' ? input : input.toString();
       if (urlStr === 'https://api.audius.co') {
@@ -4639,10 +4850,10 @@ async function runTests(): Promise<void> {
         },
       });
       const fallbackPlay = await multiProvEngine.handlePlayCommand('viewer_multi', 'Sunrise Breeze', false);
-      assertEqual(fallbackPlay.success, true, '20k: orchestrator falls through rejected Audius OML track and plays Wikimedia CC BY-SA');
+      assertEqual(fallbackPlay.success, true, '20k: orchestrator falls through Audius OML track and plays Wikimedia CC BY-SA');
       assertEqual(fallbackPlay.item?.provider, 'wikimedia_commons', '20k2: winning playable track came from wikimedia_commons');
 
-      // Now disable Wikimedia so only Audius OML remains -> fails honestly with license_rejected category
+      // Now disable Wikimedia so only Audius OML remains -> fails cleanly with requires_rights_review category
       multiProvEngine.configureContext({
         catalogContext: {
           enableAudiusCatalog: true,
@@ -4650,11 +4861,13 @@ async function runTests(): Promise<void> {
         },
       });
       const omlFail = await multiProvEngine.handlePlayCommand('viewer_oml', 'Sunrise Breeze', false);
-      assertEqual(omlFail.success, false, '20l: Audius-only OML track is cleanly rejected');
-      assertEqual(omlFail.failureCategory, 'license_rejected', '20l2: failureCategory reports license_rejected');
+      assertEqual(omlFail.success, false, '20l: Audius-only OML track requires rights review before external LIVE broadcast');
+      assertEqual(omlFail.failureCategory, 'requires_rights_review', '20l2: failureCategory reports requires_rights_review');
+      assertEqual(omlFail.item?.rejectionCategory, 'requires_rights_review', '20l2b: item rejectionCategory=requires_rights_review');
       assert(
-        (omlFail.error || '').includes('Open Music License'),
-        '20l3: rejection reason mentions Open Music License (OML)'
+        (omlFail.error || '').includes('Open Music License') &&
+          !(omlFail.error || '').toLowerCase().includes('personal/non-komersial'),
+        '20l3: OML message mentions Open Music License (OML) without misrepresenting it as personal/non-komersial'
       );
     } finally {
       multiProvEngine.destroy();

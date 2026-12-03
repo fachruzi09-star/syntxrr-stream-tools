@@ -1007,10 +1007,32 @@ export interface BackgroundRuntimeConfigResult {
   sessionGeneration: number;
 }
 
+export interface NativeCommandDispatchTelemetry {
+  cmdDispatchedToJs: number;
+  cmdBufferedNativeOnly: number;
+  cmdDispatchFailed: number;
+  cmdProcessedByNative: number;
+  lastCmdDispatchSessionId: number;
+  lastCmdDispatchSequence: number;
+  lastCmdDispatchStage:
+    | 'none'
+    | 'dispatched_to_js_batch'
+    | 'buffered_native_webview_inactive'
+    | 'js_dispatch_failed'
+    | string;
+  lastCmdDispatchReason: string;
+}
+
 export interface BackgroundRuntimeStatsResult {
   interactive: boolean;
   sessionGeneration: number;
   stats: Record<string, unknown>;
+  commandDispatch: NativeCommandDispatchTelemetry;
+}
+
+function readFiniteCounter(stats: Record<string, unknown>, key: string): number {
+  const val = stats[key];
+  return typeof val === 'number' && Number.isFinite(val) ? Math.max(0, Math.round(val)) : 0;
 }
 
 /**
@@ -1065,17 +1087,30 @@ export async function getBackgroundRuntimeStats(): Promise<BackgroundRuntimeStat
     if (!raw || typeof raw !== 'object') {
       return null;
     }
-    const stats = raw.stats;
+    const rawStats = raw.stats;
+    const stats =
+      rawStats && typeof rawStats === 'object' && !Array.isArray(rawStats)
+        ? (rawStats as Record<string, unknown>)
+        : {};
     return {
       interactive: raw.interactive === true,
       sessionGeneration:
         typeof raw.sessionGeneration === 'number' && Number.isFinite(raw.sessionGeneration)
           ? raw.sessionGeneration
           : 0,
-      stats:
-        stats && typeof stats === 'object' && !Array.isArray(stats)
-          ? (stats as Record<string, unknown>)
-          : {},
+      stats,
+      commandDispatch: {
+        cmdDispatchedToJs: readFiniteCounter(stats, 'cmdDispatchedToJs'),
+        cmdBufferedNativeOnly: readFiniteCounter(stats, 'cmdBufferedNativeOnly'),
+        cmdDispatchFailed: readFiniteCounter(stats, 'cmdDispatchFailed'),
+        cmdProcessedByNative: readFiniteCounter(stats, 'cmdProcessedByNative'),
+        lastCmdDispatchSessionId: readFiniteCounter(stats, 'lastCmdDispatchSessionId'),
+        lastCmdDispatchSequence: readFiniteCounter(stats, 'lastCmdDispatchSequence'),
+        lastCmdDispatchStage:
+          typeof stats.lastCmdDispatchStage === 'string' ? stats.lastCmdDispatchStage : 'none',
+        lastCmdDispatchReason:
+          typeof stats.lastCmdDispatchReason === 'string' ? stats.lastCmdDispatchReason : '',
+      },
     };
   } catch (error: any) {
     console.warn('Gagal membaca statistik background runtime:', error);

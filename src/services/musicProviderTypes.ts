@@ -4,6 +4,7 @@ export type CanonicalTrackStatus =
   | 'metadata_only'
   | 'pending_source'
   | 'pending_authorization'
+  | 'requires_rights_review'
   | 'playable'
   | 'unavailable'
   | 'rejected_by_policy'
@@ -50,6 +51,7 @@ export interface NormalizedPlaybackSource {
 }
 
 export type TrackRejectionCategory =
+  | 'requires_rights_review'
   | 'license_rejected'
   | 'duration_too_short'
   | 'stream_unavailable'

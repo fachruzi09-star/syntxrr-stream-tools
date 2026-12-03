@@ -420,6 +420,10 @@ export type TikTokCommandTraceOutcome =
   | 'dropped_duplicate_sequence'
   | 'dropped_replay_isolated';
 
+export type TikTokCommandDispatchStage =
+  | 'dropped_before_bus'
+  | 'dispatched_to_bus';
+
 export interface TikTokCommandPipelineTrace {
   traceId: string;
   recordedAtMs: number;
@@ -441,6 +445,8 @@ export interface TikTokCommandPipelineTrace {
   sfxAllowed: boolean;
   eventId?: string;
   outcome: TikTokCommandTraceOutcome;
+  lastSuccessfulStage: TikTokCommandDispatchStage;
+  dispatchedToBusOnly: boolean;
 }
 
 const MAX_PENDING_SEQUENCED_EVENTS = 256;
@@ -1702,6 +1708,9 @@ export class TikTokLiveConnector {
       sfxAllowed: meta.sfxAllowed,
       eventId: meta.eventId,
       outcome: meta.outcome,
+      lastSuccessfulStage:
+        meta.outcome === 'dispatched_to_bus' ? 'dispatched_to_bus' : 'dropped_before_bus',
+      dispatchedToBusOnly: meta.outcome === 'dispatched_to_bus',
     };
 
     this.commandDiagnostics.push(trace);

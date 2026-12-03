@@ -171,6 +171,13 @@ final class NativeLiveRuntime {
     private long mJsFallbackCount = 0L;
     private long mStaleCount = 0L;
     private long mDuplicateCount = 0L;
+    private long mCmdDispatchedToJsCount = 0L;
+    private long mCmdBufferedNativeOnlyCount = 0L;
+    private long mCmdDispatchFailedCount = 0L;
+    private long mLastCmdDispatchSessionId = 0L;
+    private long mLastCmdDispatchSequence = 0L;
+    private String mLastCmdDispatchStage = "none";
+    private String mLastCmdDispatchReason = "";
 
     NativeLiveRuntime() {
     }
@@ -203,6 +210,13 @@ final class NativeLiveRuntime {
             mJsFallbackCount = 0L;
             mStaleCount = 0L;
             mDuplicateCount = 0L;
+            mCmdDispatchedToJsCount = 0L;
+            mCmdBufferedNativeOnlyCount = 0L;
+            mCmdDispatchFailedCount = 0L;
+            mLastCmdDispatchSessionId = 0L;
+            mLastCmdDispatchSequence = 0L;
+            mLastCmdDispatchStage = "none";
+            mLastCmdDispatchReason = "";
             return mSessionGeneration;
         }
     }
@@ -525,6 +539,78 @@ final class NativeLiveRuntime {
         }
     }
 
+    /**
+     * Catat bahwa batch berisi perintah chat '!' berhasil dikirim ke bridge WebView JS.
+     * Ini hanya membuktikan dispatch ke JS (bukan bukti SongRequestEngine selesai mengeksekusi).
+     */
+    void recordCommandDispatchedToJs(long sessionId, long sequence, String reason) {
+        synchronized (mLock) {
+            mCmdDispatchedToJsCount++;
+            mLastCmdDispatchSessionId = sessionId;
+            mLastCmdDispatchSequence = sequence;
+            mLastCmdDispatchStage = "dispatched_to_js_batch";
+            mLastCmdDispatchReason = sanitizeJsonText(reason);
+        }
+    }
+
+    /**
+     * Catat bahwa perintah chat '!' hanya tersimpan di replay buffer native karena
+     * Activity/WebView tidak aktif atau epoch berubah; JS belum memprosesnya.
+     */
+    void recordCommandBufferedNativeOnly(long sessionId, long sequence, String reason) {
+        synchronized (mLock) {
+            mCmdBufferedNativeOnlyCount++;
+            mLastCmdDispatchSessionId = sessionId;
+            mLastCmdDispatchSequence = sequence;
+            mLastCmdDispatchStage = "buffered_native_webview_inactive";
+            mLastCmdDispatchReason = sanitizeJsonText(reason);
+        }
+    }
+
+    /**
+     * Catat bahwa pengiriman perintah chat '!' ke bridge WebView JS gagal atau tereviksi
+     * sebelum JS menerimanya.
+     */
+    void recordCommandDispatchFailed(long sessionId, long sequence, String reason) {
+        synchronized (mLock) {
+            mCmdDispatchFailedCount++;
+            mLastCmdDispatchSessionId = sessionId;
+            mLastCmdDispatchSequence = sequence;
+            mLastCmdDispatchStage = "js_dispatch_failed";
+            mLastCmdDispatchReason = sanitizeJsonText(reason);
+        }
+    }
+
+    long getCmdDispatchedToJsCount() {
+        synchronized (mLock) {
+            return mCmdDispatchedToJsCount;
+        }
+    }
+
+    long getCmdBufferedNativeOnlyCount() {
+        synchronized (mLock) {
+            return mCmdBufferedNativeOnlyCount;
+        }
+    }
+
+    long getCmdDispatchFailedCount() {
+        synchronized (mLock) {
+            return mCmdDispatchFailedCount;
+        }
+    }
+
+    String getLastCmdDispatchStage() {
+        synchronized (mLock) {
+            return mLastCmdDispatchStage;
+        }
+    }
+
+    String getLastCmdDispatchReason() {
+        synchronized (mLock) {
+            return mLastCmdDispatchReason;
+        }
+    }
+
     /** Statistik diagnostik (bukan status playback palsu, murni penghitung internal). */
     String statsJson() {
         synchronized (mLock) {
@@ -541,8 +627,23 @@ final class NativeLiveRuntime {
                     + ",\"liveJs\":" + mLiveJsCount
                     + ",\"duplicate\":" + mDuplicateCount
                     + ",\"stale\":" + mStaleCount
+                    + ",\"cmdDispatchedToJs\":" + mCmdDispatchedToJsCount
+                    + ",\"cmdBufferedNativeOnly\":" + mCmdBufferedNativeOnlyCount
+                    + ",\"cmdDispatchFailed\":" + mCmdDispatchFailedCount
+                    + ",\"cmdProcessedByNative\":0"
+                    + ",\"lastCmdDispatchSessionId\":" + mLastCmdDispatchSessionId
+                    + ",\"lastCmdDispatchSequence\":" + mLastCmdDispatchSequence
+                    + ",\"lastCmdDispatchStage\":\"" + mLastCmdDispatchStage + "\""
+                    + ",\"lastCmdDispatchReason\":\"" + mLastCmdDispatchReason + "\""
                     + ",\"ledgerSize\":" + mClaimed.size() + "}";
         }
+    }
+
+    private static String sanitizeJsonText(String value) {
+        if (value == null) {
+            return "";
+        }
+        return value.replace("\\", "").replace("\"", "'").replace("\n", " ").replace("\r", " ").trim();
     }
 
     private static String key(long sessionId, long sequence) {

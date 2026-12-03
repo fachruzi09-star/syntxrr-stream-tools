@@ -31,6 +31,7 @@ public final class NativeLiveRuntimeSelfTest {
         runDelayedCatchUpKeepsNativeEpisode();
         runExecutionFailureTransfersOwnershipOnce();
         runSessionChangeDuringPendingExecutionIsDisplayOnly();
+        runCommandDispatchTelemetryTests();
         System.out.println("ALL_NATIVE_LIVE_RUNTIME_TESTS_PASSED assertions=" + sAssertions);
     }
 
@@ -361,6 +362,48 @@ public final class NativeLiveRuntimeSelfTest {
         check(suppressed.mode == NativeLiveRuntime.DeliveryMode.NATIVE_SUPPRESSED,
                 "disabled: intentionally suppressed, not failed");
         check(!suppressed.sideEffectsAllowedInJs, "disabled: JS does not override user setting");
+    }
+
+    /**
+     * Diagnostik dispatch command native ke JS harus jujur memisahkan:
+     * - dispatched_to_js_batch (JS WebView menerima batch)
+     * - buffered_native_webview_inactive (Activity/WebView hancur)
+     * - js_dispatch_failed (bridge null / emit gagal / evicted)
+     * dan selalu menjaga cmdProcessedByNative == 0.
+     */
+    private static void runCommandDispatchTelemetryTests() {
+        NativeLiveRuntime runtime = new NativeLiveRuntime();
+        runtime.beginSession(15L);
+
+        runtime.recordCommandDispatchedToJs(15L, 1L, "js-batch-emitted");
+        check(runtime.getCmdDispatchedToJsCount() == 1L, "cmd dispatch: dispatched counter incremented");
+        check("dispatched_to_js_batch".equals(runtime.getLastCmdDispatchStage()),
+                "cmd dispatch: stage records dispatched_to_js_batch");
+
+        runtime.recordCommandBufferedNativeOnly(15L, 2L, "webview-plugin-detached");
+        check(runtime.getCmdBufferedNativeOnlyCount() == 1L, "cmd dispatch: buffered-only counter incremented");
+        check("buffered_native_webview_inactive".equals(runtime.getLastCmdDispatchStage()),
+                "cmd dispatch: detached WebView marks buffered_native_webview_inactive");
+
+        runtime.recordCommandDispatchFailed(15L, 3L, "js-batch-emit-failed");
+        check(runtime.getCmdDispatchFailedCount() == 1L, "cmd dispatch: failed counter incremented");
+        check("js_dispatch_failed".equals(runtime.getLastCmdDispatchStage()),
+                "cmd dispatch: emit failure marks js_dispatch_failed");
+
+        String json = runtime.statsJson();
+        check(json.contains("\"cmdProcessedByNative\":0"),
+                "cmd dispatch: native never claims SongRequest command execution");
+        check(json.contains("\"cmdDispatchedToJs\":1")
+                        && json.contains("\"cmdBufferedNativeOnly\":1")
+                        && json.contains("\"cmdDispatchFailed\":1"),
+                "cmd dispatch: statsJson reports exact dispatch counters");
+
+        runtime.beginSession(16L);
+        check(runtime.getCmdDispatchedToJsCount() == 0L
+                        && runtime.getCmdBufferedNativeOnlyCount() == 0L
+                        && runtime.getCmdDispatchFailedCount() == 0L
+                        && "none".equals(runtime.getLastCmdDispatchStage()),
+                "cmd dispatch: new session resets command dispatch telemetry");
     }
 
     private static void check(boolean condition, String message) {

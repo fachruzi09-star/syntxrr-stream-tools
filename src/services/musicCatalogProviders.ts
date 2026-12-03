@@ -1595,8 +1595,9 @@ export interface AudiusTrackResult {
   title?: string;
   permalink?: string;
   duration?: number;
-  is_streamable?: boolean;
-  is_delete?: boolean;
+  is_streamable?: boolean | null;
+  is_delete?: boolean | null;
+  is_stream_gated?: boolean | null;
   access?: {
     stream?: boolean;
     download?: boolean;
@@ -1668,12 +1669,25 @@ export type AudiusLicenseClassification =
 
 export interface AudiusLicenseClassificationResult {
   cleared: boolean;
+  requiresRightsReview: boolean;
   kind: CommercialCcLicenseKind;
   classification: AudiusLicenseClassification;
   label: string;
   licenseUrl?: string;
   reasonSummary: string;
   policyNote?: string;
+}
+
+export function hasNonEmptyStreamConditions(conditions: unknown): boolean {
+  if (conditions === null || conditions === undefined) return false;
+  if (typeof conditions === 'boolean') return conditions;
+  if (typeof conditions === 'number') return Number.isFinite(conditions) && conditions !== 0;
+  if (typeof conditions === 'string') return conditions.trim().length > 0;
+  if (Array.isArray(conditions)) return conditions.length > 0;
+  if (typeof conditions === 'object') {
+    return Object.keys(conditions as Record<string, unknown>).length > 0;
+  }
+  return false;
 }
 
 export function classifyAudiusCommercialCcLicense(
@@ -1690,6 +1704,7 @@ export function classifyAudiusCommercialCcLicense(
       const label = rawText || 'CC NonCommercial (allow_commercial=false)';
       return {
         cleared: false,
+        requiresRightsReview: false,
         kind: 'rejected',
         classification: 'cc_nc',
         label,
@@ -1701,6 +1716,7 @@ export function classifyAudiusCommercialCcLicense(
       const label = rawText || 'CC NoDerivatives (allow_derivative=false)';
       return {
         cleared: false,
+        requiresRightsReview: false,
         kind: 'rejected',
         classification: 'cc_nd',
         label,
@@ -1713,6 +1729,7 @@ export function classifyAudiusCommercialCcLicense(
   if (!rawText) {
     return {
       cleared: false,
+      requiresRightsReview: false,
       kind: 'rejected',
       classification: 'missing_metadata',
       label: 'Unverified License (Missing Creative Commons Metadata)',
@@ -1741,6 +1758,7 @@ export function classifyAudiusCommercialCcLicense(
         : 'unrecognized';
     return {
       cleared: classified.cleared,
+      requiresRightsReview: false,
       kind: classified.kind,
       classification,
       label: classified.label,
@@ -1754,18 +1772,21 @@ export function classifyAudiusCommercialCcLicense(
   const lower = rawText.toLowerCase();
   const tokenNorm = lower.replace(/[\s_]+/g, '-').replace(/^-+|-+$/g, '');
 
-  // 1. Audius Open Music License (OML): API streaming untuk aplikasi pihak ketiga bersifat personal/non-komersial,
-  // tidak memberi izin komersial / siar ulang ke TikTok LIVE.
+  // 1. Audius Open Music License (OML):
+  // OML membedakan hak Listener dan Music Player (API client) serta melarang sublisensi tanpa izin eksplisit.
+  // Oleh karena itu OML tidak boleh disebut sebagai lisensi "personal/non-komersial only", namun
+  // hak rebroadcast / siar ulang eksternal ke TikTok LIVE tidak otomatis terkonfirmasi dan memerlukan tinjauan hak.
   if (lower === 'oml' || lower.includes('open music license') || /\boml\b/i.test(lower)) {
     return {
       cleared: false,
+      requiresRightsReview: true,
       kind: 'rejected',
       classification: 'oml',
       label: 'Open Music License (OML)',
       reasonSummary:
-        'Audius Open Music License (OML) hanya mengizinkan streaming API personal/non-komersial di dalam aplikasi dan tidak mencakup izin siar ulang komersial TikTok LIVE (wajib CC0 / CC BY / CC BY-SA).',
+        'Audius Open Music License (OML) membedakan hak Listener dan Music Player (API client) serta melarang sublisensi atau redistribusi eksternal tanpa izin eksplisit; hak siar ulang ke TikTok LIVE memerlukan tinjauan hak kecuali artis memilih Alternative License (CC0 / CC BY / CC BY-SA).',
       policyNote:
-        'Open Music License (OML) berlaku sebagai lisensi default streaming API Audius untuk pendengaran personal/non-komersial dan bukan lisensi Creative Commons komersial untuk livestreaming.',
+        'OML mengatur hak Listener dan Music Player secara terpisah (bukan sekadar batas personal-only), tetapi hak pemutaran API tersebut tidak otomatis memberi hak sublisensi atau rebroadcast pihak ketiga ke TikTok LIVE tanpa peninjauan hak atau lisensi alternatif.',
     };
   }
 
@@ -1777,6 +1798,7 @@ export function classifyAudiusCommercialCcLicense(
   ) {
     return {
       cleared: false,
+      requiresRightsReview: false,
       kind: 'rejected',
       classification: 'all_rights_reserved',
       label: rawText,
@@ -1790,6 +1812,7 @@ export function classifyAudiusCommercialCcLicense(
   if (lower.includes('public domain mark') || /\bpdm\b/i.test(lower)) {
     return {
       cleared: false,
+      requiresRightsReview: false,
       kind: 'pdm',
       classification: 'pdm',
       label: rawText,
@@ -1806,6 +1829,7 @@ export function classifyAudiusCommercialCcLicense(
   ) {
     return {
       cleared: false,
+      requiresRightsReview: false,
       kind: 'rejected',
       classification: 'cc_nc',
       label: rawText,
@@ -1823,6 +1847,7 @@ export function classifyAudiusCommercialCcLicense(
   ) {
     return {
       cleared: false,
+      requiresRightsReview: false,
       kind: 'rejected',
       classification: 'cc_nd',
       label: rawText,
@@ -1840,6 +1865,7 @@ export function classifyAudiusCommercialCcLicense(
   ) {
     return {
       cleared: true,
+      requiresRightsReview: false,
       kind: 'cc0',
       classification: 'cc0',
       label: 'CC0 Public Domain',
@@ -1857,6 +1883,7 @@ export function classifyAudiusCommercialCcLicense(
   ) {
     return {
       cleared: true,
+      requiresRightsReview: false,
       kind: 'cc_by_sa',
       classification: 'cc_by_sa',
       label: 'CC BY-SA',
@@ -1873,6 +1900,7 @@ export function classifyAudiusCommercialCcLicense(
   ) {
     return {
       cleared: true,
+      requiresRightsReview: false,
       kind: 'cc_by',
       classification: 'cc_by',
       label: 'CC BY',
@@ -1883,6 +1911,7 @@ export function classifyAudiusCommercialCcLicense(
 
   return {
     cleared: false,
+    requiresRightsReview: false,
     kind: 'rejected',
     classification: 'unrecognized',
     label: rawText,
@@ -1964,9 +1993,14 @@ export class AudiusCatalogAdapter implements MusicCatalogAdapter {
 
     const lic = classifyAudiusCommercialCcLicense(raw);
     const deleted = raw.is_delete === true;
-    const accessStreamDenied = raw.access?.stream === false;
-    const streamGated = Boolean(raw.stream_conditions) && raw.access?.stream !== true;
-    const streamable = !deleted && raw.is_streamable !== false && !accessStreamDenied && !streamGated;
+    const streamableExplicitTrue = raw.is_streamable === true;
+    const explicitNotStreamable = raw.is_streamable === false;
+    const streamableMetadataIncomplete = typeof raw.is_streamable !== 'boolean';
+    const accessStreamDenied = raw.access !== undefined && raw.access !== null && raw.access.stream !== true;
+    const isStreamGatedFlag = raw.is_stream_gated === true;
+    const hasGatedConditions = hasNonEmptyStreamConditions(raw.stream_conditions);
+    const streamGated = (isStreamGatedFlag || hasGatedConditions) && raw.access?.stream !== true;
+    const streamable = !deleted && streamableExplicitTrue && !accessStreamDenied && !streamGated;
     const validOrigin = isValidAudiusHttpsOrigin(discoveryOrigin);
     const candidateStreamUrl = validOrigin
       ? `${validOrigin}/v1/tracks/${encodeURIComponent(trackIdRaw)}/stream?app_name=${AUDIUS_APP_NAME}`
@@ -1977,7 +2011,11 @@ export class AudiusCatalogAdapter implements MusicCatalogAdapter {
         : undefined;
 
     const status: CanonicalTrackStatus =
-      !lic.cleared || isShortClip
+      !lic.cleared
+        ? lic.requiresRightsReview
+          ? 'requires_rights_review'
+          : 'rejected_by_policy'
+        : isShortClip
         ? 'rejected_by_policy'
         : !hasKnownDuration
         ? 'metadata_only'
@@ -1986,7 +2024,9 @@ export class AudiusCatalogAdapter implements MusicCatalogAdapter {
         : 'playable';
 
     const rejectionCategory: TrackRejectionCategory | undefined = !lic.cleared
-      ? 'license_rejected'
+      ? lic.requiresRightsReview
+        ? 'requires_rights_review'
+        : 'license_rejected'
       : isShortClip
       ? 'duration_too_short'
       : !hasKnownDuration
@@ -2011,17 +2051,23 @@ export class AudiusCatalogAdapter implements MusicCatalogAdapter {
     const attributionText = `${title} — ${artist} (${lic.label} · Audius)`;
 
     const unavailabilityReason = !lic.cleared
-      ? `Trek Audius "${title}" ditolak (${lic.label}): ${lic.reasonSummary}`
+      ? lic.requiresRightsReview
+        ? `Trek Audius "${title}" memerlukan tinjauan hak (${lic.label}): ${lic.reasonSummary}`
+        : `Trek Audius "${title}" ditolak (${lic.label}): ${lic.reasonSummary}`
       : isShortClip
       ? `Durasi trek Audius "${title}" (${rawDuration} detik) kurang dari minimum full-length (${MIN_FULL_LENGTH_DURATION_SEC} detik).`
       : !hasKnownDuration
       ? `Durasi trek Audius "${title}" tidak tersedia dari metadata sehingga tidak diputar pada siaran LIVE.`
       : deleted
-      ? `Trek Audius "${title}" telah dihapus dari katalog.`
-      : accessStreamDenied || streamGated
-      ? `Trek Audius "${title}" bersifat gated atau akses stream dibatasi oleh artis.`
-      : !streamable || !validStreamUrl
-      ? `Trek Audius "${title}" menonaktifkan streaming API (is_streamable=false) atau URL stream tidak valid.`
+      ? `Trek Audius "${title}" telah dihapus dari katalog (is_delete=true).`
+      : streamGated || accessStreamDenied
+      ? `Trek Audius "${title}" bersifat gated atau akses stream (access.stream / is_stream_gated) dibatasi.`
+      : explicitNotStreamable
+      ? `Trek Audius "${title}" menonaktifkan streaming API (is_streamable=false).`
+      : streamableMetadataIncomplete
+      ? `Metadata ketersediaan stream Audius untuk "${title}" tidak lengkap (is_streamable tidak tercantum true) sehingga tidak otomatis dianggap aman.`
+      : !validStreamUrl
+      ? `URL stream HTTPS Audius untuk "${title}" tidak valid atau tidak berasal dari node discovery tepercaya.`
       : undefined;
 
     return {
@@ -2053,7 +2099,7 @@ export class AudiusCatalogAdapter implements MusicCatalogAdapter {
       },
       availability: playable
         ? 'available'
-        : status === 'rejected_by_policy'
+        : status === 'rejected_by_policy' || status === 'requires_rights_review'
         ? 'policy_blocked'
         : status === 'metadata_only'
         ? 'metadata_only'
@@ -2164,9 +2210,13 @@ export class AudiusCatalogAdapter implements MusicCatalogAdapter {
 
   validatePlaybackRights(track: NormalizedTrack): RightsValidationResult {
     if (!track.licenseInfo.commercialCleared || !isCommercialClearedLicenseUrl(track.licenseInfo.licenseUrl)) {
+      const status: CanonicalTrackStatus =
+        track.status === 'requires_rights_review' || track.rejectionCategory === 'requires_rights_review'
+          ? 'requires_rights_review'
+          : 'rejected_by_policy';
       return {
         allowed: false,
-        status: 'rejected_by_policy',
+        status,
         commercialCleared: false,
         reason:
           track.unavailabilityReason ||
@@ -2686,6 +2736,7 @@ export class SpotifyDiscoveryAdapter implements MusicCatalogAdapter {
 // Multi-Provider Orchestrator (Discovery + Playable Resolution + Deduplication)
 // ============================================================================
 export interface CatalogRejectionSummary {
+  requiresRightsReviewCount: number;
   licenseRejectedCount: number;
   durationTooShortCount: number;
   streamUnavailableCount: number;
@@ -2705,6 +2756,9 @@ export interface CatalogSearchSummary {
 
 function classifyTrackRejectionCategory(track: NormalizedTrack): TrackRejectionCategory {
   if (track.rejectionCategory) return track.rejectionCategory;
+  if (track.status === 'requires_rights_review') {
+    return 'requires_rights_review';
+  }
   if (track.status === 'rejected_by_policy') {
     if (
       track.licenseInfo.commercialCleared &&
@@ -2876,6 +2930,7 @@ export class MusicCatalogOrchestrator {
       }
     } else if (!bestPlayable) {
       const counts: CatalogRejectionSummary = {
+        requiresRightsReviewCount: 0,
         licenseRejectedCount: 0,
         durationTooShortCount: 0,
         streamUnavailableCount: 0,
@@ -2883,7 +2938,8 @@ export class MusicCatalogOrchestrator {
       };
       for (const track of ranked) {
         const cat = classifyTrackRejectionCategory(track);
-        if (cat === 'license_rejected') counts.licenseRejectedCount++;
+        if (cat === 'requires_rights_review') counts.requiresRightsReviewCount++;
+        else if (cat === 'license_rejected') counts.licenseRejectedCount++;
         else if (cat === 'duration_too_short') counts.durationTooShortCount++;
         else if (cat === 'stream_unavailable') counts.streamUnavailableCount++;
         else counts.metadataOnlyCount++;
@@ -2897,7 +2953,10 @@ export class MusicCatalogOrchestrator {
 
       if (
         failureCategory === 'metadata_only' &&
-        (counts.licenseRejectedCount > 0 || counts.durationTooShortCount > 0 || counts.streamUnavailableCount > 0)
+        (counts.requiresRightsReviewCount > 0 ||
+          counts.licenseRejectedCount > 0 ||
+          counts.durationTooShortCount > 0 ||
+          counts.streamUnavailableCount > 0)
       ) {
         const policyTrack = ranked.find((t) => classifyTrackRejectionCategory(t) !== 'metadata_only');
         if (policyTrack?.unavailabilityReason) {
