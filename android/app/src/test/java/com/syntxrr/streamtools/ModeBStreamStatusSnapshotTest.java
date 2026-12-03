@@ -90,18 +90,20 @@ public class ModeBStreamStatusSnapshotTest {
     @Test public void publishesHonestAudioMixFallbackMetadata() {
         ModeBStreamStatusSnapshot.Holder holder = new ModeBStreamStatusSnapshot.Holder();
         holder.setEncoderOutputConfig(1280, 720, 30);
+        ModeBCaptureDiagnostics.Snapshot diagnostics = new ModeBCaptureDiagnostics().snapshot();
 
         ModeBStreamStatusSnapshot liveFallback = holder.publish(
                 "live",
                 "LIVE (Mic Fallback)",
                 true,
                 3200,
+                diagnostics,
                 "mix",
                 "microphone",
                 true,
-                "AudioPlaybackCapture ditolak sistem",
-                0L
+                "AudioPlaybackCapture ditolak sistem"
         );
+        assertSame(diagnostics, liveFallback.captureDiagnostics);
         assertEquals("mix", liveFallback.requestedAudioSource);
         assertEquals("microphone", liveFallback.activeAudioRoute);
         assertTrue(liveFallback.audioFallbackActive);
@@ -109,9 +111,26 @@ public class ModeBStreamStatusSnapshotTest {
 
         holder.clearEncoderOutputConfig();
         ModeBStreamStatusSnapshot clearedFallback = holder.get();
+        assertSame(diagnostics, clearedFallback.captureDiagnostics);
         assertEquals("mix", clearedFallback.requestedAudioSource);
         assertEquals("microphone", clearedFallback.activeAudioRoute);
         assertTrue(clearedFallback.audioFallbackActive);
         assertFalse(clearedFallback.hasOutputDimensions());
+
+        // Passing null diagnostics with inferred mix->microphone fallback also preserves flags cleanly
+        ModeBStreamStatusSnapshot inferredFallback = holder.publish(
+                "live",
+                "LIVE (Inferred Mic Fallback)",
+                true,
+                2800,
+                null,
+                "mix",
+                "microphone",
+                false,
+                "System fallback"
+        );
+        assertNull(inferredFallback.captureDiagnostics);
+        assertTrue(inferredFallback.audioFallbackActive);
+        assertEquals("System fallback", inferredFallback.audioFallbackReason);
     }
 }

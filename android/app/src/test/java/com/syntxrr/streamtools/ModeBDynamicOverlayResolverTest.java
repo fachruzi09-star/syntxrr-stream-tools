@@ -490,20 +490,58 @@ public class ModeBDynamicOverlayResolverTest {
 
     @Test
     public void resolvesSortedAndClampedLeaderboardEntries() {
-        ModeBDynamicOverlayResolver.DynamicAggregates agg = new ModeBDynamicOverlayResolver.DynamicAggregates();
-        agg.donorTotals.put("Rina", 120L);
-        agg.donorTotals.put("Budi", 500L);
-        agg.donorTotals.put("Andi", 300L);
-        agg.donorTotals.put("Siti", 50L);
+        Map<String, ModeBDynamicOverlayResolver.DonorAggregate> aggregates = new LinkedHashMap<>();
+        // Ignored non-support event
+        ModeBDynamicOverlayResolver.recordDonorEvent(aggregates, "chat", "Chatter", 9999L, ModeBDynamicOverlayResolver.MAX_DONOR_ENTRIES);
+
+        // Budi: 3 support events (ranks #1)
+        ModeBDynamicOverlayResolver.recordDonorEvent(aggregates, "gift", "budi", 1000L, ModeBDynamicOverlayResolver.MAX_DONOR_ENTRIES);
+        ModeBDynamicOverlayResolver.recordDonorEvent(aggregates, "donation", "Budi", 2000L, ModeBDynamicOverlayResolver.MAX_DONOR_ENTRIES);
+        ModeBDynamicOverlayResolver.recordDonorEvent(aggregates, "gift", "Budi", 3000L, ModeBDynamicOverlayResolver.MAX_DONOR_ENTRIES);
+
+        // Andi: 2 support events, newest timestamp = 4500L (ranks #2 ahead of Rina's 2 events at 2500L)
+        ModeBDynamicOverlayResolver.recordDonorEvent(aggregates, "gift", "Andi", 1500L, ModeBDynamicOverlayResolver.MAX_DONOR_ENTRIES);
+        ModeBDynamicOverlayResolver.recordDonorEvent(aggregates, "donation", "Andi", 4500L, ModeBDynamicOverlayResolver.MAX_DONOR_ENTRIES);
+
+        // Rina: 2 support events, older timestamp = 2500L
+        ModeBDynamicOverlayResolver.recordDonorEvent(aggregates, "gift", "Rina", 2000L, ModeBDynamicOverlayResolver.MAX_DONOR_ENTRIES);
+        ModeBDynamicOverlayResolver.recordDonorEvent(aggregates, "gift", "Rina", 2500L, ModeBDynamicOverlayResolver.MAX_DONOR_ENTRIES);
+
+        // Siti: 1 support event
+        ModeBDynamicOverlayResolver.recordDonorEvent(aggregates, "gift", "Siti", 5000L, ModeBDynamicOverlayResolver.MAX_DONOR_ENTRIES);
 
         List<ModeBDynamicOverlayResolver.LeaderboardEntry> top2 =
-                ModeBDynamicOverlayResolver.resolveLeaderboardEntries(agg, 2);
+                ModeBDynamicOverlayResolver.resolveLeaderboardEntries(aggregates, 2);
         assertEquals(2, top2.size());
+        assertEquals(1, top2.get(0).rank);
         assertEquals("Budi", top2.get(0).username);
-        assertEquals(500L, top2.get(0).coins);
+        assertEquals(3, top2.get(0).supportCount);
+        assertEquals(3000L, top2.get(0).lastTimestamp);
+        assertEquals(2, top2.get(1).rank);
         assertEquals("Andi", top2.get(1).username);
-        assertEquals(300L, top2.get(1).coins);
+        assertEquals(2, top2.get(1).supportCount);
+        assertEquals(4500L, top2.get(1).lastTimestamp);
+
+        // Lower bound clamps topCount <= 0 to 1
+        List<ModeBDynamicOverlayResolver.LeaderboardEntry> minClamped =
+                ModeBDynamicOverlayResolver.resolveLeaderboardEntries(aggregates, 0);
+        assertEquals(1, minClamped.size());
+        assertEquals("Budi", minClamped.get(0).username);
+
+        // Upper bound clamps topCount > 10 to 10
+        Map<String, ModeBDynamicOverlayResolver.DonorAggregate> twelveDonors = new LinkedHashMap<>();
+        for (int i = 0; i < 12; i++) {
+            ModeBDynamicOverlayResolver.recordDonorEvent(
+                    twelveDonors, "gift", "Supporter_" + i, 1000L + i, ModeBDynamicOverlayResolver.MAX_DONOR_ENTRIES);
+        }
+        List<ModeBDynamicOverlayResolver.LeaderboardEntry> maxClamped =
+                ModeBDynamicOverlayResolver.resolveLeaderboardEntries(twelveDonors, 25);
+        assertEquals(10, maxClamped.size());
+        assertEquals(1, maxClamped.get(0).rank);
+        assertEquals(10, maxClamped.get(9).rank);
 
         assertEquals(0, ModeBDynamicOverlayResolver.resolveLeaderboardEntries(null, 5).size());
+        assertEquals(0, ModeBDynamicOverlayResolver.resolveLeaderboardEntries(
+                Collections.<String, ModeBDynamicOverlayResolver.DonorAggregate>emptyMap(), 5).size());
     }
 }
