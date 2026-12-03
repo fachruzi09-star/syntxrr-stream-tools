@@ -49,6 +49,14 @@ export interface NormalizedPlaybackSource {
   expiresAt?: number;
 }
 
+export type TrackRejectionCategory =
+  | 'license_rejected'
+  | 'duration_too_short'
+  | 'stream_unavailable'
+  | 'metadata_only';
+
+export type CatalogFailureCategory = 'not_found' | TrackRejectionCategory;
+
 export interface NormalizedTrack {
   trackId: string;
   provider: MusicProviderId;
@@ -67,6 +75,7 @@ export interface NormalizedTrack {
   status: CanonicalTrackStatus;
   playable: boolean;
   relevanceScore?: number;
+  rejectionCategory?: TrackRejectionCategory;
   unavailabilityReason?: string;
 }
 

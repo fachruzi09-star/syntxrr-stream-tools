@@ -413,11 +413,42 @@ export interface TikTokReplayDiagnostics {
   duplicateSequenceCount: number;
 }
 
+export type TikTokCommandTraceOutcome =
+  | 'dispatched_to_bus'
+  | 'dropped_invalid_payload'
+  | 'dropped_superseded_session'
+  | 'dropped_duplicate_sequence'
+  | 'dropped_replay_isolated';
+
+export interface TikTokCommandPipelineTrace {
+  traceId: string;
+  recordedAtMs: number;
+  method: string;
+  msgId?: string;
+  username: string;
+  commandText: string;
+  nativeSessionId: number | null;
+  nativeSequence: number | null;
+  nativeDeliveryMode: StreamEvent['nativeDeliveryMode'] | 'unknown';
+  ownershipReason: string;
+  nativeReceivedAtMs: number | null;
+  ipcDelayMs: number | null;
+  staleIpcBacklog: boolean;
+  commandsAllowed: boolean;
+  sideEffectsAllowed: boolean;
+  displayOnly: boolean;
+  ttsAllowed: boolean;
+  sfxAllowed: boolean;
+  eventId?: string;
+  outcome: TikTokCommandTraceOutcome;
+}
+
 const MAX_PENDING_SEQUENCED_EVENTS = 256;
 const MAX_REPLAY_PAGE_LIMIT = 256;
 const MAX_REPLAY_PAGES = 16;
 const MAX_RECENT_SEQUENCE_CACHE = 512;
 const MAX_SUPERSEDED_SESSIONS = 16;
+const MAX_COMMAND_DIAGNOSTICS = 50;
 
 interface SequencedRawEventMeta {
   sessionId: number;
@@ -521,6 +552,8 @@ export class TikTokLiveConnector {
     replayOverflowCount: 0,
     duplicateSequenceCount: 0,
   };
+  private commandDiagnostics: TikTokCommandPipelineTrace[] = [];
+  private commandTraceCounter = 0;
 
   constructor(
     adapter: TikTokTransportAdapter = DEFAULT_NATIVE_ADAPTER,
@@ -554,6 +587,14 @@ export class TikTokLiveConnector {
       replayInFlight: this.replayInFlight,
       ...this.replayDiagnostics,
     };
+  }
+
+  getCommandDiagnostics(): TikTokCommandPipelineTrace[] {
+    return this.commandDiagnostics.map((entry) => ({ ...entry }));
+  }
+
+  clearCommandDiagnostics(): void {
+    this.commandDiagnostics = [];
   }
 
   async waitForReplayIdle(): Promise<void> {
@@ -891,6 +932,17 @@ export class TikTokLiveConnector {
 
     if (this.supersededSessionIds.has(String(seqMeta.sessionId))) {
       this.replayDiagnostics.duplicateSequenceCount++;
+      this.recordRawCommandTrace(raw, {
+        outcome: 'dropped_superseded_session',
+        ownershipReason: 'superseded-session',
+        nativeDeliveryMode: raw.nativeDeliveryMode || 'unknown',
+        commandsAllowed: false,
+        sideEffectsAllowed: false,
+        displayOnly: true,
+        ttsAllowed: false,
+        sfxAllowed: false,
+        staleIpcBacklog: false,
+      });
       return;
     }
 
@@ -904,6 +956,17 @@ export class TikTokLiveConnector {
         this.recentSequenceCache.has(`${seqMeta.sessionId}:${seqMeta.sequence}`))
     ) {
       this.replayDiagnostics.duplicateSequenceCount++;
+      this.recordRawCommandTrace(raw, {
+        outcome: 'dropped_duplicate_sequence',
+        ownershipReason: 'duplicate-sequence',
+        nativeDeliveryMode: raw.nativeDeliveryMode || 'unknown',
+        commandsAllowed: false,
+        sideEffectsAllowed: false,
+        displayOnly: true,
+        ttsAllowed: false,
+        sfxAllowed: false,
+        staleIpcBacklog: false,
+      });
       return;
     }
 
@@ -1454,19 +1517,25 @@ export class TikTokLiveConnector {
         this.updateStatus(nextStatus);
       }
 
-      const staleIpcBacklog =
+      const nativeReceivedAtMs =
         typeof raw.nativeReceivedAtMs === 'number' &&
         Number.isFinite(raw.nativeReceivedAtMs) &&
-        raw.nativeReceivedAtMs > 0 &&
-        Date.now() - raw.nativeReceivedAtMs > 12_000;
+        raw.nativeReceivedAtMs > 0
+          ? raw.nativeReceivedAtMs
+          : null;
+      const ipcDelayMs = nativeReceivedAtMs !== null ? Math.max(0, Date.now() - nativeReceivedAtMs) : null;
+      const staleIpcBacklog = ipcDelayMs !== null && ipcDelayMs > 12_000;
       const runSideEffects = ownership.runSideEffects && !staleIpcBacklog;
       const displayOnly = ownership.displayOnly || staleIpcBacklog;
       const ttsAllowed = ownership.ttsAllowed && !staleIpcBacklog;
       const sfxAllowed = ownership.sfxAllowed && !staleIpcBacklog;
-      const commandsAllowed = ownership.runCommands && !staleIpcBacklog;
+      // Chat command (!play, !sr, !queue, !np, host !next/!skip) tetap aktif pada sesi LIVE
+      // meskipun IPC tertunda >12s karena throttling WebView saat aplikasi di background.
+      // stale-session, duplicate, dan replay tetap ditolak via ownership.runCommands.
+      const commandsAllowed = ownership.runCommands;
 
       if (outcome.event) {
-        this.emitToBus({
+        const emittedEvent: NonNullable<ReturnType<TikTokEventNormalizer['normalize']>['event']> = {
           ...outcome.event,
           sideEffectsAllowed: runSideEffects,
           displayOnly,
@@ -1476,7 +1545,25 @@ export class TikTokLiveConnector {
           nativeTtsStatus: stamp.ttsStatus,
           nativeSfxStatus: stamp.sfxStatus,
           nativeDeliveryMode: ownership.mode,
+          ...(nativeReceivedAtMs !== null ? { nativeReceivedAtMs } : {}),
+        };
+        this.recordRawCommandTrace(raw, {
+          outcome: 'dispatched_to_bus',
+          ownershipReason: ownership.reason,
+          nativeDeliveryMode: ownership.mode,
+          commandsAllowed,
+          sideEffectsAllowed: runSideEffects,
+          displayOnly,
+          ttsAllowed,
+          sfxAllowed,
+          staleIpcBacklog,
+          ipcDelayMs,
+          nativeReceivedAtMs,
+          eventId: emittedEvent.id,
+          username: emittedEvent.username,
+          commandText: emittedEvent.detail,
         });
+        this.emitToBus(emittedEvent);
       }
       if (outcome.giftComboUpdate) {
         this.updateToBus(outcome.giftComboUpdate);
@@ -1503,6 +1590,20 @@ export class TikTokLiveConnector {
       }
       if (outcome.event) {
         const replayOwnership = this.liveOwnership.classifyReplay(stamp);
+        this.recordRawCommandTrace(raw, {
+          outcome: 'dropped_replay_isolated',
+          ownershipReason: replayOwnership.reason,
+          nativeDeliveryMode: replayOwnership.mode,
+          commandsAllowed: false,
+          sideEffectsAllowed: false,
+          displayOnly: true,
+          ttsAllowed: false,
+          sfxAllowed: false,
+          staleIpcBacklog: false,
+          eventId: outcome.event.id,
+          username: outcome.event.username,
+          commandText: outcome.event.detail,
+        });
         this.replayToBus({
           ...outcome.event,
           sideEffectsAllowed: false,
@@ -1521,6 +1622,91 @@ export class TikTokLiveConnector {
     } catch (err) {
       console.warn('Gagal memproses event replay TikTok:', err);
       return false;
+    }
+  }
+
+  private recordRawCommandTrace(
+    raw: NativeTikTokRawEventPayload,
+    meta: {
+      outcome: TikTokCommandTraceOutcome;
+      ownershipReason: string;
+      nativeDeliveryMode: StreamEvent['nativeDeliveryMode'] | 'unknown';
+      commandsAllowed: boolean;
+      sideEffectsAllowed: boolean;
+      displayOnly: boolean;
+      ttsAllowed: boolean;
+      sfxAllowed: boolean;
+      staleIpcBacklog: boolean;
+      ipcDelayMs?: number | null;
+      nativeReceivedAtMs?: number | null;
+      eventId?: string;
+      username?: string;
+      commandText?: string;
+    }
+  ): void {
+    const method = typeof raw.method === 'string' ? raw.method.trim() : '';
+    const isChatMethod =
+      method === 'WebcastChatMessage' ||
+      method === 'WebcastEmoteChatMessage' ||
+      method === 'chat';
+    if (!isChatMethod) return;
+
+    const rawRecord = raw as unknown as Record<string, unknown>;
+    const rawText = (
+      meta.commandText ||
+      (typeof raw.content === 'string' ? raw.content : '') ||
+      (typeof rawRecord.comment === 'string' ? rawRecord.comment : '') ||
+      (typeof rawRecord.text === 'string' ? rawRecord.text : '') ||
+      ''
+    ).trim();
+    if (!rawText.startsWith('!')) return;
+
+    const nativeReceivedAtMs =
+      meta.nativeReceivedAtMs !== undefined
+        ? meta.nativeReceivedAtMs
+        : typeof raw.nativeReceivedAtMs === 'number' &&
+          Number.isFinite(raw.nativeReceivedAtMs) &&
+          raw.nativeReceivedAtMs > 0
+        ? raw.nativeReceivedAtMs
+        : null;
+    const ipcDelayMs =
+      meta.ipcDelayMs !== undefined
+        ? meta.ipcDelayMs
+        : nativeReceivedAtMs !== null
+        ? Math.max(0, Date.now() - nativeReceivedAtMs)
+        : null;
+
+    const seqMeta = getSequencedMeta(raw);
+    const trace: TikTokCommandPipelineTrace = {
+      traceId: `tt_cmd_${++this.commandTraceCounter}_${Date.now()}`,
+      recordedAtMs: Date.now(),
+      method: method || 'unknown',
+      msgId: typeof raw.msgId === 'string' ? raw.msgId : undefined,
+      username:
+        meta.username ||
+        (typeof raw.username === 'string' ? raw.username : '') ||
+        (typeof raw.nickname === 'string' ? raw.nickname : '') ||
+        'Viewer',
+      commandText: rawText,
+      nativeSessionId: seqMeta ? seqMeta.sessionId : null,
+      nativeSequence: seqMeta ? seqMeta.sequence : null,
+      nativeDeliveryMode: meta.nativeDeliveryMode,
+      ownershipReason: meta.ownershipReason,
+      nativeReceivedAtMs,
+      ipcDelayMs,
+      staleIpcBacklog: meta.staleIpcBacklog,
+      commandsAllowed: meta.commandsAllowed,
+      sideEffectsAllowed: meta.sideEffectsAllowed,
+      displayOnly: meta.displayOnly,
+      ttsAllowed: meta.ttsAllowed,
+      sfxAllowed: meta.sfxAllowed,
+      eventId: meta.eventId,
+      outcome: meta.outcome,
+    };
+
+    this.commandDiagnostics.push(trace);
+    if (this.commandDiagnostics.length > MAX_COMMAND_DIAGNOSTICS) {
+      this.commandDiagnostics.shift();
     }
   }
 

@@ -27,9 +27,11 @@ import {
 } from './musicCatalogProviders';
 import type {
   CanonicalTrackStatus,
+  CatalogFailureCategory,
   MusicCatalogContext,
   MusicProviderStatus,
   NormalizedTrack,
+  TrackRejectionCategory,
 } from './musicProviderTypes';
 import { playbackCoordinator } from './playbackCoordinator';
 import {
@@ -95,6 +97,7 @@ export interface SongRequestItem {
   copyrightNotice?: string;
   attribution?: string;
   canonicalStatus?: CanonicalTrackStatus;
+  rejectionCategory?: TrackRejectionCategory;
   commercialCleared?: boolean;
   localAssetId?: string;
   localSessionTrackId?: string;
@@ -433,6 +436,58 @@ export function classifyLiveTransportStatus(
     reason: `Unhandled transport state (${state || 'unknown'}).`,
   };
 }
+
+export type SongRequestCommandStageStatus =
+  | 'accepted'
+  | 'blocked'
+  | 'completed'
+  | 'queued'
+  | 'failed';
+
+export type SongRequestCommandBlockReason =
+  | 'disabled'
+  | 'replay'
+  | 'commands_blocked'
+  | 'disconnected'
+  | 'watermark'
+  | 'expired'
+  | 'duplicate'
+  | 'unauthorized_host'
+  | 'host_already_playing'
+  | 'policy_rejected'
+  | 'not_found'
+  | 'license_rejected'
+  | 'duration_too_short'
+  | 'stream_unavailable'
+  | 'metadata_only'
+  | 'playback_failed';
+
+export interface SongRequestCommandDiagnostic {
+  traceId: string;
+  receivedAtMs: number;
+  completedAtMs?: number;
+  eventId: string;
+  username: string;
+  command: string;
+  query: string;
+  rawText: string;
+  isSimulation: boolean;
+  nativeDeliveryMode?: StreamEvent['nativeDeliveryMode'];
+  commandsAllowed?: boolean;
+  sideEffectsAllowed?: boolean;
+  displayOnly?: boolean;
+  ipcDelayMs: number | null;
+  transportLifecyclePhase: LiveTransportLifecyclePhase;
+  isLiveChatConnected: boolean;
+  status: SongRequestCommandStageStatus;
+  reason?: SongRequestCommandBlockReason;
+  detail: string;
+  resolvedProvider?: SongRequestProvider;
+  resolvedTrackTitle?: string;
+  queuePosition?: number;
+}
+
+const MAX_COMMAND_DIAGNOSTICS = 50;
 
 type SongRequestListener = (state: SongRequestState) => void;
 
@@ -975,6 +1030,8 @@ export class SongRequestEngine {
   private html5MetadataWaitTimeoutMs = HTML5_METADATA_WAIT_TIMEOUT_MS;
   private activeLocalObjectUrl: string | null = null;
   private coordinatorUnsubscribe: (() => void) | null = null;
+  private commandDiagnostics: SongRequestCommandDiagnostic[] = [];
+  private commandTraceCounter = 0;
 
   constructor(
     orchestrator: MusicCatalogOrchestrator = musicCatalogOrchestrator,
@@ -2368,7 +2425,7 @@ export class SongRequestEngine {
         return classification;
       }
 
-      if (enteringFreshSession || resumingInterruption) {
+      if (enteringFreshSession) {
         this.liveSessionWatermarkMs = Math.max(this.liveSessionWatermarkMs, timestampMs);
       }
 
@@ -2456,6 +2513,77 @@ export class SongRequestEngine {
     });
   }
 
+  public getCommandDiagnostics(): SongRequestCommandDiagnostic[] {
+    return this.commandDiagnostics.map((entry) => ({ ...entry }));
+  }
+
+  public clearCommandDiagnostics(): void {
+    this.commandDiagnostics = [];
+  }
+
+  private recordCommandDiagnostic(
+    event: StreamEvent,
+    status: SongRequestCommandStageStatus,
+    detail: string,
+    reason?: SongRequestCommandBlockReason
+  ): string {
+    const rawText = (event.detail || '').trim();
+    const parts = rawText.split(/\s+/);
+    const command = (parts[0] || '').toLowerCase();
+    const query = parts.slice(1).join(' ').trim();
+    const nativeReceivedAtMs =
+      typeof event.nativeReceivedAtMs === 'number' &&
+      Number.isFinite(event.nativeReceivedAtMs) &&
+      event.nativeReceivedAtMs > 0
+        ? event.nativeReceivedAtMs
+        : null;
+    const ipcDelayMs =
+      nativeReceivedAtMs !== null ? Math.max(0, Date.now() - nativeReceivedAtMs) : null;
+
+    const traceId = `sr_cmd_${++this.commandTraceCounter}_${Date.now()}`;
+    const entry: SongRequestCommandDiagnostic = {
+      traceId,
+      receivedAtMs: Date.now(),
+      eventId: event.id,
+      username: event.username || 'Viewer',
+      command,
+      query,
+      rawText,
+      isSimulation: Boolean(event.isSimulation),
+      nativeDeliveryMode: event.nativeDeliveryMode,
+      commandsAllowed: event.commandsAllowed,
+      sideEffectsAllowed: event.sideEffectsAllowed,
+      displayOnly: event.displayOnly,
+      ipcDelayMs,
+      transportLifecyclePhase: this.transportLifecyclePhase,
+      isLiveChatConnected: this.state.isLiveChatConnected,
+      status,
+      ...(reason ? { reason } : {}),
+      detail,
+    };
+
+    this.commandDiagnostics.push(entry);
+    if (this.commandDiagnostics.length > MAX_COMMAND_DIAGNOSTICS) {
+      this.commandDiagnostics.shift();
+    }
+    return traceId;
+  }
+
+  private updateCommandDiagnostic(
+    traceId: string | undefined,
+    patch: Partial<
+      Pick<
+        SongRequestCommandDiagnostic,
+        'status' | 'reason' | 'detail' | 'completedAtMs' | 'resolvedProvider' | 'resolvedTrackTitle' | 'queuePosition'
+      >
+    >
+  ): void {
+    if (!traceId) return;
+    const target = this.commandDiagnostics.find((item) => item.traceId === traceId);
+    if (!target) return;
+    Object.assign(target, patch, { completedAtMs: patch.completedAtMs ?? Date.now() });
+  }
+
   // Subscribe to Mode A & Mode B chat events on streamEventBus
   private startChatCommandListener() {
     if (this.busUnsubscribe) {
@@ -2463,17 +2591,56 @@ export class SongRequestEngine {
     }
     this.busUnsubscribe = streamEventBus.subscribe((event: StreamEvent) => {
       if (event.type !== 'chat') return;
-      if (!this.state.policy.enabled) return;
+      const message = (event.detail || '').trim();
+      const isCommandMessage = message.startsWith('!');
+
+      if (!this.state.policy.enabled) {
+        if (isCommandMessage) {
+          this.recordCommandDiagnostic(
+            event,
+            'blocked',
+            'Subsistem Song Request sedang dinonaktifkan.',
+            'disabled'
+          );
+        }
+        return;
+      }
+
       // Event replay dilarang memicu command; untuk event LIVE aktif, hormati commandsAllowed
       // agar command (!play, !sr, !next, !queue) tetap berjalan walau TTS/SFX sudah ditangani native.
       if (event.nativeDeliveryMode === 'replay') {
+        if (isCommandMessage) {
+          this.recordCommandDiagnostic(
+            event,
+            'blocked',
+            'Event replay diblokir agar backlog historis tidak memicu pemutaran lagu.',
+            'replay'
+          );
+        }
         return;
       }
+
       if (typeof event.commandsAllowed === 'boolean') {
         if (!event.commandsAllowed) {
+          if (isCommandMessage) {
+            this.recordCommandDiagnostic(
+              event,
+              'blocked',
+              'commandsAllowed=false dari ownership transport (stale-session/duplicate/replay).',
+              'commands_blocked'
+            );
+          }
           return;
         }
       } else if (event.displayOnly === true || event.sideEffectsAllowed === false) {
+        if (isCommandMessage) {
+          this.recordCommandDiagnostic(
+            event,
+            'blocked',
+            'Event displayOnly/non-sideEffect tanpa commandsAllowed=true ditolak.',
+            'commands_blocked'
+          );
+        }
         return;
       }
 
@@ -2483,23 +2650,65 @@ export class SongRequestEngine {
         this.transportLifecyclePhase !== 'uninitialized' &&
         (this.transportLifecyclePhase !== 'connected' || !this.state.isLiveChatConnected)
       ) {
+        if (isCommandMessage) {
+          this.recordCommandDiagnostic(
+            event,
+            'blocked',
+            `Transport LIVE belum connected (phase=${this.transportLifecyclePhase}).`,
+            'disconnected'
+          );
+        }
         return;
       }
 
       const eventTs = Number(event.timestamp);
       if (!isSim && Number.isFinite(eventTs) && eventTs > 0) {
         if (this.liveSessionWatermarkMs > 0 && eventTs < this.liveSessionWatermarkMs - 2000) {
+          if (isCommandMessage) {
+            this.recordCommandDiagnostic(
+              event,
+              'blocked',
+              `Event lebih lama dari watermark sesi LIVE (${eventTs} < ${this.liveSessionWatermarkMs - 2000}).`,
+              'watermark'
+            );
+          }
           return;
         }
-        if (Date.now() - eventTs > 60_000) {
+        const hasActiveWatermarkedCommand =
+          event.commandsAllowed === true && this.liveSessionWatermarkMs > 0;
+        const hasNativeLiveBridgeCommand =
+          event.commandsAllowed === true &&
+          typeof event.nativeReceivedAtMs === 'number' &&
+          Number.isFinite(event.nativeReceivedAtMs) &&
+          event.nativeReceivedAtMs > 0;
+        const maxCommandAgeMs =
+          hasActiveWatermarkedCommand || hasNativeLiveBridgeCommand ? 900_000 : 60_000;
+        if (Date.now() - eventTs > maxCommandAgeMs) {
+          if (isCommandMessage) {
+            this.recordCommandDiagnostic(
+              event,
+              'blocked',
+              `Usia event melewati batas aman (${Math.round((Date.now() - eventTs) / 1000)}s > ${Math.round(maxCommandAgeMs / 1000)}s).`,
+              'expired'
+            );
+          }
           return;
         }
       }
 
-      if (this.isDuplicateChatEvent(event.id)) return;
+      if (this.isDuplicateChatEvent(event.id)) {
+        if (isCommandMessage) {
+          this.recordCommandDiagnostic(
+            event,
+            'blocked',
+            `Event duplikat (${event.id}) sudah pernah diproses.`,
+            'duplicate'
+          );
+        }
+        return;
+      }
 
-      const message = (event.detail || '').trim();
-      if (!message.startsWith('!')) return;
+      if (!isCommandMessage) return;
 
       const parts = message.split(/\s+/);
       const command = (parts[0] || '').toLowerCase();
@@ -2517,30 +2726,75 @@ export class SongRequestEngine {
               this.state.currentTrack &&
               (this.state.playbackStatus === 'paused' || this.state.playbackStatus === 'stopped')
             ) {
+              const traceId = this.recordCommandDiagnostic(
+                event,
+                'completed',
+                'Host melanjutkan pemutaran lagu aktif (!play tanpa argumen).'
+              );
+              this.updateCommandDiagnostic(traceId, {
+                status: 'completed',
+                resolvedProvider: this.state.currentTrack.provider,
+                resolvedTrackTitle: this.state.currentTrack.title,
+              });
               void this.resume();
               return;
             }
             if (!this.state.currentTrack && this.state.queue.length > 0) {
+              this.recordCommandDiagnostic(
+                event,
+                'completed',
+                'Host memulai lagu berikutnya dari antrean (!play tanpa argumen).'
+              );
               void this.playNextPlayableFromQueue();
               return;
             }
             if (this.state.isPlaying && this.state.currentTrack) {
               // Sudah aktif memutar: jangan toggle pause secara tidak konsisten.
+              this.recordCommandDiagnostic(
+                event,
+                'blocked',
+                'Lagu sedang aktif diputar oleh host.',
+                'host_already_playing'
+              );
               return;
             }
           }
-          void this.handlePlayCommand(requester, '', isSim);
+          const traceId = this.recordCommandDiagnostic(
+            event,
+            'accepted',
+            'Perintah !play tanpa query diteruskan ke validasi.'
+          );
+          void this.handlePlayCommand(requester, '', isSim, traceId);
           return;
         }
-        void this.handlePlayCommand(requester, query, isSim);
+        const traceId = this.recordCommandDiagnostic(
+          event,
+          'accepted',
+          `Perintah ${command} diterima untuk query "${query}".`
+        );
+        void this.handlePlayCommand(requester, query, isSim, traceId);
       } else if (command === '!next' || command === '!skip') {
         // Fail-closed: !next / !skip melalui chat HANYA dieksekusi jika pengirim terverifikasi oleh transport sebagai owner room.
         if (this.isAuthorizedHostChatSender(event)) {
-          void this.handleSkipCommand(requester, isSim);
+          const traceId = this.recordCommandDiagnostic(
+            event,
+            'accepted',
+            `Host terverifikasi menjalankan ${command}.`
+          );
+          void this.handleSkipCommand(requester, isSim, traceId);
+        } else {
+          this.recordCommandDiagnostic(
+            event,
+            'blocked',
+            `${command} dari @${requester} ditolak karena bukan host/owner room terverifikasi.`,
+            'unauthorized_host'
+          );
         }
       } else if (command === '!queue') {
+        this.recordCommandDiagnostic(event, 'completed', 'Menampilkan ringkasan antrean (!queue).');
         this.handleQueueCommand(isSim);
       } else if (command === '!np' || command === '!nowplaying') {
+        this.recordCommandDiagnostic(event, 'completed', 'Menampilkan lagu aktif (!np).');
         this.handleNowPlayingCommand(isSim);
       }
     });
@@ -2675,6 +2929,7 @@ export class SongRequestEngine {
       copyrightNotice: track.licenseInfo.attributionText,
       attribution: track.attribution,
       canonicalStatus: track.status,
+      ...(track.rejectionCategory ? { rejectionCategory: track.rejectionCategory } : {}),
       commercialCleared: track.licenseInfo.commercialCleared,
       ...(playable && track.playbackSource?.localAssetId
         ? { localAssetId: track.playbackSource.localAssetId }
@@ -2795,6 +3050,7 @@ export class SongRequestEngine {
     item?: SongRequestItem;
     candidates?: SongRequestItem[];
     metadataFallback?: SongRequestItem;
+    failureCategory?: CatalogFailureCategory;
     error?: string;
     providerNote?: string;
   }> {
@@ -2819,6 +3075,7 @@ export class SongRequestEngine {
           item: primaryItem,
           candidates: playableList,
           ...(metadataRef ? { metadataFallback: metadataRef } : {}),
+          ...(summary.failureCategory ? { failureCategory: summary.failureCategory } : {}),
           ...(summary.bestPlayable ? {} : { error: summary.errorMessage }),
         };
       }
@@ -2828,11 +3085,15 @@ export class SongRequestEngine {
           item: primaryItem,
           candidates: isPlayableSongRequestItem(primaryItem) ? [primaryItem] : [],
           ...(!isPlayableSongRequestItem(primaryItem) ? { metadataFallback: primaryItem } : {}),
+          ...(summary.failureCategory ? { failureCategory: summary.failureCategory } : {}),
           ...(summary.bestPlayable ? {} : { error: summary.errorMessage }),
         };
       }
       if (summary.errorMessage) {
-        return { error: summary.errorMessage };
+        return {
+          failureCategory: summary.failureCategory || 'not_found',
+          error: summary.errorMessage,
+        };
       }
     }
 
@@ -2973,8 +3234,14 @@ export class SongRequestEngine {
   public async handlePlayCommand(
     username: string,
     query: string,
-    isSimulation: boolean = false
-  ): Promise<{ success: boolean; item?: SongRequestItem; error?: string }> {
+    isSimulation: boolean = false,
+    traceId?: string
+  ): Promise<{
+    success: boolean;
+    item?: SongRequestItem;
+    failureCategory?: CatalogFailureCategory;
+    error?: string;
+  }> {
     const commandSessionGen = this.sessionGeneration;
     const cleanQuery = (query || '').trim();
     const policyCheck = this.validatePolicy(cleanQuery, username, isSimulation);
@@ -2990,6 +3257,11 @@ export class SongRequestEngine {
           playbackStarted: false,
           playbackSummary: 'Pemutaran tidak dijalankan.',
         }),
+      });
+      this.updateCommandDiagnostic(traceId, {
+        status: 'failed',
+        reason: 'policy_rejected',
+        detail: errMsg,
       });
       this.announce(`[${isSimulation ? 'SIMULASI' : 'LIVE'}] @${username}: ${errMsg}`);
       return { success: false, error: errMsg };
@@ -3008,9 +3280,15 @@ export class SongRequestEngine {
 
     const resolution = await this.resolveSongFromProviders(cleanQuery, username);
     if (commandSessionGen !== this.sessionGeneration) {
+      const cancelMsg = 'Permintaan lagu dibatalkan karena sesi LIVE telah berakhir atau berpindah.';
+      this.updateCommandDiagnostic(traceId, {
+        status: 'failed',
+        reason: 'disconnected',
+        detail: cancelMsg,
+      });
       return {
         success: false,
-        error: 'Permintaan lagu dibatalkan karena sesi LIVE telah berakhir atau berpindah.',
+        error: cancelMsg,
       };
     }
 
@@ -3022,6 +3300,7 @@ export class SongRequestEngine {
 
     if (candidatePool.length === 0) {
       const errMsg = resolution.error || `Sumber lagu "${cleanQuery}" tidak ditemukan.`;
+      const failureCategory: CatalogFailureCategory = resolution.failureCategory || 'not_found';
       this.updateState({
         audioSourceResolved: false,
         ...(wasIdleBeforeSearch ? { playbackStatus: 'idle' } : {}),
@@ -3029,13 +3308,18 @@ export class SongRequestEngine {
         lastTestPipelineResult: this.buildPipelineResult(cleanQuery, username, isSimulation, policyCheck, {
           resolved: false,
           resolveSummary: errMsg,
-          resolveDetail: `YT key: ${this.youtubeApiKey ? 'set' : 'missing'}, Spotify token: ${this.spotifyAccessToken ? 'set' : 'missing'}`,
+          resolveDetail: `FailureCategory: ${failureCategory} | YT key: ${this.youtubeApiKey ? 'set' : 'missing'}, Spotify token: ${this.spotifyAccessToken ? 'set' : 'missing'}`,
           playbackStarted: false,
           playbackSummary: 'Pemutaran dibatalkan karena sumber tidak tersedia.',
         }),
       });
+      this.updateCommandDiagnostic(traceId, {
+        status: 'failed',
+        reason: failureCategory,
+        detail: errMsg,
+      });
       this.announce(`❌ [${isSimulation ? 'SIMULASI' : 'LIVE'}] @${username}: ${errMsg}`);
-      return { success: false, error: errMsg };
+      return { success: false, failureCategory, error: errMsg };
     }
 
     const playableCandidates = candidatePool.filter((cand) => isPlayableSongRequestItem(cand));
@@ -3048,7 +3332,7 @@ export class SongRequestEngine {
       this.state.playbackStatus === 'error' ||
       this.state.playbackStatus === 'waiting_for_source';
 
-    // Metadata-only catalog entries (YouTube Music, YouTube, Spotify) MUST NOT enter playback queue
+    // Metadata-only or policy-rejected catalog entries MUST NOT enter playback queue
     // and MUST NOT consume viewer cooldown.
     if (playableCandidates.length === 0) {
       const fallbackItem = resolution.metadataFallback || candidatePool[0];
@@ -3057,6 +3341,8 @@ export class SongRequestEngine {
         playable: false,
         audioUrl: undefined,
       };
+      const failureCategory: CatalogFailureCategory =
+        resolution.failureCategory || fallbackItem.rejectionCategory || 'metadata_only';
       const errMsg = buildMetadataPlaybackUnavailableMessage(metadataRefItem);
       this.updateState({
         audioSourceResolved: false,
@@ -3072,13 +3358,27 @@ export class SongRequestEngine {
         lastTestPipelineResult: this.buildPipelineResult(cleanQuery, username, isSimulation, policyCheck, {
           resolved: false,
           resolveSummary: errMsg,
-          resolveDetail: `Provider: ${metadataRefItem.provider} | SourceType: ${metadataRefItem.sourceType} | Playable: false | ExternalUrl: ${metadataRefItem.externalUrl || '-'}`,
+          resolveDetail: `Provider: ${metadataRefItem.provider} | SourceType: ${metadataRefItem.sourceType} | FailureCategory: ${failureCategory} | Playable: false | ExternalUrl: ${metadataRefItem.externalUrl || '-'}`,
           playbackStarted: false,
-          playbackSummary: 'Playback otomatis tidak tersedia untuk item metadata katalog.',
+          playbackSummary:
+            failureCategory === 'license_rejected'
+              ? 'Ditolak karena lisensi trek tidak lolos clearance komersial LIVE.'
+              : failureCategory === 'duration_too_short'
+              ? 'Ditolak karena durasi trek kurang dari minimum full-length.'
+              : failureCategory === 'stream_unavailable'
+              ? 'Ditolak karena stream audio provider tidak tersedia/valid.'
+              : 'Playback otomatis tidak tersedia untuk item metadata katalog.',
         }),
       });
+      this.updateCommandDiagnostic(traceId, {
+        status: 'failed',
+        reason: failureCategory,
+        detail: errMsg,
+        resolvedProvider: metadataRefItem.provider,
+        resolvedTrackTitle: metadataRefItem.title,
+      });
       this.announce(`⚠️ [${isSimulation ? 'SIMULASI' : 'LIVE'}] @${username}: ${errMsg}`);
-      return { success: false, item: metadataRefItem, error: errMsg };
+      return { success: false, item: metadataRefItem, failureCategory, error: errMsg };
     }
 
     if (isIdle) {
@@ -3087,6 +3387,11 @@ export class SongRequestEngine {
 
       for (let idx = 0; idx < maxAttempts; idx++) {
         if (commandSessionGen !== this.sessionGeneration) {
+          this.updateCommandDiagnostic(traceId, {
+            status: 'failed',
+            reason: 'disconnected',
+            detail: 'Permintaan lagu dibatalkan karena sesi LIVE berubah.',
+          });
           return {
             success: false,
             error: 'Permintaan lagu dibatalkan karena sesi LIVE berubah.',
@@ -3095,6 +3400,11 @@ export class SongRequestEngine {
         const candidate = playableCandidates[idx];
         const streamCheck = await this.verifyCandidateStreamIfConfigured(candidate);
         if (commandSessionGen !== this.sessionGeneration) {
+          this.updateCommandDiagnostic(traceId, {
+            status: 'failed',
+            reason: 'disconnected',
+            detail: 'Permintaan lagu dibatalkan karena sesi LIVE berubah.',
+          });
           return {
             success: false,
             error: 'Permintaan lagu dibatalkan karena sesi LIVE berubah.',
@@ -3107,6 +3417,11 @@ export class SongRequestEngine {
 
         const started = await this.playItem(candidate);
         if (commandSessionGen !== this.sessionGeneration) {
+          this.updateCommandDiagnostic(traceId, {
+            status: 'failed',
+            reason: 'disconnected',
+            detail: 'Pemutaran dibatalkan karena sesi LIVE berubah.',
+          });
           return {
             success: false,
             error: 'Pemutaran dibatalkan karena sesi LIVE berubah.',
@@ -3115,6 +3430,7 @@ export class SongRequestEngine {
         if (started) {
           // Consume cooldown ONLY after a valid, playable audio source starts cleanly.
           this.userLastRequestTime.set(username, Date.now());
+          const playedTrack = this.state.currentTrack || candidate;
           this.updateState({
             audioSourceResolved: true,
             lastCatalogReference: null,
@@ -3130,10 +3446,16 @@ export class SongRequestEngine {
               }${idx > 0 ? ` setelah fallback ke kandidat #${idx + 1}` : ''}`,
             }),
           });
+          this.updateCommandDiagnostic(traceId, {
+            status: 'completed',
+            detail: `Memutar "${playedTrack.title}" (${formatCatalogPlatformLabel(playedTrack)}).`,
+            resolvedProvider: playedTrack.provider,
+            resolvedTrackTitle: playedTrack.title,
+          });
           this.announce(
             `🎵 [${isSimulation ? 'SIMULASI' : 'LIVE'}] @${username} memutar "${candidate.title}"`
           );
-          return { success: true, item: this.state.currentTrack || candidate };
+          return { success: true, item: playedTrack };
         }
 
         failureReasons.push(
@@ -3161,8 +3483,15 @@ export class SongRequestEngine {
           playbackSummary: combinedErr,
         }),
       });
+      this.updateCommandDiagnostic(traceId, {
+        status: 'failed',
+        reason: 'playback_failed',
+        detail: combinedErr,
+        resolvedProvider: playableCandidates[0]?.provider,
+        resolvedTrackTitle: playableCandidates[0]?.title,
+      });
       this.announce(`⚠️ [${isSimulation ? 'SIMULASI' : 'LIVE'}] @${username}: ${combinedErr}`);
-      return { success: false, item: playableCandidates[0], error: combinedErr };
+      return { success: false, item: playableCandidates[0], failureCategory: 'stream_unavailable', error: combinedErr };
     }
 
     // Queueing (when another song is currently playing): verify stream if strict verification enabled
@@ -3209,8 +3538,15 @@ export class SongRequestEngine {
           playbackSummary: 'Gagal menambahkan ke antrean karena verifikasi stream gagal.',
         }),
       });
+      this.updateCommandDiagnostic(traceId, {
+        status: 'failed',
+        reason: 'stream_unavailable',
+        detail: errMsg,
+        resolvedProvider: playableCandidates[0]?.provider,
+        resolvedTrackTitle: playableCandidates[0]?.title,
+      });
       this.announce(`⚠️ [${isSimulation ? 'SIMULASI' : 'LIVE'}] @${username}: ${errMsg}`);
-      return { success: false, item: playableCandidates[0], error: errMsg };
+      return { success: false, item: playableCandidates[0], failureCategory: 'stream_unavailable', error: errMsg };
     }
 
     // Consume cooldown ONLY after a valid, playable audio source is queued.
@@ -3228,6 +3564,13 @@ export class SongRequestEngine {
         playbackQueued: true,
         playbackSummary: 'Lagu masuk antrean playback; menunggu giliran pemutaran.',
       }),
+    });
+    this.updateCommandDiagnostic(traceId, {
+      status: 'queued',
+      detail: `Ditambahkan ke antrean #${newQueue.length}: "${chosenCandidate.title}" (${formatCatalogPlatformLabel(chosenCandidate)}).`,
+      resolvedProvider: chosenCandidate.provider,
+      resolvedTrackTitle: chosenCandidate.title,
+      queuePosition: newQueue.length,
     });
     this.announce(
       `🎵 [${isSimulation ? 'SIMULASI' : 'LIVE'}] @${username} menambahkan "${chosenCandidate.title}" ke antrean (#${newQueue.length}).`
@@ -4056,7 +4399,11 @@ export class SongRequestEngine {
     };
   }
 
-  public async handleSkipCommand(username: string = 'Streamer', isSimulation: boolean = false): Promise<boolean> {
+  public async handleSkipCommand(
+    username: string = 'Streamer',
+    isSimulation: boolean = false,
+    traceId?: string
+  ): Promise<boolean> {
     this.activeFailureRecoveryId = 0;
     this.handlingPlaybackFailure = false;
     this.html5PreparingPlaybackGen = -1;
@@ -4075,6 +4422,11 @@ export class SongRequestEngine {
       skipGen !== this.playbackGeneration ||
       this.isSessionTerminated()
     ) {
+      this.updateCommandDiagnostic(traceId, {
+        status: 'failed',
+        reason: 'disconnected',
+        detail: 'Skip dibatalkan karena sesi LIVE berubah atau dihentikan.',
+      });
       return false;
     }
 
@@ -4090,6 +4442,10 @@ export class SongRequestEngine {
         audioRoutedToStream: false,
         lastError: null,
       });
+      this.updateCommandDiagnostic(traceId, {
+        status: 'completed',
+        detail: `Skip oleh @${username}: antrean kosong — pemutaran dihentikan.`,
+      });
       this.announce(
         `⏭️ [${isSimulation ? 'SIMULASI' : 'LIVE'}] @${username}: Antrean kosong — pemutaran dihentikan.`
       );
@@ -4099,6 +4455,11 @@ export class SongRequestEngine {
     this.updateState({ lastError: null });
     const advancement = await this.playNextPlayableFromQueue();
     if (startSessionGen !== this.sessionGeneration || advancement.preempted) {
+      this.updateCommandDiagnostic(traceId, {
+        status: 'failed',
+        reason: 'disconnected',
+        detail: 'Skip dibatalkan karena sesi/pemutaran digantikan.',
+      });
       return false;
     }
     if (advancement.started && advancement.playedTrack) {
@@ -4110,6 +4471,12 @@ export class SongRequestEngine {
         notes.push(`${advancement.failedCount} lagu gagal dilewati`);
       }
       const skipNote = notes.length > 0 ? ` (${notes.join(', ')})` : '';
+      this.updateCommandDiagnostic(traceId, {
+        status: 'completed',
+        detail: `Di-skip oleh @${username}. Memutar "${advancement.playedTrack.title}".`,
+        resolvedProvider: advancement.playedTrack.provider,
+        resolvedTrackTitle: advancement.playedTrack.title,
+      });
       this.announce(
         `⏭️ [${isSimulation ? 'SIMULASI' : 'LIVE'}] Di-skip oleh @${username}. Memutar: "${advancement.playedTrack.title}"${skipNote}.`
       );
@@ -4120,6 +4487,11 @@ export class SongRequestEngine {
       advancement.lastFailureMessage ||
       this.state.lastError ||
       'Tidak ada lagu playable tersisa dalam antrean.';
+    this.updateCommandDiagnostic(traceId, {
+      status: 'failed',
+      reason: 'playback_failed',
+      detail: failSummary,
+    });
     this.announce(`⚠️ [${isSimulation ? 'SIMULASI' : 'LIVE'}] @${username}: ${failSummary}`);
     return false;
   }

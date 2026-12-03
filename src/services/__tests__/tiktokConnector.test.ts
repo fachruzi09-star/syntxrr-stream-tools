@@ -2392,11 +2392,12 @@ async function runBatch3bReplayAndIsolationTests(): Promise<void> {
       assertEqual(streamEventBus.getHistory().length, 3, 'Case 16: history now contains 3 items');
 
       // Case 17: Live IPC delivery delayed >12s according to nativeReceivedAtMs becomes displayOnly (no TTS/SFX)
+      // while preserving commandsAllowed=true so background Song Request commands are not dropped.
       eventCb!({
         method: 'WebcastChatMessage',
         msgId: 'stale_chat_5',
         username: 'delayed_viewer',
-        content: 'Pesan tertunda dari WebView pause',
+        content: '!play Neon Background Delayed',
         nativeSessionId: 50,
         nativeSequence: 5,
         nativeDeliveryMode: 'live',
@@ -2407,9 +2408,22 @@ async function runBatch3bReplayAndIsolationTests(): Promise<void> {
       assertEqual(normalSubscriberEvents[1]?.displayOnly, true, 'Case 17: delayed chat marked displayOnly');
       assertEqual(normalSubscriberEvents[1]?.ttsAllowed, false, 'Case 17: delayed chat blocks TTS');
       assertEqual(normalSubscriberEvents[1]?.sfxAllowed, false, 'Case 17: delayed chat blocks SFX');
+      assertEqual(normalSubscriberEvents[1]?.commandsAllowed, true, 'Case 17: delayed chat preserves commandsAllowed=true');
       assertEqual(ttsCalls.length, 1, 'Case 17: stale IPC delivery does NOT trigger TTS');
       assertEqual(sfxCalls.length, 1, 'Case 17: stale IPC delivery does NOT trigger SFX');
       assertEqual(streamEventBus.getHistory().length, 4, 'Case 17: delayed chat added once to history');
+      const cmdTraces = isolationConnector.getCommandDiagnostics();
+      assert(
+        cmdTraces.some(
+          (t) =>
+            t.msgId === 'stale_chat_5' &&
+            t.staleIpcBacklog === true &&
+            t.commandsAllowed === true &&
+            t.ttsAllowed === false &&
+            t.outcome === 'dispatched_to_bus'
+        ),
+        'Case 17: getCommandDiagnostics() records staleIpcBacklog + commandsAllowed=true trace'
+      );
     } finally {
       unsubNormal();
       unsubReplay();

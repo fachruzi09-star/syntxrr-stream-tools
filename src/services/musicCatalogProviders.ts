@@ -10,6 +10,7 @@ import type {
   BackendMusicSourceResponse,
   BackendMusicTrackDto,
   CanonicalTrackStatus,
+  CatalogFailureCategory,
   MusicCatalogAdapter,
   MusicCatalogContext,
   MusicProviderId,
@@ -19,6 +20,7 @@ import type {
   PlayableSourceResolution,
   RightsValidationResult,
   TrackAvailabilityResult,
+  TrackRejectionCategory,
 } from './musicProviderTypes';
 
 const SEARCH_TIMEOUT_MS = 9000;
@@ -1594,12 +1596,25 @@ export interface AudiusTrackResult {
   permalink?: string;
   duration?: number;
   is_streamable?: boolean;
-  license?: string;
-  creative_commons?: {
-    license?: string;
-    allow_commercial?: boolean;
-    allow_derivative?: boolean;
+  is_delete?: boolean;
+  access?: {
+    stream?: boolean;
+    download?: boolean;
   } | null;
+  stream_conditions?: unknown;
+  stream?: {
+    url?: string;
+    mirrors?: string[];
+  } | null;
+  license?: string | null;
+  creative_commons?:
+    | string
+    | {
+        license?: string;
+        allow_commercial?: boolean;
+        allow_derivative?: boolean;
+      }
+    | null;
   artwork?: {
     '150x150'?: string;
     '480x480'?: string;
@@ -1639,95 +1654,239 @@ export function isValidAudiusHttpsOrigin(rawUrl: string | undefined | null): str
   }
 }
 
-export function classifyAudiusCommercialCcLicense(raw: AudiusTrackResult): {
+export type AudiusLicenseClassification =
+  | 'cc0'
+  | 'cc_by'
+  | 'cc_by_sa'
+  | 'oml'
+  | 'all_rights_reserved'
+  | 'cc_nc'
+  | 'cc_nd'
+  | 'pdm'
+  | 'missing_metadata'
+  | 'unrecognized';
+
+export interface AudiusLicenseClassificationResult {
   cleared: boolean;
   kind: CommercialCcLicenseKind;
+  classification: AudiusLicenseClassification;
   label: string;
   licenseUrl?: string;
-} {
+  reasonSummary: string;
+  policyNote?: string;
+}
+
+export function classifyAudiusCommercialCcLicense(
+  raw: AudiusTrackResult
+): AudiusLicenseClassificationResult {
+  const ccString = typeof raw.creative_commons === 'string' ? raw.creative_commons.trim() : '';
   const ccObj =
     raw.creative_commons && typeof raw.creative_commons === 'object' ? raw.creative_commons : null;
+  const rawLicenseString = typeof raw.license === 'string' ? raw.license.trim() : '';
+  const rawText = (ccObj?.license || ccString || rawLicenseString || '').trim();
+
   if (ccObj) {
-    if (ccObj.allow_commercial === false || ccObj.allow_derivative === false) {
+    if (ccObj.allow_commercial === false) {
+      const label = rawText || 'CC NonCommercial (allow_commercial=false)';
       return {
         cleared: false,
         kind: 'rejected',
-        label: (ccObj.license || raw.license || 'Non-Commercial / No-Derivatives').trim(),
+        classification: 'cc_nc',
+        label,
+        reasonSummary: `Lisensi "${label}" melarang penggunaan komersial (allow_commercial=false).`,
+        policyNote: 'Creative Commons NonCommercial tidak memenuhi syarat siaran komersial TikTok LIVE.',
+      };
+    }
+    if (ccObj.allow_derivative === false) {
+      const label = rawText || 'CC NoDerivatives (allow_derivative=false)';
+      return {
+        cleared: false,
+        kind: 'rejected',
+        classification: 'cc_nd',
+        label,
+        reasonSummary: `Lisensi "${label}" melarang karya turunan/sinkronisasi audio siaran (allow_derivative=false).`,
+        policyNote: 'Creative Commons NoDerivatives tidak diizinkan untuk audio stream campuran LIVE.',
       };
     }
   }
 
-  const rawText = (ccObj?.license || raw.license || '').trim();
   if (!rawText) {
     return {
       cleared: false,
       kind: 'rejected',
+      classification: 'missing_metadata',
       label: 'Unverified License (Missing Creative Commons Metadata)',
+      reasonSummary:
+        'Metadata lisensi Audius tidak tersedia sehingga tidak dapat dipastikan lolos clearance CC0 / CC BY / CC BY-SA komersial.',
+      policyNote: 'Metadata lisensi wajib eksplisit (CC0, CC BY, atau CC BY-SA).',
     };
   }
 
   if (/^https:\/\//i.test(rawText)) {
     const classified = classifyCommercialCcLicenseUrl(rawText);
+    const lowerUrl = rawText.toLowerCase();
+    const classification: AudiusLicenseClassification =
+      classified.kind === 'cc0'
+        ? 'cc0'
+        : classified.kind === 'cc_by'
+        ? 'cc_by'
+        : classified.kind === 'cc_by_sa'
+        ? 'cc_by_sa'
+        : classified.kind === 'pdm'
+        ? 'pdm'
+        : lowerUrl.includes('-nc')
+        ? 'cc_nc'
+        : lowerUrl.includes('-nd')
+        ? 'cc_nd'
+        : 'unrecognized';
     return {
       cleared: classified.cleared,
       kind: classified.kind,
+      classification,
       label: classified.label,
       licenseUrl: classified.cleared ? rawText : undefined,
+      reasonSummary: classified.cleared
+        ? `Lisensi ${classified.label} terverifikasi.`
+        : `URL lisensi "${rawText}" tidak lolos clearance CC0 / CC BY / CC BY-SA komersial resmi.`,
     };
   }
 
   const lower = rawText.toLowerCase();
+  const tokenNorm = lower.replace(/[\s_]+/g, '-').replace(/^-+|-+$/g, '');
+
+  // 1. Audius Open Music License (OML): API streaming untuk aplikasi pihak ketiga bersifat personal/non-komersial,
+  // tidak memberi izin komersial / siar ulang ke TikTok LIVE.
+  if (lower === 'oml' || lower.includes('open music license') || /\boml\b/i.test(lower)) {
+    return {
+      cleared: false,
+      kind: 'rejected',
+      classification: 'oml',
+      label: 'Open Music License (OML)',
+      reasonSummary:
+        'Audius Open Music License (OML) hanya mengizinkan streaming API personal/non-komersial di dalam aplikasi dan tidak mencakup izin siar ulang komersial TikTok LIVE (wajib CC0 / CC BY / CC BY-SA).',
+      policyNote:
+        'Open Music License (OML) berlaku sebagai lisensi default streaming API Audius untuk pendengaran personal/non-komersial dan bukan lisensi Creative Commons komersial untuk livestreaming.',
+    };
+  }
+
+  // 2. All Rights Reserved
   if (
     lower.includes('all rights reserved') ||
     lower.includes('all_rights_reserved') ||
-    lower.includes('noncommercial') ||
-    lower.includes('non-commercial') ||
-    lower.includes('noderivatives') ||
-    lower.includes('no-derivatives') ||
-    lower.includes('no derivatives') ||
-    /(?:^|[\s_-])nc(?:$|[\s_-])/i.test(lower) ||
-    /(?:^|[\s_-])nd(?:$|[\s_-])/i.test(lower) ||
-    lower.includes('public domain mark') ||
-    /\bpdm\b/i.test(lower)
+    tokenNorm === 'arr'
   ) {
     return {
       cleared: false,
-      kind: lower.includes('public domain mark') || /\bpdm\b/i.test(lower) ? 'pdm' : 'rejected',
+      kind: 'rejected',
+      classification: 'all_rights_reserved',
       label: rawText,
+      reasonSummary:
+        'Trek berstatus "All Rights Reserved" sehingga tidak mengizinkan siaran ulang musik tanpa izin tertulis pemegang hak.',
+      policyNote: 'All Rights Reserved menolak distribusi/siar ulang komersial pihak ketiga.',
     };
   }
 
-  if (/\bcc[-\s]?0\b/i.test(lower) || /\bcczero\b/i.test(lower) || lower === 'public domain') {
+  // 3. Public Domain Mark (PDM 1.0)
+  if (lower.includes('public domain mark') || /\bpdm\b/i.test(lower)) {
+    return {
+      cleared: false,
+      kind: 'pdm',
+      classification: 'pdm',
+      label: rawText,
+      reasonSummary:
+        'Public Domain Mark (PDM) tidak setara CC0 / CC BY / CC BY-SA terverifikasi untuk clearance otomatis siaran komersial.',
+    };
+  }
+
+  // 4. NonCommercial (CC BY-NC, BY-NC-SA, BY-NC-ND, NC)
+  if (
+    lower.includes('noncommercial') ||
+    lower.includes('non-commercial') ||
+    /(?:^|[\s_-])nc(?:$|[\s_-])/i.test(lower)
+  ) {
+    return {
+      cleared: false,
+      kind: 'rejected',
+      classification: 'cc_nc',
+      label: rawText,
+      reasonSummary: `Lisensi "${rawText}" mengandung pembatasan NonCommercial (NC) sehingga tidak diizinkan pada siaran TikTok LIVE komersial.`,
+      policyNote: 'Varian CC-NC melarang penggunaan pada konten atau siaran yang berpotensi komersial.',
+    };
+  }
+
+  // 5. NoDerivatives (CC BY-ND, ND)
+  if (
+    lower.includes('noderivatives') ||
+    lower.includes('no-derivatives') ||
+    lower.includes('no derivatives') ||
+    /(?:^|[\s_-])nd(?:$|[\s_-])/i.test(lower)
+  ) {
+    return {
+      cleared: false,
+      kind: 'rejected',
+      classification: 'cc_nd',
+      label: rawText,
+      reasonSummary: `Lisensi "${rawText}" mengandung pembatasan NoDerivatives (ND) sehingga tidak diizinkan untuk sinkronisasi campuran audio siaran.`,
+      policyNote: 'Varian CC-ND melarang distribusi adaptasi/mix audio dalam stream.',
+    };
+  }
+
+  // 6. CC0 Public Domain Dedication
+  if (
+    /\bcc[-\s]?0\b/i.test(lower) ||
+    /\bcczero\b/i.test(lower) ||
+    lower === 'public domain' ||
+    tokenNorm === 'cc0'
+  ) {
     return {
       cleared: true,
       kind: 'cc0',
+      classification: 'cc0',
       label: 'CC0 Public Domain',
       licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+      reasonSummary: 'Lisensi CC0 Public Domain terverifikasi untuk pemutaran LIVE komersial.',
     };
   }
 
-  if (/\bcc[-\s]?by[-\s]?sa\b/i.test(lower) || lower.includes('attribution-sharealike') || lower.includes('attribution sharealike')) {
+  // 7. CC BY-SA (check before CC BY)
+  if (
+    /\bcc[-\s]?by[-\s]?sa\b/i.test(lower) ||
+    tokenNorm === 'by-sa' ||
+    lower.includes('attribution-sharealike') ||
+    lower.includes('attribution sharealike')
+  ) {
     return {
       cleared: true,
       kind: 'cc_by_sa',
+      classification: 'cc_by_sa',
       label: 'CC BY-SA',
       licenseUrl: 'https://creativecommons.org/licenses/by-sa/4.0/',
+      reasonSummary: 'Lisensi CC BY-SA terverifikasi untuk pemutaran LIVE dengan atribusi.',
     };
   }
 
-  if (/\bcc[-\s]?by\b/i.test(lower) || /\battribution\b/i.test(lower)) {
+  // 8. CC BY (official string e.g. "CC BY", "Attribution", or Audius schema token "BY")
+  if (
+    /\bcc[-\s]?by\b/i.test(lower) ||
+    tokenNorm === 'by' ||
+    /\battribution\b/i.test(lower)
+  ) {
     return {
       cleared: true,
       kind: 'cc_by',
+      classification: 'cc_by',
       label: 'CC BY',
       licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+      reasonSummary: 'Lisensi CC BY terverifikasi untuk pemutaran LIVE dengan atribusi.',
     };
   }
 
   return {
     cleared: false,
     kind: 'rejected',
+    classification: 'unrecognized',
     label: rawText,
+    reasonSummary: `Lisensi "${rawText}" tidak termasuk CC0, CC BY, atau CC BY-SA komersial resmi.`,
   };
 }
 
@@ -1804,7 +1963,10 @@ export class AudiusCatalogAdapter implements MusicCatalogAdapter {
     const hasValidDuration = hasKnownDuration && rawDuration >= MIN_FULL_LENGTH_DURATION_SEC;
 
     const lic = classifyAudiusCommercialCcLicense(raw);
-    const streamable = raw.is_streamable !== false;
+    const deleted = raw.is_delete === true;
+    const accessStreamDenied = raw.access?.stream === false;
+    const streamGated = Boolean(raw.stream_conditions) && raw.access?.stream !== true;
+    const streamable = !deleted && raw.is_streamable !== false && !accessStreamDenied && !streamGated;
     const validOrigin = isValidAudiusHttpsOrigin(discoveryOrigin);
     const candidateStreamUrl = validOrigin
       ? `${validOrigin}/v1/tracks/${encodeURIComponent(trackIdRaw)}/stream?app_name=${AUDIUS_APP_NAME}`
@@ -1823,6 +1985,16 @@ export class AudiusCatalogAdapter implements MusicCatalogAdapter {
         ? 'unavailable'
         : 'playable';
 
+    const rejectionCategory: TrackRejectionCategory | undefined = !lic.cleared
+      ? 'license_rejected'
+      : isShortClip
+      ? 'duration_too_short'
+      : !hasKnownDuration
+      ? 'metadata_only'
+      : !streamable || !validStreamUrl
+      ? 'stream_unavailable'
+      : undefined;
+
     const playable = status === 'playable' && lic.cleared && hasValidDuration && Boolean(validStreamUrl);
     const permalinkPath = (raw.permalink || '').trim();
     const externalUrl = permalinkPath.startsWith('/')
@@ -1837,6 +2009,20 @@ export class AudiusCatalogAdapter implements MusicCatalogAdapter {
         ? raw.artwork!['150x150']!.trim()
         : undefined;
     const attributionText = `${title} — ${artist} (${lic.label} · Audius)`;
+
+    const unavailabilityReason = !lic.cleared
+      ? `Trek Audius "${title}" ditolak (${lic.label}): ${lic.reasonSummary}`
+      : isShortClip
+      ? `Durasi trek Audius "${title}" (${rawDuration} detik) kurang dari minimum full-length (${MIN_FULL_LENGTH_DURATION_SEC} detik).`
+      : !hasKnownDuration
+      ? `Durasi trek Audius "${title}" tidak tersedia dari metadata sehingga tidak diputar pada siaran LIVE.`
+      : deleted
+      ? `Trek Audius "${title}" telah dihapus dari katalog.`
+      : accessStreamDenied || streamGated
+      ? `Trek Audius "${title}" bersifat gated atau akses stream dibatasi oleh artis.`
+      : !streamable || !validStreamUrl
+      ? `Trek Audius "${title}" menonaktifkan streaming API (is_streamable=false) atau URL stream tidak valid.`
+      : undefined;
 
     return {
       trackId: `audius_${trackIdRaw}`,
@@ -1863,6 +2049,7 @@ export class AudiusCatalogAdapter implements MusicCatalogAdapter {
         isPreviewClip: isShortClip || undefined,
         attributionRequired: true,
         attributionText,
+        ...(lic.policyNote ? { policyNote: lic.policyNote } : {}),
       },
       availability: playable
         ? 'available'
@@ -1873,15 +2060,8 @@ export class AudiusCatalogAdapter implements MusicCatalogAdapter {
         : 'unavailable',
       status,
       playable,
-      unavailabilityReason: !lic.cleared
-        ? `Trek Audius "${title}" ditolak karena lisensi "${lic.label}" tidak lolos clearance CC komersial (hanya CC0 / CC BY / CC BY-SA).`
-        : isShortClip
-        ? `Durasi trek Audius (${rawDuration} detik) kurang dari minimum full-length (${MIN_FULL_LENGTH_DURATION_SEC} detik).`
-        : !hasKnownDuration
-        ? 'Durasi trek Audius tidak tersedia dari metadata sehingga tidak diputar pada siaran LIVE.'
-        : !streamable || !validStreamUrl
-        ? 'Trek Audius tidak menyediakan stream audio yang valid.'
-        : undefined,
+      ...(rejectionCategory ? { rejectionCategory } : {}),
+      unavailabilityReason,
     };
   }
 
@@ -1988,7 +2168,9 @@ export class AudiusCatalogAdapter implements MusicCatalogAdapter {
         allowed: false,
         status: 'rejected_by_policy',
         commercialCleared: false,
-        reason: 'Lisensi Audius bukan CC0 / CC BY / CC BY-SA komersial resmi.',
+        reason:
+          track.unavailabilityReason ||
+          'Lisensi Audius bukan CC0 / CC BY / CC BY-SA komersial resmi.',
       };
     }
     if (
@@ -2503,13 +2685,40 @@ export class SpotifyDiscoveryAdapter implements MusicCatalogAdapter {
 // ============================================================================
 // Multi-Provider Orchestrator (Discovery + Playable Resolution + Deduplication)
 // ============================================================================
+export interface CatalogRejectionSummary {
+  licenseRejectedCount: number;
+  durationTooShortCount: number;
+  streamUnavailableCount: number;
+  metadataOnlyCount: number;
+}
+
 export interface CatalogSearchSummary {
   bestTrack: NormalizedTrack | null;
   bestPlayable: NormalizedTrack | null;
   bestMetadataReference: NormalizedTrack | null;
   tracks: NormalizedTrack[];
   providerStatuses: MusicProviderStatus[];
+  failureCategory?: CatalogFailureCategory;
+  rejectionSummary?: CatalogRejectionSummary;
   errorMessage?: string;
+}
+
+function classifyTrackRejectionCategory(track: NormalizedTrack): TrackRejectionCategory {
+  if (track.rejectionCategory) return track.rejectionCategory;
+  if (track.status === 'rejected_by_policy') {
+    if (
+      track.licenseInfo.commercialCleared &&
+      track.durationSec > 0 &&
+      track.durationSec < MIN_FULL_LENGTH_DURATION_SEC
+    ) {
+      return 'duration_too_short';
+    }
+    return 'license_rejected';
+  }
+  if (track.status === 'unavailable' || track.status === 'playback_error') {
+    return 'stream_unavailable';
+  }
+  return 'metadata_only';
 }
 
 export class MusicCatalogOrchestrator {
@@ -2555,6 +2764,7 @@ export class MusicCatalogOrchestrator {
         bestMetadataReference: null,
         tracks: [],
         providerStatuses,
+        failureCategory: 'not_found',
         errorMessage: 'Judul lagu tidak boleh kosong.',
       };
     }
@@ -2643,8 +2853,12 @@ export class MusicCatalogOrchestrator {
     const bestMetadataReference = ranked.find((t) => !t.playable) || null;
     const bestTrack = bestPlayable || ranked[0] || null;
 
+    let failureCategory: CatalogFailureCategory | undefined;
+    let rejectionSummary: CatalogRejectionSummary | undefined;
     let errorMessage: string | undefined;
+
     if (!bestTrack) {
+      failureCategory = 'not_found';
       const anyDiscoveryConfigured = providerStatuses.some(
         (s) => (s.id === 'youtube_music' || s.id === 'spotify') && s.configured && s.enabled
       );
@@ -2661,9 +2875,35 @@ export class MusicCatalogOrchestrator {
           .join(', ')}).`;
       }
     } else if (!bestPlayable) {
+      const counts: CatalogRejectionSummary = {
+        licenseRejectedCount: 0,
+        durationTooShortCount: 0,
+        streamUnavailableCount: 0,
+        metadataOnlyCount: 0,
+      };
+      for (const track of ranked) {
+        const cat = classifyTrackRejectionCategory(track);
+        if (cat === 'license_rejected') counts.licenseRejectedCount++;
+        else if (cat === 'duration_too_short') counts.durationTooShortCount++;
+        else if (cat === 'stream_unavailable') counts.streamUnavailableCount++;
+        else counts.metadataOnlyCount++;
+      }
+      rejectionSummary = counts;
+
+      failureCategory = classifyTrackRejectionCategory(bestTrack);
       errorMessage =
         bestTrack.unavailabilityReason ||
         `Lagu "${bestTrack.title}" ditemukan (${bestTrack.attribution}), tetapi sumber audio full-length yang dapat diputar tidak tersedia.`;
+
+      if (
+        failureCategory === 'metadata_only' &&
+        (counts.licenseRejectedCount > 0 || counts.durationTooShortCount > 0 || counts.streamUnavailableCount > 0)
+      ) {
+        const policyTrack = ranked.find((t) => classifyTrackRejectionCategory(t) !== 'metadata_only');
+        if (policyTrack?.unavailabilityReason) {
+          errorMessage = `${errorMessage} (${policyTrack.unavailabilityReason})`;
+        }
+      }
     }
 
     return {
@@ -2672,6 +2912,8 @@ export class MusicCatalogOrchestrator {
       bestMetadataReference,
       tracks: ranked,
       providerStatuses,
+      ...(failureCategory ? { failureCategory } : {}),
+      ...(rejectionSummary ? { rejectionSummary } : {}),
       errorMessage,
     };
   }

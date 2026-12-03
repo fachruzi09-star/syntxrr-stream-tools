@@ -12,10 +12,13 @@ import {
   BackendMusicCatalogAdapter,
   MusicCatalogOrchestrator,
   MIN_FULL_LENGTH_DURATION_SEC,
+  classifyAudiusCommercialCcLicense,
   classifyCommercialCcLicenseUrl,
   isCommercialClearedLicenseUrl,
   parseArchiveDurationSeconds,
 } from '../musicCatalogProviders';
+import { TikTokLiveConnector } from '../tiktokLiveConnector';
+import type { NativeTikTokRawEventPayload } from '../nativeCompanionBridge';
 import {
   SongRequestEngine,
   PLAYBACK_STALL_THRESHOLD_MS,
@@ -4246,6 +4249,415 @@ async function runTests(): Promise<void> {
       );
     } finally {
       cmdEngine.destroy();
+    }
+
+    // =========================================================================
+    // 19. Track A: End-to-End Mode A Background Command Delivery & Diagnostics
+    // =========================================================================
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const urlStr = typeof input === 'string' ? input : input.toString();
+      if (urlStr === 'https://api.audius.co') {
+        return new Response(JSON.stringify({ data: ['https://discoveryprovider.audius.co'] }), { status: 200 });
+      }
+      if (urlStr.includes('discoveryprovider.audius.co/v1/tracks/search')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'aud_bg_1',
+                title: 'Foreground Song Alpha',
+                duration: 140,
+                is_streamable: true,
+                user: { name: 'Studio CC' },
+                creative_commons: 'BY',
+              },
+              {
+                id: 'aud_bg_2',
+                title: 'Background Song Beta',
+                duration: 165,
+                is_streamable: true,
+                user: { name: 'Background CC' },
+                creative_commons: 'BY-SA',
+              },
+              {
+                id: 'aud_bg_3',
+                title: 'Reconnect Song Gamma',
+                duration: 170,
+                is_streamable: true,
+                user: { name: 'Reconnect CC' },
+                creative_commons: 'CC0',
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    let nativeRawCb: ((payload: NativeTikTokRawEventPayload) => void) | null = null;
+    const bgConnector = new TikTokLiveConnector({
+      isSupported: () => true,
+      connect: async () => ({ accepted: true }),
+      disconnect: async () => ({ success: true }),
+      getStatus: async () => null,
+      onState: async () => ({ remove: async () => {} }),
+      onEvent: async (cb) => {
+        nativeRawCb = cb;
+        return { remove: async () => { nativeRawCb = null; } };
+      },
+    });
+    const bgEngine = new SongRequestEngine(new MusicCatalogOrchestrator());
+    try {
+      await bgConnector.ensureListenersAttached();
+      bgConnector.clearCommandDiagnostics();
+      bgEngine.clearCommandDiagnostics();
+      MockHtmlAudio.playedUrls = [];
+
+      bgEngine.configureContext({
+        operatingMode: 'MODE_A_TIKTOK_COMPANION',
+        connectedRoomId: 'room_bg_99',
+        verifiedRoomOwner: {
+          roomId: 'room_bg_99',
+          ownerUserId: 'host_uid_99',
+          verifiedByTransport: true,
+        },
+        catalogContext: {
+          enableAudiusCatalog: true,
+          enableWikimediaCatalog: false,
+          enableOpenCcCatalog: false,
+          enableLocalAuthorizedCatalog: false,
+        },
+      });
+      bgEngine.updatePolicy({ userCooldownSec: 0 });
+      const sessionStartMs = Date.now() - 120_000;
+      bgEngine.handleLiveTransportStatus({
+        state: 'connected_direct',
+        roomStatus: 'live',
+        roomId: 'room_bg_99',
+        username: 'host_bg',
+        timestampMs: sessionStartMs,
+      });
+
+      // 19a: Foreground live command via TikTokLiveConnector -> streamEventBus -> SongRequestEngine
+      nativeRawCb!({
+        method: 'WebcastChatMessage',
+        msgId: 'fg_play_1',
+        userId: 'viewer_1',
+        username: 'fg_requester',
+        content: '!play Foreground Song Alpha',
+        createTime: Date.now() - 500,
+        nativeSessionId: 901,
+        nativeSequence: 1,
+        nativeDeliveryMode: 'live',
+        nativeSideEffectApplied: false,
+        nativeReceivedAtMs: Date.now() - 100,
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assertEqual(
+        bgEngine.getState().currentTrack?.providerTrackId,
+        'aud_bg_1',
+        '19a: foreground !play via connector plays track'
+      );
+
+      // 19b: Background WebView throttled (>12s IPC delay & >60s event age) with native_executed still queues !sr
+      const throttledTs = Date.now() - 90_000;
+      nativeRawCb!({
+        method: 'WebcastChatMessage',
+        msgId: 'bg_sr_2',
+        userId: 'viewer_2',
+        username: 'bg_requester',
+        content: '!sr Background Song Beta',
+        createTime: throttledTs,
+        nativeSessionId: 901,
+        nativeSequence: 2,
+        nativeDeliveryMode: 'native_executed',
+        nativeSideEffectApplied: true,
+        nativeReceivedAtMs: Date.now() - 45_000,
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assertEqual(
+        bgEngine.getState().queue.length,
+        1,
+        '19b: background throttled >12s/>60s native_executed !sr still executes and queues track'
+      );
+      assertEqual(
+        bgEngine.getState().queue[0]?.providerTrackId,
+        'aud_bg_2',
+        '19b2: queued track matches Background Song Beta'
+      );
+
+      // 19c: Same-room transient interruption recovery does NOT advance watermark to drop pre-recovery same-session commands
+      const beforeReconnectMsgTs = Date.now() - 15_000;
+      bgEngine.handleLiveTransportStatus({
+        state: 'reconnecting',
+        roomId: 'room_bg_99',
+        username: 'host_bg',
+        timestampMs: Date.now() - 5000,
+      });
+      bgEngine.handleLiveTransportStatus({
+        state: 'connected_direct',
+        roomStatus: 'live',
+        roomId: 'room_bg_99',
+        username: 'host_bg',
+        timestampMs: Date.now(),
+      });
+      nativeRawCb!({
+        method: 'WebcastChatMessage',
+        msgId: 'reconnect_songrequest_3',
+        userId: 'viewer_3',
+        username: 'reconn_viewer',
+        content: '!songrequest Reconnect Song Gamma',
+        createTime: beforeReconnectMsgTs,
+        nativeSessionId: 901,
+        nativeSequence: 3,
+        nativeDeliveryMode: 'native_executed',
+        nativeSideEffectApplied: true,
+        nativeReceivedAtMs: Date.now() - 15_000,
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assertEqual(
+        bgEngine.getState().queue.length,
+        2,
+        '19c: same-room reconnect preserves original watermark so !songrequest is not dropped'
+      );
+
+      // 19d: Background !queue, !np, and host-verified !next / unauthorized !skip
+      nativeRawCb!({
+        method: 'WebcastChatMessage',
+        msgId: 'spoof_next_4',
+        userId: 'intruder_99',
+        username: 'spoof_viewer',
+        content: '!next',
+        createTime: Date.now() - 500,
+        nativeSessionId: 901,
+        nativeSequence: 4,
+        nativeDeliveryMode: 'native_executed',
+        nativeSideEffectApplied: true,
+        nativeReceivedAtMs: Date.now() - 20_000,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assertEqual(
+        bgEngine.getState().currentTrack?.providerTrackId,
+        'aud_bg_1',
+        '19d1: unverified viewer !next is strictly blocked'
+      );
+
+      nativeRawCb!({
+        method: 'WebcastChatMessage',
+        msgId: 'host_next_5',
+        userId: 'host_uid_99',
+        username: 'host_bg',
+        content: '!next',
+        createTime: Date.now() - 500,
+        nativeSessionId: 901,
+        nativeSequence: 5,
+        nativeDeliveryMode: 'native_executed',
+        nativeSideEffectApplied: true,
+        nativeReceivedAtMs: Date.now() - 20_000,
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assertEqual(
+        bgEngine.getState().currentTrack?.providerTrackId,
+        'aud_bg_2',
+        '19d2: host-verified !next in background advances to next queued song'
+      );
+
+      // 19e: Pre-session watermark & duplicate sequence blocked with exact diagnostics
+      nativeRawCb!({
+        method: 'WebcastChatMessage',
+        msgId: 'pre_watermark_6',
+        userId: 'viewer_old',
+        username: 'old_viewer',
+        content: '!play Reconnect Song Gamma',
+        createTime: sessionStartMs - 10_000,
+        nativeSessionId: 901,
+        nativeSequence: 6,
+        nativeDeliveryMode: 'live',
+        nativeSideEffectApplied: false,
+        nativeReceivedAtMs: Date.now() - 50,
+      });
+      nativeRawCb!({
+        method: 'WebcastChatMessage',
+        msgId: 'host_next_5',
+        userId: 'host_uid_99',
+        username: 'host_bg',
+        content: '!next',
+        createTime: Date.now() - 400,
+        nativeSessionId: 901,
+        nativeSequence: 5,
+        nativeDeliveryMode: 'native_executed',
+        nativeReceivedAtMs: Date.now() - 50,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      const ttDiagnostics = bgConnector.getCommandDiagnostics();
+      const srDiagnostics = bgEngine.getCommandDiagnostics();
+      assert(
+        ttDiagnostics.some((d) => d.msgId === 'bg_sr_2' && d.staleIpcBacklog === true && d.commandsAllowed === true),
+        '19e1: TikTokLiveConnector diagnostics captured background command with staleIpcBacklog & commandsAllowed=true'
+      );
+      assert(
+        ttDiagnostics.some((d) => d.msgId === 'host_next_5' && d.outcome === 'dropped_duplicate_sequence'),
+        '19e2: TikTokLiveConnector diagnostics captured duplicate sequence block'
+      );
+      assert(
+        srDiagnostics.some((d) => d.command === '!sr' && d.status === 'queued' && d.resolvedProvider === 'audius'),
+        '19e3: SongRequestEngine diagnostics recorded !sr -> queued on audius'
+      );
+      assert(
+        srDiagnostics.some((d) => d.command === '!next' && d.status === 'blocked' && d.reason === 'unauthorized_host'),
+        '19e4: SongRequestEngine diagnostics recorded unauthorized_host block for spoofed !next'
+      );
+      assert(
+        srDiagnostics.some((d) => d.status === 'blocked' && d.reason === 'watermark'),
+        '19e5: SongRequestEngine diagnostics recorded pre-session watermark block'
+      );
+    } finally {
+      await bgConnector.destroy();
+      bgEngine.destroy();
+    }
+
+    // =========================================================================
+    // 20. Track B: Audius Official API v1 & OML Licensing Matrix + Rejection Categories
+    // =========================================================================
+    const omlClass = classifyAudiusCommercialCcLicense({ license: 'Open Music License' });
+    assertEqual(omlClass.cleared, false, '20a: Audius OML is not commercially cleared');
+    assertEqual(omlClass.classification, 'oml', '20b: OML classified explicitly as oml');
+    assert(
+      omlClass.reasonSummary.includes('Open Music License') && omlClass.reasonSummary.includes('non-komersial'),
+      '20c: OML explanation accurately cites personal/non-commercial API streaming limitation'
+    );
+
+    const arrClass = classifyAudiusCommercialCcLicense({ license: 'All Rights Reserved', creative_commons: null });
+    assertEqual(arrClass.cleared, false, '20d: All Rights Reserved rejected');
+    assertEqual(arrClass.classification, 'all_rights_reserved', '20d2: All Rights Reserved classified explicitly');
+
+    const ccStringBy = classifyAudiusCommercialCcLicense({ creative_commons: 'BY' });
+    assertEqual(ccStringBy.cleared, true, '20e: Audius v1 string creative_commons="BY" accepted');
+    assertEqual(ccStringBy.classification, 'cc_by', '20e2: string BY classified as cc_by');
+
+    const ccStringBySa = classifyAudiusCommercialCcLicense({ creative_commons: 'BY-SA' });
+    assertEqual(ccStringBySa.cleared, true, '20f: Audius v1 string creative_commons="BY-SA" accepted');
+
+    const ccStringByNcSa = classifyAudiusCommercialCcLicense({ creative_commons: 'BY-NC-SA' });
+    assertEqual(ccStringByNcSa.cleared, false, '20g: creative_commons="BY-NC-SA" rejected');
+    assertEqual(ccStringByNcSa.classification, 'cc_nc', '20g2: BY-NC-SA classified as cc_nc');
+
+    const ccStringByNd = classifyAudiusCommercialCcLicense({ license: 'CC BY-ND 4.0' });
+    assertEqual(ccStringByNd.cleared, false, '20h: CC BY-ND rejected');
+    assertEqual(ccStringByNd.classification, 'cc_nd', '20h2: CC BY-ND classified as cc_nd');
+
+    const ccMissing = classifyAudiusCommercialCcLicense({});
+    assertEqual(ccMissing.cleared, false, '20i: missing license metadata rejected');
+    assertEqual(ccMissing.classification, 'missing_metadata', '20i2: missing metadata classified explicitly');
+
+    const audiusCheckAdapter = new AudiusCatalogAdapter();
+    const nonStreamTrack = audiusCheckAdapter.mapAudiusTrack(
+      {
+        id: 'aud_gated_1',
+        title: 'Gated Track',
+        duration: 180,
+        is_streamable: true,
+        stream_conditions: { usdc_purchase: { price: 100 } },
+        access: { stream: false },
+        creative_commons: 'CC0',
+        user: { name: 'Creator' },
+      },
+      'https://discoveryprovider.audius.co'
+    );
+    assertEqual(nonStreamTrack?.playable, false, '20j: gated Audius track with access.stream=false not playable');
+    assertEqual(nonStreamTrack?.status, 'unavailable', '20j2: gated Audius track marked unavailable');
+    assertEqual(nonStreamTrack?.rejectionCategory, 'stream_unavailable', '20j3: gated track rejectionCategory=stream_unavailable');
+
+    // Cross-provider fallback: Audius returns only OML rejected track, Wikimedia returns playable CC BY-SA track -> plays Wikimedia!
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const urlStr = typeof input === 'string' ? input : input.toString();
+      if (urlStr === 'https://api.audius.co') {
+        return new Response(JSON.stringify({ data: ['https://discoveryprovider.audius.co'] }), { status: 200 });
+      }
+      if (urlStr.includes('discoveryprovider.audius.co/v1/tracks/search')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'aud_oml_only',
+                title: 'Sunrise Breeze',
+                duration: 190,
+                is_streamable: true,
+                license: 'Open Music License (OML)',
+                creative_commons: null,
+                user: { name: 'OML Artist' },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('commons.wikimedia.org/w/api.php')) {
+        return new Response(
+          JSON.stringify({
+            query: {
+              pages: {
+                '991': {
+                  title: 'File:Sunrise_Breeze.ogg',
+                  imageinfo: [
+                    {
+                      url: 'https://upload.wikimedia.org/wikipedia/commons/a/ab/Sunrise_Breeze.ogg',
+                      descriptionurl: 'https://commons.wikimedia.org/wiki/File:Sunrise_Breeze.ogg',
+                      mime: 'audio/ogg',
+                      duration: 145,
+                      extmetadata: {
+                        ObjectName: { value: 'Sunrise Breeze' },
+                        Artist: { value: 'Commons Composer' },
+                        LicenseShortName: { value: 'CC BY-SA 4.0' },
+                        LicenseUrl: { value: 'https://creativecommons.org/licenses/by-sa/4.0/' },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const multiProvEngine = new SongRequestEngine(new MusicCatalogOrchestrator());
+    try {
+      MockHtmlAudio.playedUrls = [];
+      multiProvEngine.configureContext({
+        operatingMode: 'MODE_A_TIKTOK_COMPANION',
+        catalogContext: {
+          enableAudiusCatalog: true,
+          enableWikimediaCatalog: true,
+          enableOpenCcCatalog: false,
+          enableLocalAuthorizedCatalog: false,
+          verifyRemoteStreamAvailability: false,
+        },
+      });
+      const fallbackPlay = await multiProvEngine.handlePlayCommand('viewer_multi', 'Sunrise Breeze', false);
+      assertEqual(fallbackPlay.success, true, '20k: orchestrator falls through rejected Audius OML track and plays Wikimedia CC BY-SA');
+      assertEqual(fallbackPlay.item?.provider, 'wikimedia_commons', '20k2: winning playable track came from wikimedia_commons');
+
+      // Now disable Wikimedia so only Audius OML remains -> fails honestly with license_rejected category
+      multiProvEngine.configureContext({
+        catalogContext: {
+          enableAudiusCatalog: true,
+          enableWikimediaCatalog: false,
+        },
+      });
+      const omlFail = await multiProvEngine.handlePlayCommand('viewer_oml', 'Sunrise Breeze', false);
+      assertEqual(omlFail.success, false, '20l: Audius-only OML track is cleanly rejected');
+      assertEqual(omlFail.failureCategory, 'license_rejected', '20l2: failureCategory reports license_rejected');
+      assert(
+        (omlFail.error || '').includes('Open Music License'),
+        '20l3: rejection reason mentions Open Music License (OML)'
+      );
+    } finally {
+      multiProvEngine.destroy();
     }
 
     console.log(`songRequestComplete.test.ts: PASS (${assertions} assertions)`);

@@ -456,6 +456,8 @@ export interface StreamEvent {
   sfxAllowed?: boolean;
   /** Keputusan terpisah untuk chat command (mis. Song Request): tetap true untuk event LIVE aktif meski TTS/SFX sudah dieksekusi native. */
   commandsAllowed?: boolean;
+  /** Timestamp (ms) saat event diterima lapisan native Android untuk diagnostik latensi IPC. */
+  nativeReceivedAtMs?: number;
 }
 
 export type NativeEffectStatusValue =

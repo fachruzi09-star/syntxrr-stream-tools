@@ -1023,8 +1023,21 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
                           {track.licenseType ? ` · ${track.licenseType}` : ''}
                           {track.playable
                             ? ' · Full-Length Playable'
+                            : track.canonicalStatus === 'rejected_by_policy'
+                            ? track.rejectionCategory === 'duration_too_short'
+                              ? ' · Ditolak Durasi (<45d)'
+                              : ' · Ditolak Lisensi'
+                            : track.canonicalStatus === 'unavailable'
+                            ? ' · Stream Tidak Tersedia'
+                            : track.canonicalStatus === 'pending_authorization'
+                            ? ' · Perlu Otorisasi'
                             : ' · Metadata Only'}
                         </p>
+                        {!track.playable && track.unavailabilityReason && (
+                          <p className="text-[10px] text-amber-300/90 mt-0.5 line-clamp-2">
+                            {track.unavailabilityReason}
+                          </p>
+                        )}
                         {(track.attribution || track.licenseUrl || track.sourcePageUrl || track.externalUrl) && (
                           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] text-[var(--app-text-muted)] mt-0.5">
                             {track.attribution && <span className="truncate max-w-full">{track.attribution}</span>}
@@ -1070,7 +1083,13 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
                         }}
                         className="btn-press min-h-[38px] px-3 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] disabled:bg-[var(--app-surface)] disabled:text-[var(--app-text-muted)] text-[var(--app-accent-ink)] text-[11px] font-bold shrink-0"
                       >
-                        {track.playable ? 'Putar / Antre' : 'Metadata'}
+                        {track.playable
+                          ? 'Putar / Antre'
+                          : track.canonicalStatus === 'rejected_by_policy'
+                          ? 'Ditolak'
+                          : track.canonicalStatus === 'unavailable'
+                          ? 'Tak Tersedia'
+                          : 'Metadata'}
                       </button>
                     </div>
                   ))}
