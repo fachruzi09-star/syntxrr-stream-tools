@@ -57,5 +57,15 @@ assertEqual(
   true,
   'mixed static and media overlays are supported',
 );
+assertEqual(
+  isLiveOverlaySceneReplaceable([element('leaderboard'), element('song_request'), element('lyrics')]),
+  true,
+  'leaderboard, song_request, and lyrics overlays can be swapped live in Mode B',
+);
+assertEqual(
+  isLiveOverlaySceneReplaceable([element('browser_embed')]),
+  false,
+  'browser_embed stays unsupported for native Mode B live scenes',
+);
 
-console.log('Live overlay scene policy tests passed: 10 assertions.');
+console.log('Live overlay scene policy tests passed: 12 assertions.');

@@ -3,8 +3,10 @@ package com.syntxrr.streamtools;
 import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -237,6 +239,50 @@ public final class ModeBDynamicOverlayResolver {
             recordDonorEvent(map, event.type, event.username, event.timestamp, MAX_DONOR_ENTRIES);
         }
         return resolveTopDonorName(map);
+    }
+
+    public static final class LeaderboardEntry {
+        public final int rank;
+        public final String username;
+        public final int supportCount;
+        public final long lastTimestamp;
+
+        public LeaderboardEntry(int rank, String username, int supportCount, long lastTimestamp) {
+            this.rank = rank;
+            this.username = username;
+            this.supportCount = supportCount;
+            this.lastTimestamp = lastTimestamp;
+        }
+    }
+
+    /**
+     * Resolves ranked supporter entries from donor aggregates matching Studio's Top Supporters widget.
+     */
+    public static List<LeaderboardEntry> resolveLeaderboardEntries(
+            Map<String, DonorAggregate> aggregates,
+            int topCount) {
+        if (aggregates == null || aggregates.isEmpty()) return Collections.emptyList();
+        int limit = Math.max(1, Math.min(10, topCount));
+        List<DonorAggregate> sorted = new ArrayList<>();
+        for (DonorAggregate candidate : aggregates.values()) {
+            if (candidate == null || trimToNull(candidate.username) == null) continue;
+            sorted.add(candidate);
+        }
+        Collections.sort(sorted, new Comparator<DonorAggregate>() {
+            @Override
+            public int compare(DonorAggregate a, DonorAggregate b) {
+                int countCmp = Integer.compare(b.supportCount, a.supportCount);
+                if (countCmp != 0) return countCmp;
+                return Long.compare(b.lastTimestamp, a.lastTimestamp);
+            }
+        });
+        int outSize = Math.min(limit, sorted.size());
+        List<LeaderboardEntry> result = new ArrayList<>(outSize);
+        for (int i = 0; i < outSize; i++) {
+            DonorAggregate item = sorted.get(i);
+            result.add(new LeaderboardEntry(i + 1, item.username, item.supportCount, item.lastTimestamp));
+        }
+        return result;
     }
 
     /**

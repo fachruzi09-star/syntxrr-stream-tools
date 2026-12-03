@@ -14,7 +14,7 @@ export type MusicProviderId =
   | 'jamendo'
   | 'internet_archive'
   | 'wikimedia_commons'
-  | 'itunes_preview'
+  | 'audius'
   | 'local_authorized'
   | 'authorized_stream'
   | 'youtube_music'
@@ -123,7 +123,7 @@ export interface MusicCatalogContext {
   spotifyAccessToken?: string;
   enableOpenCcCatalog?: boolean;
   enableWikimediaCatalog?: boolean;
-  enableItunesCatalog?: boolean;
+  enableAudiusCatalog?: boolean;
   enableLocalAuthorizedCatalog?: boolean;
   requireCommercialCleared?: boolean;
   verifyRemoteStreamAvailability?: boolean;

@@ -86,4 +86,32 @@ public class ModeBStreamStatusSnapshotTest {
             assertEquals(0, ended.outputFps);
         }
     }
+
+    @Test public void publishesHonestAudioMixFallbackMetadata() {
+        ModeBStreamStatusSnapshot.Holder holder = new ModeBStreamStatusSnapshot.Holder();
+        holder.setEncoderOutputConfig(1280, 720, 30);
+
+        ModeBStreamStatusSnapshot liveFallback = holder.publish(
+                "live",
+                "LIVE (Mic Fallback)",
+                true,
+                3200,
+                "mix",
+                "microphone",
+                true,
+                "AudioPlaybackCapture ditolak sistem",
+                0L
+        );
+        assertEquals("mix", liveFallback.requestedAudioSource);
+        assertEquals("microphone", liveFallback.activeAudioRoute);
+        assertTrue(liveFallback.audioFallbackActive);
+        assertEquals("AudioPlaybackCapture ditolak sistem", liveFallback.audioFallbackReason);
+
+        holder.clearEncoderOutputConfig();
+        ModeBStreamStatusSnapshot clearedFallback = holder.get();
+        assertEquals("mix", clearedFallback.requestedAudioSource);
+        assertEquals("microphone", clearedFallback.activeAudioRoute);
+        assertTrue(clearedFallback.audioFallbackActive);
+        assertFalse(clearedFallback.hasOutputDimensions());
+    }
 }

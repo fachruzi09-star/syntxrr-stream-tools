@@ -454,6 +454,8 @@ export interface StreamEvent {
   /** Keputusan per efek: true hanya bila JS masih owner efek tersebut. */
   ttsAllowed?: boolean;
   sfxAllowed?: boolean;
+  /** Keputusan terpisah untuk chat command (mis. Song Request): tetap true untuk event LIVE aktif meski TTS/SFX sudah dieksekusi native. */
+  commandsAllowed?: boolean;
 }
 
 export type NativeEffectStatusValue =
@@ -649,7 +651,7 @@ export interface UnifiedQueueItem {
     | 'Jamendo'
     | 'Archive'
     | 'Wikimedia'
-    | 'iTunes'
+    | 'Audius'
     | 'Stream';
   addedAt: number;
   status: QueueItemStatus;
@@ -675,7 +677,7 @@ export interface SongRequest {
     | 'Jamendo'
     | 'Archive'
     | 'Wikimedia'
-    | 'iTunes'
+    | 'Audius'
     | 'Stream';
   status: 'playing' | 'queued' | 'played';
   requestedAt: number;

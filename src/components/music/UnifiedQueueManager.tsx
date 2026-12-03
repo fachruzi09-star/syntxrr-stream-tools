@@ -350,7 +350,7 @@ export const UnifiedQueueManager: React.FC<UnifiedQueueManagerProps> = ({
       <div className="p-4 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs text-[var(--app-text-secondary)] flex items-start gap-2.5">
         <Info className="w-4 h-4 text-[var(--app-accent-text)] shrink-0 mt-0.5" />
         <p className="leading-relaxed">
-          <strong className="text-[var(--app-text)]">Audio Routing Integrity:</strong> Entri YouTube, Spotify, dan iTunes (hanya preview 30 dtk) disimpan sebagai metadata/referensi saja dan tidak masuk antrean playback LIVE. Pemutaran audio otomatis di dalam aplikasi hanya menggunakan sumber full-length berizin (Audio Lokal Anda, Open CC Archive, Wikimedia Commons CC, Jamendo terotorisasi, dan Backend Resmi) pada Mode A maupun Mode B.
+          <strong className="text-[var(--app-text)]">Audio Routing Integrity:</strong> Entri YouTube dan Spotify disimpan sebagai metadata/referensi saja dan tidak masuk antrean playback LIVE. Pemutaran audio otomatis di dalam aplikasi hanya menggunakan sumber full-length berizin (Audio Lokal Anda, Audius Open CC, Open CC Archive, Wikimedia Commons CC, Jamendo terotorisasi, dan Backend Resmi) pada Mode A maupun Mode B.
         </p>
       </div>
     </div>

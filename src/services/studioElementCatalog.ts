@@ -315,8 +315,8 @@ export const STUDIO_ELEMENT_CATALOG: readonly StudioSourceCatalogEntry[] = [
     name: 'Browser Embed Web',
     category: 'basic',
     categoryLabel: 'Sumber Dasar',
-    status: 'ACTIVE',
-    description: 'Menyematkan widget HTML kustom, URL situs web, atau browser source eksternal.',
+    status: 'NOT_SUPPORTED',
+    description: 'Preview HTML/iframe hanya tampil di kanvas Studio WebView; tidak didukung pada output video native Mode B RTMP.',
     defaultDimensions: { width: 70, height: 35 },
     defaultProperties: {
       url: 'https://syntxrr.com/widgets/preview',

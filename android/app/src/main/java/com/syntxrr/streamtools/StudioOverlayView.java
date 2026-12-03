@@ -106,6 +106,34 @@ public final class StudioOverlayView extends View {
     private int supportedCount;
     private int omittedCount;
     private volatile ModeBSceneLayerOpacityState sceneOpacityState = new ModeBSceneLayerOpacityState();
+    private volatile String streamStatus = "idle";
+    private volatile int streamWidth = 0;
+    private volatile int streamHeight = 0;
+    private volatile int streamFps = 0;
+    private volatile long streamBitrateKbps = 0L;
+    private final Object mediaWidgetLock = new Object();
+    private SongRequestOverlayState songRequestState = SongRequestOverlayState.idle();
+    private LyricsOverlayState lyricsState = LyricsOverlayState.idle();
+
+    void updateStreamTelemetry(String status, int width, int height, int fps, long bitrateKbps) {
+        String normalizedStatus = status == null || status.trim().isEmpty() ? "idle" : status.trim();
+        int normalizedWidth = Math.max(0, width);
+        int normalizedHeight = Math.max(0, height);
+        int normalizedFps = Math.max(0, fps);
+        long normalizedBitrate = Math.max(0L, bitrateKbps);
+        boolean changed = !normalizedStatus.equals(this.streamStatus)
+                || normalizedWidth != this.streamWidth
+                || normalizedHeight != this.streamHeight
+                || normalizedFps != this.streamFps
+                || normalizedBitrate != this.streamBitrateKbps;
+        if (!changed) return;
+        this.streamStatus = normalizedStatus;
+        this.streamWidth = normalizedWidth;
+        this.streamHeight = normalizedHeight;
+        this.streamFps = normalizedFps;
+        this.streamBitrateKbps = normalizedBitrate;
+        postInvalidate();
+    }
 
     void bindSceneOpacityState(ModeBSceneLayerOpacityState state) {
         if (state == null) throw new IllegalArgumentException("State opacity scene tidak tersedia.");
@@ -226,6 +254,50 @@ public final class StudioOverlayView extends View {
             String id = object.optString("id", "").trim();
             String type = object.optString("type", "").trim().toLowerCase();
             if (id.isEmpty() || type.isEmpty()) return;
+            if ("song_request".equals(type)) {
+                String rawDetail = object.optString("detail", "");
+                if (!rawDetail.trim().isEmpty()) {
+                    JSONObject srJson = new JSONObject(rawDetail);
+                    SongRequestOverlayState nextSr = new SongRequestOverlayState(
+                            safeText(srJson.optString("t", ""), 80),
+                            safeText(srJson.optString("a", ""), 60),
+                            safeText(srJson.optString("p", ""), 24),
+                            safeText(srJson.optString("r", ""), 40),
+                            safeText(srJson.optString("s", "idle"), 28),
+                            srJson.optBoolean("pl", false),
+                            Math.max(0, srJson.optInt("q", 0)),
+                            safeText(srJson.optString("nt", ""), 64),
+                            safeText(srJson.optString("err", ""), 96)
+                    );
+                    synchronized (mediaWidgetLock) {
+                        if (assetsReleased) return;
+                        songRequestState = nextSr;
+                    }
+                    postInvalidate();
+                }
+                return;
+            }
+            if ("lyrics".equals(type)) {
+                String rawDetail = object.optString("detail", "");
+                if (!rawDetail.trim().isEmpty()) {
+                    JSONObject lrcJson = new JSONObject(rawDetail);
+                    LyricsOverlayState nextLyrics = new LyricsOverlayState(
+                            safeText(lrcJson.optString("tr", ""), 80),
+                            safeText(lrcJson.optString("st", ""), 32),
+                            safeText(lrcJson.optString("p1", ""), 140),
+                            safeText(lrcJson.optString("p2", ""), 110),
+                            lrcJson.optBoolean("sy", false),
+                            lrcJson.optBoolean("lr", false),
+                            true
+                    );
+                    synchronized (mediaWidgetLock) {
+                        if (assetsReleased) return;
+                        lyricsState = nextLyrics;
+                    }
+                    postInvalidate();
+                }
+                return;
+            }
             String rawAvatar = safeText(object.optString("userAvatar", ""), ModeBAvatarPolicy.MAX_AVATAR_URL_LENGTH);
             String validatedAvatar = ModeBAvatarPolicy.validateAvatarUrl(rawAvatar);
             LiveEvent event = new LiveEvent(
@@ -316,6 +388,23 @@ public final class StudioOverlayView extends View {
         if (prefetchAvatarUrl != null) {
             target.scheduleAvatarFetchIfNeeded(prefetchAvatarUrl);
         }
+        target.streamStatus = this.streamStatus;
+        target.streamWidth = this.streamWidth;
+        target.streamHeight = this.streamHeight;
+        target.streamFps = this.streamFps;
+        target.streamBitrateKbps = this.streamBitrateKbps;
+        SongRequestOverlayState srCopy;
+        LyricsOverlayState lrcCopy;
+        synchronized (this.mediaWidgetLock) {
+            srCopy = this.songRequestState;
+            lrcCopy = this.lyricsState;
+        }
+        synchronized (target.mediaWidgetLock) {
+            if (!target.assetsReleased) {
+                target.songRequestState = srCopy;
+                target.lyricsState = lrcCopy;
+            }
+        }
         target.postInvalidate();
     }
 
@@ -347,9 +436,17 @@ public final class StudioOverlayView extends View {
                 if (object == null || !object.optBoolean("visible", true)) continue;
                 OverlayElement element = OverlayElement.from(object);
                 if (element == null) continue;
-                if ("image".equals(element.type) || "sticker".equals(element.type)) {
+                if ("image".equals(element.type)) {
                     String assetId = element.properties.optString("imageAssetId", "").trim();
                     if (assetId.isEmpty() || !loadImageAsset(assetId)) {
+                        omittedCount++;
+                        continue;
+                    }
+                    elements.add(element);
+                    supportedCount++;
+                } else if ("sticker".equals(element.type)) {
+                    String assetId = element.properties.optString("imageAssetId", "").trim();
+                    if (!assetId.isEmpty() && !loadImageAsset(assetId)) {
                         omittedCount++;
                         continue;
                     }
@@ -523,7 +620,9 @@ public final class StudioOverlayView extends View {
     private boolean isSupported(String type, JSONObject properties) {
         if ("shape".equals(type) || "separator".equals(type)) return true;
         if ("dynamic_text".equals(type) || "username".equals(type) || "avatar".equals(type)) return true;
-        if ("text".equals(type) || "running_text".equals(type) || "live_text".equals(type)) {
+        if ("live_text".equals(type) || "leaderboard".equals(type)
+                || "song_request".equals(type) || "lyrics".equals(type)) return true;
+        if ("text".equals(type) || "running_text".equals(type)) {
             return firstNonEmpty(properties.optString("text", ""), properties.optString("content", ""),
                     properties.optString("sampleText", ""), properties.optString("label", "")).length() > 0;
         }
@@ -569,8 +668,10 @@ public final class StudioOverlayView extends View {
         JSONObject properties = element.properties;
         String type = element.type;
 
-        if ("image".equals(type) || "sticker".equals(type)) {
+        if ("image".equals(type)) {
             drawImage(canvas, bounds, properties, alpha);
+        } else if ("sticker".equals(type)) {
+            drawSticker(canvas, bounds, element, alpha);
         } else if ("video".equals(type)) {
             drawVideo(canvas, bounds, properties, alpha);
         } else if ("camera".equals(type)) {
@@ -589,6 +690,14 @@ public final class StudioOverlayView extends View {
         } else if ("chat_message".equals(type) || "event_feed".equals(type) || "event_alert".equals(type)
                 || "combo_counter".equals(type) || "counter".equals(type) || "live_viewer_counter".equals(type)) {
             drawLiveWidget(canvas, bounds, element, alpha);
+        } else if ("live_text".equals(type)) {
+            drawLiveTextElement(canvas, bounds, element, alpha);
+        } else if ("leaderboard".equals(type)) {
+            drawLeaderboardElement(canvas, bounds, element, alpha);
+        } else if ("song_request".equals(type)) {
+            drawSongRequestElement(canvas, bounds, element, alpha);
+        } else if ("lyrics".equals(type)) {
+            drawLyricsElement(canvas, bounds, element, alpha);
         } else if ("dynamic_text".equals(type)) {
             drawDynamicTextElement(canvas, bounds, element, alpha);
         } else if ("username".equals(type)) {
@@ -1811,6 +1920,572 @@ public final class StudioOverlayView extends View {
             if (value != null && !value.trim().isEmpty() && !"null".equals(value)) return value.trim();
         }
         return "";
+    }
+
+    private void drawSticker(Canvas canvas, RectF bounds, OverlayElement element, int alpha) {
+        JSONObject properties = element.properties;
+        String assetId = properties.optString("imageAssetId", "").trim();
+        if (!assetId.isEmpty() && imageBitmaps.containsKey(assetId)) {
+            drawImage(canvas, bounds, properties, alpha);
+            return;
+        }
+        String stickerId = properties.optString("stickerId", "sparkles").trim().toLowerCase();
+        String emoji;
+        String label;
+        switch (stickerId) {
+            case "fire":
+                emoji = "\uD83D\uDD25";
+                label = "FIRE";
+                break;
+            case "heart":
+                emoji = "\u2764\uFE0F";
+                label = "LOVE";
+                break;
+            case "love":
+                emoji = "\uD83D\uDC96";
+                label = "HEART";
+                break;
+            case "star":
+                emoji = "\u2B50";
+                label = "STAR";
+                break;
+            case "clap":
+                emoji = "\uD83D\uDC4F";
+                label = "CLAP";
+                break;
+            case "rocket":
+                emoji = "\uD83D\uDE80";
+                label = "ROCKET";
+                break;
+            case "laugh":
+                emoji = "\uD83D\uDE02";
+                label = "HAHA";
+                break;
+            case "crown":
+                emoji = "\uD83D\uDC51";
+                label = "KING";
+                break;
+            case "gift":
+                emoji = "\uD83C\uDF81";
+                label = "GIFT";
+                break;
+            default:
+                emoji = "\u2728";
+                label = stickerId.isEmpty() ? "STICKER" : stickerId.toUpperCase();
+                break;
+        }
+
+        float radius = Math.max(4f, number(properties, "borderRadius", 12f) * previewScale);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(0x26F59E0B);
+        paint.setAlpha(Math.round(Color.alpha(0x26F59E0B) * (alpha / 255f)));
+        canvas.drawRoundRect(bounds, radius, radius, paint);
+
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setColor(0x80F2C230);
+        paint.setAlpha(Math.round(Color.alpha(0x80F2C230) * (alpha / 255f)));
+        paint.setStrokeWidth(Math.max(1f, previewScale));
+        canvas.drawRoundRect(bounds, radius, radius, paint);
+
+        paint.setStyle(Paint.Style.FILL);
+        float emojiSize = Math.max(16f, Math.min(bounds.height() * 0.52f, bounds.width() * 0.52f));
+        float labelSize = Math.max(9f, Math.min(bounds.height() * 0.18f, 10f * previewScale));
+        paint.setColor(Color.WHITE);
+        paint.setAlpha(alpha);
+        paint.setTextAlign(Paint.Align.CENTER);
+        paint.setTextSize(emojiSize);
+        float emojiY = bounds.centerY() + (labelSize > 0f ? emojiSize * 0.14f : emojiSize * 0.34f);
+        canvas.drawText(emoji, bounds.centerX(), emojiY, paint);
+
+        paint.setColor(0xFFF2C230);
+        paint.setAlpha(alpha);
+        paint.setTextSize(labelSize);
+        paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        canvas.drawText(fitText(label, Math.max(1f, bounds.width() - 8f * previewScale), paint),
+                bounds.centerX(), Math.min(bounds.bottom - 4f * previewScale, emojiY + labelSize * 1.15f), paint);
+        paint.setTextAlign(Paint.Align.LEFT);
+    }
+
+    private void drawLiveTextElement(Canvas canvas, RectF bounds, OverlayElement element, int alpha) {
+        JSONObject properties = element.properties;
+        float radius = Math.max(4f, number(properties, "borderRadius", 10f) * previewScale);
+        String bgRaw = firstNonEmpty(properties.optString("backgroundColor", ""), properties.optString("bgColor", ""));
+        if (!"transparent".equalsIgnoreCase(bgRaw)) {
+            int bg = bgRaw.isEmpty() ? 0xE609090B : parseColor(bgRaw, 0xE609090B);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(bg);
+            paint.setAlpha(Math.round(Color.alpha(bg) * (alpha / 255f)));
+            canvas.drawRoundRect(bounds, radius, radius, paint);
+
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setColor(0xFF27272A);
+            paint.setAlpha(alpha);
+            paint.setStrokeWidth(Math.max(1f, previewScale));
+            canvas.drawRoundRect(bounds, radius, radius, paint);
+            paint.setStyle(Paint.Style.FILL);
+        }
+
+        String status = streamStatus == null ? "idle" : streamStatus;
+        String badgeText;
+        int badgeBg;
+        int badgeFg;
+        if ("live".equals(status)) {
+            badgeText = "LIVE";
+            badgeBg = 0xFFDC2626;
+            badgeFg = Color.WHITE;
+        } else if ("host_wait".equals(status)) {
+            badgeText = "HOST WAIT";
+            badgeBg = 0x33F59E0B;
+            badgeFg = 0xFFFCD34D;
+        } else if ("starting".equals(status) || "connecting".equals(status)
+                || "reshare_waiting".equals(status) || "resharing".equals(status)) {
+            badgeText = "connecting".equals(status) ? "CONNECTING"
+                    : "reshare_waiting".equals(status) ? "RESHARE" : "RESHARING";
+            badgeBg = 0x33F59E0B;
+            badgeFg = 0xFFFCD34D;
+        } else if ("error".equals(status) || "capture_lost".equals(status) || "disconnected".equals(status)) {
+            badgeText = "capture_lost".equals(status) ? "CAPTURE LOST" : "TERPUTUS";
+            badgeBg = 0x33F43F5E;
+            badgeFg = 0xFFFDA4AF;
+        } else {
+            badgeText = "OFFLINE";
+            badgeBg = 0xFF27272A;
+            badgeFg = 0xFFD4D4D8;
+        }
+
+        float padding = Math.max(5f, 8f * previewScale);
+        float textSize = Math.max(10f, Math.min(bounds.height() * 0.45f, 11f * previewScale));
+        float badgeTextSize = Math.max(9f, textSize * 0.85f);
+
+        paint.setTextAlign(Paint.Align.LEFT);
+        paint.setTextSize(badgeTextSize);
+        paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        float badgePadX = Math.max(4f, 6f * previewScale);
+        float badgePadY = Math.max(2f, 3f * previewScale);
+        float badgeWidth = paint.measureText(badgeText) + badgePadX * 2f;
+        float badgeHeight = Math.min(bounds.height() - padding, badgeTextSize + badgePadY * 2f);
+        RectF badgeRect = new RectF(
+                bounds.left + padding,
+                bounds.centerY() - badgeHeight / 2f,
+                Math.min(bounds.right - padding, bounds.left + padding + badgeWidth),
+                bounds.centerY() + badgeHeight / 2f);
+
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(badgeBg);
+        paint.setAlpha(Math.round(Color.alpha(badgeBg) * (alpha / 255f)));
+        canvas.drawRoundRect(badgeRect, Math.max(3f, 4f * previewScale), Math.max(3f, 4f * previewScale), paint);
+
+        paint.setColor(badgeFg);
+        paint.setAlpha(alpha);
+        Paint.FontMetrics bm = paint.getFontMetrics();
+        float badgeBaseline = badgeRect.centerY() - (bm.ascent + bm.descent) / 2f;
+        canvas.drawText(fitText(badgeText, Math.max(1f, badgeRect.width() - badgePadX), paint),
+                badgeRect.left + badgePadX, badgeBaseline, paint);
+
+        int w = streamWidth > 0 ? streamWidth : outputWidth;
+        int h = streamHeight > 0 ? streamHeight : outputHeight;
+        int fps = streamFps > 0 ? streamFps : 30;
+        StringBuilder metrics = new StringBuilder();
+        metrics.append("RES: ").append(w).append("x").append(h);
+        if (!properties.has("showFps") || properties.optBoolean("showFps", true)) {
+            metrics.append("  TARGET FPS: ").append(fps);
+        }
+        if (!properties.has("showBitrate") || properties.optBoolean("showBitrate", true)) {
+            metrics.append("  ").append(Math.max(0L, streamBitrateKbps)).append(" kbps");
+        }
+
+        float infoX = badgeRect.right + Math.max(6f, 8f * previewScale);
+        float maxInfoWidth = Math.max(1f, bounds.right - padding - infoX);
+        if (maxInfoWidth > 16f) {
+            paint.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.NORMAL));
+            paint.setTextSize(textSize);
+            paint.setColor(0xFFD4D4D8);
+            paint.setAlpha(alpha);
+            Paint.FontMetrics tm = paint.getFontMetrics();
+            float infoBaseline = bounds.centerY() - (tm.ascent + tm.descent) / 2f;
+            canvas.drawText(fitText(metrics.toString(), maxInfoWidth, paint), infoX, infoBaseline, paint);
+        }
+    }
+
+    private void drawLeaderboardElement(Canvas canvas, RectF bounds, OverlayElement element, int alpha) {
+        JSONObject properties = element.properties;
+        float radius = Math.max(4f, number(properties, "borderRadius", 10f) * previewScale);
+        int bg = parseColor(properties.optString("backgroundColor", properties.optString("bgColor", "#E609090B")), 0xE609090B);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(bg);
+        paint.setAlpha(Math.round(Color.alpha(bg) * (alpha / 255f)));
+        canvas.drawRoundRect(bounds, radius, radius, paint);
+
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setColor(0x66F59E0B);
+        paint.setAlpha(Math.round(Color.alpha(0x66F59E0B) * (alpha / 255f)));
+        paint.setStrokeWidth(Math.max(1f, previewScale));
+        canvas.drawRoundRect(bounds, radius, radius, paint);
+        paint.setStyle(Paint.Style.FILL);
+
+        float padding = Math.max(5f, 8f * previewScale);
+        float maxWidth = Math.max(1f, bounds.width() - padding * 2f);
+        float headerSize = Math.max(10f, Math.min(outputHeight * 0.05f, 10f * previewScale));
+        float rowSize = Math.max(10f, Math.min(outputHeight * 0.055f, number(properties, "fontSize", 11f) * previewScale));
+        float y = bounds.top + padding + headerSize;
+
+        paint.setTextAlign(Paint.Align.LEFT);
+        paint.setTextSize(headerSize);
+        paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        paint.setColor(0xFFF2C230);
+        paint.setAlpha(alpha);
+        canvas.drawText(fitText("TOP SUPPORTERS", maxWidth, paint), bounds.left + padding, y, paint);
+        y += headerSize * 1.45f;
+
+        int topCount = Math.max(1, Math.min(10, properties.optInt("topCount", 5)));
+        List<ModeBDynamicOverlayResolver.LeaderboardEntry> entries;
+        synchronized (liveEvents) {
+            entries = ModeBDynamicOverlayResolver.resolveLeaderboardEntries(donorAggregates, topCount);
+        }
+
+        if (entries.isEmpty()) {
+            paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.NORMAL));
+            paint.setTextSize(rowSize);
+            paint.setColor(0xFFA1A1AA);
+            paint.setAlpha(alpha);
+            canvas.drawText(fitText("Belum ada gift / donasi sesi ini", maxWidth, paint),
+                    bounds.left + padding, Math.min(bounds.bottom - padding, y), paint);
+            return;
+        }
+
+        boolean showAmounts = !properties.has("showAmounts") || properties.optBoolean("showAmounts", true);
+        float lineStep = rowSize * 1.38f;
+        for (ModeBDynamicOverlayResolver.LeaderboardEntry entry : entries) {
+            if (y > bounds.bottom - padding * 0.5f) break;
+            String rankText = "#" + entry.rank + " ";
+            paint.setTextSize(rowSize);
+            paint.setTypeface(Typeface.create(Typeface.MONOSPACE, Typeface.BOLD));
+            paint.setColor(0xFFF2C230);
+            paint.setAlpha(alpha);
+            float rankWidth = paint.measureText(rankText);
+            canvas.drawText(rankText, bounds.left + padding, y, paint);
+
+            String countLabel = showAmounts ? " (" + entry.supportCount + "x)" : "";
+            float rightReserved = 0f;
+            if (!countLabel.isEmpty()) {
+                paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.NORMAL));
+                paint.setColor(0xFFA1A1AA);
+                paint.setAlpha(alpha);
+                rightReserved = paint.measureText(countLabel);
+                canvas.drawText(countLabel, bounds.right - padding - rightReserved, y, paint);
+            }
+
+            float userMaxWidth = Math.max(1f, maxWidth - rankWidth - rightReserved - 4f * previewScale);
+            paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+            paint.setColor(Color.WHITE);
+            paint.setAlpha(alpha);
+            canvas.drawText(fitText("@" + entry.username, userMaxWidth, paint),
+                    bounds.left + padding + rankWidth, y, paint);
+            y += lineStep;
+        }
+    }
+
+    private void drawSongRequestElement(Canvas canvas, RectF bounds, OverlayElement element, int alpha) {
+        SongRequestOverlayState sr;
+        synchronized (mediaWidgetLock) {
+            sr = songRequestState;
+        }
+        JSONObject properties = element.properties;
+        float radius = Math.max(4f, number(properties, "borderRadius", 10f) * previewScale);
+        int bg = parseColor(properties.optString("backgroundColor", properties.optString("bgColor", "#F209090B")), 0xF209090B);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(bg);
+        paint.setAlpha(Math.round(Color.alpha(bg) * (alpha / 255f)));
+        canvas.drawRoundRect(bounds, radius, radius, paint);
+
+        int borderColor = !sr.lastError.isEmpty() ? 0x99F43F5E
+                : sr.isPlaying ? 0x9910B981 : 0x80F2C230;
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setColor(borderColor);
+        paint.setAlpha(Math.round(Color.alpha(borderColor) * (alpha / 255f)));
+        paint.setStrokeWidth(Math.max(1f, previewScale));
+        canvas.drawRoundRect(bounds, radius, radius, paint);
+        paint.setStyle(Paint.Style.FILL);
+
+        float padding = Math.max(5f, 8f * previewScale);
+        boolean showArt = (!properties.has("showArt") || properties.optBoolean("showArt", true))
+                && (!properties.has("showAlbumArt") || properties.optBoolean("showAlbumArt", true));
+        float textLeft = bounds.left + padding;
+        if (showArt && bounds.width() > bounds.height() * 1.4f) {
+            float artSize = Math.min(bounds.height() - padding * 2f, 36f * previewScale);
+            if (artSize >= 14f) {
+                RectF artRect = new RectF(
+                        bounds.left + padding,
+                        bounds.centerY() - artSize / 2f,
+                        bounds.left + padding + artSize,
+                        bounds.centerY() + artSize / 2f);
+                paint.setColor(sr.isPlaying ? 0xFFF2C230 : 0xFF27272A);
+                paint.setAlpha(alpha);
+                canvas.drawRoundRect(artRect, Math.max(4f, 6f * previewScale), Math.max(4f, 6f * previewScale), paint);
+
+                paint.setColor(sr.isPlaying ? 0xFF09090B : 0xFFD4D4D8);
+                paint.setAlpha(alpha);
+                paint.setTextAlign(Paint.Align.CENTER);
+                paint.setTextSize(artSize * 0.52f);
+                paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+                Paint.FontMetrics am = paint.getFontMetrics();
+                canvas.drawText("\u266B", artRect.centerX(), artRect.centerY() - (am.ascent + am.descent) / 2f, paint);
+                paint.setTextAlign(Paint.Align.LEFT);
+                textLeft = artRect.right + Math.max(6f, 8f * previewScale);
+            }
+        }
+
+        float maxWidth = Math.max(1f, bounds.right - padding - textLeft);
+        float titleSize = Math.max(11f, Math.min(outputHeight * 0.055f, 11f * previewScale));
+        float subSize = Math.max(9.5f, titleSize * 0.84f);
+        float y = bounds.top + padding + titleSize;
+
+        String titleText = sr.title.isEmpty() ? "Tidak ada lagu aktif" : sr.title;
+        paint.setTextSize(titleSize);
+        paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        paint.setColor(0xFFF2C230);
+        paint.setAlpha(alpha);
+        canvas.drawText(fitText(titleText, maxWidth, paint), textLeft, y, paint);
+        y += subSize * 1.28f;
+
+        if (y <= bounds.bottom - padding * 0.5f) {
+            String subText;
+            if (!sr.title.isEmpty()) {
+                if (!sr.artist.isEmpty() && !sr.platform.isEmpty()) subText = sr.artist + " · " + sr.platform;
+                else if (!sr.artist.isEmpty()) subText = sr.artist;
+                else if (!sr.platform.isEmpty()) subText = sr.platform;
+                else subText = "Song Request";
+            } else {
+                subText = "Ketik !play <judul> di chat LIVE";
+            }
+            paint.setTextSize(subSize);
+            paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.NORMAL));
+            paint.setColor(0xFFD4D4D8);
+            paint.setAlpha(alpha);
+            canvas.drawText(fitText(subText, maxWidth, paint), textLeft, y, paint);
+            y += subSize * 1.28f;
+        }
+
+        if (y <= bounds.bottom - padding * 0.5f) {
+            String statusLabel = sr.resolveStatusLabel();
+            StringBuilder meta = new StringBuilder(statusLabel);
+            boolean showReq = !properties.has("showRequester") || properties.optBoolean("showRequester", true);
+            boolean showQ = !properties.has("showQueueCount") || properties.optBoolean("showQueueCount", true);
+            if (showReq && !sr.requester.isEmpty()) {
+                meta.append(" · @").append(sr.requester);
+            }
+            if (showQ) {
+                meta.append(" · Antrean: ").append(sr.queueCount);
+            }
+            paint.setTextSize(subSize);
+            paint.setColor(0xFFA1A1AA);
+            paint.setAlpha(alpha);
+            canvas.drawText(fitText(meta.toString(), maxWidth, paint), textLeft, y, paint);
+            y += subSize * 1.25f;
+        }
+
+        if (y <= bounds.bottom - padding * 0.5f) {
+            if (!sr.lastError.isEmpty()) {
+                paint.setTextSize(Math.max(9f, subSize * 0.94f));
+                paint.setColor(0xFFFB7185);
+                paint.setAlpha(alpha);
+                canvas.drawText(fitText(sr.lastError, maxWidth, paint), textLeft, y, paint);
+            } else if (!sr.nextTitle.isEmpty()) {
+                paint.setTextSize(Math.max(9f, subSize * 0.94f));
+                paint.setColor(0xFF71717A);
+                paint.setAlpha(alpha);
+                canvas.drawText(fitText("Berikutnya: " + sr.nextTitle, maxWidth, paint), textLeft, y, paint);
+            }
+        }
+    }
+
+    private void drawLyricsElement(Canvas canvas, RectF bounds, OverlayElement element, int alpha) {
+        JSONObject properties = element.properties;
+        float radius = Math.max(4f, number(properties, "borderRadius", 10f) * previewScale);
+        int bg = parseColor(properties.optString("backgroundColor", properties.optString("bgColor", "#E609090B")), 0xE609090B);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(bg);
+        paint.setAlpha(Math.round(Color.alpha(bg) * (alpha / 255f)));
+        canvas.drawRoundRect(bounds, radius, radius, paint);
+
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setColor(0x668B5CF6);
+        paint.setAlpha(Math.round(Color.alpha(0x668B5CF6) * (alpha / 255f)));
+        paint.setStrokeWidth(Math.max(1f, previewScale));
+        canvas.drawRoundRect(bounds, radius, radius, paint);
+        paint.setStyle(Paint.Style.FILL);
+
+        LyricsOverlayState state;
+        synchronized (mediaWidgetLock) {
+            state = lyricsState;
+        }
+        String manualRaw = firstNonEmpty(
+                properties.optString("lyricsText", ""),
+                properties.optString("currentLine", ""));
+        String trackLabel;
+        String statusLabel;
+        String primaryText;
+        String secondaryText;
+        boolean usesAttribution;
+
+        if (!manualRaw.isEmpty()) {
+            String stripped = manualRaw.replaceAll("\\[[^\\]]+\\]", "").replace('\n', ' ').trim();
+            trackLabel = state.initialized && !state.trackLabel.isEmpty()
+                    ? state.trackLabel : "Lirik Manual";
+            statusLabel = "Manual";
+            primaryText = stripped.isEmpty() ? manualRaw : stripped;
+            secondaryText = "";
+            usesAttribution = false;
+        } else if (state.initialized) {
+            trackLabel = state.trackLabel.isEmpty() ? "Lyrics Widget" : state.trackLabel;
+            statusLabel = state.statusLabel.isEmpty() ? "Aktif" : state.statusLabel;
+            primaryText = state.primaryText.isEmpty()
+                    ? "Belum ada lagu aktif dari Song Request / Audio." : state.primaryText;
+            secondaryText = state.secondaryText;
+            usesAttribution = state.usesLrclibAttribution;
+        } else {
+            trackLabel = "Lyrics Widget (Menunggu lagu aktif)";
+            statusLabel = "Menunggu Lagu";
+            primaryText = "Belum ada lagu aktif dari Song Request / Audio.";
+            secondaryText = "";
+            usesAttribution = false;
+        }
+
+        float padding = Math.max(5f, 8f * previewScale);
+        float maxWidth = Math.max(1f, bounds.width() - padding * 2f);
+        float headerSize = Math.max(9.5f, Math.min(outputHeight * 0.045f, 10f * previewScale));
+        float mainSize = Math.max(11f, Math.min(outputHeight * 0.06f, number(properties, "fontSize", 12f) * previewScale));
+        float subSize = Math.max(9.5f, mainSize * 0.82f);
+
+        float headerY = bounds.top + padding + headerSize;
+        paint.setTextSize(Math.max(8.5f, headerSize * 0.85f));
+        paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        float statusWidth = paint.measureText(statusLabel) + 8f * previewScale;
+        float trackMaxWidth = Math.max(1f, maxWidth - statusWidth - 6f * previewScale);
+
+        paint.setTextAlign(Paint.Align.LEFT);
+        paint.setTextSize(headerSize);
+        paint.setColor(0xFFC4B5FD);
+        paint.setAlpha(alpha);
+        canvas.drawText(fitText(trackLabel, trackMaxWidth, paint), bounds.left + padding, headerY, paint);
+
+        paint.setTextAlign(Paint.Align.RIGHT);
+        paint.setTextSize(Math.max(8.5f, headerSize * 0.85f));
+        paint.setColor(state.synced ? 0xFF6EE7B7 : 0xFFC4B5FD);
+        paint.setAlpha(alpha);
+        canvas.drawText(fitText(statusLabel, statusWidth, paint), bounds.right - padding, headerY, paint);
+
+        String align = properties.optString("align", "center");
+        paint.setTextAlign(Paint.Align.LEFT);
+        paint.setTextSize(mainSize);
+        paint.setColor(Color.WHITE);
+        paint.setAlpha(alpha);
+        paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+        float bodyTop = headerY + headerSize * 0.9f;
+        float bodyBottom = bounds.bottom - padding - (usesAttribution ? subSize * 1.1f : 0f);
+        float lineHeight = mainSize * 1.24f;
+        int maxLines = Math.max(1, Math.min(3, (int) Math.max(1f, (bodyBottom - bodyTop) / lineHeight)));
+        List<String> lines = wrapText(primaryText, maxWidth, maxLines, paint);
+        float y = bodyTop + mainSize * 0.8f;
+        for (String line : lines) {
+            if (y > bodyBottom) break;
+            float x = bounds.centerX() - paint.measureText(line) / 2f;
+            if ("left".equalsIgnoreCase(align)) x = bounds.left + padding;
+            else if ("right".equalsIgnoreCase(align)) x = bounds.right - padding - paint.measureText(line);
+            canvas.drawText(line, x, y, paint);
+            y += lineHeight;
+        }
+
+        if (!secondaryText.isEmpty() && y <= bodyBottom) {
+            paint.setTextSize(subSize);
+            paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.NORMAL));
+            paint.setColor(0xFFA1A1AA);
+            paint.setAlpha(alpha);
+            String fittedNext = fitText(secondaryText, maxWidth, paint);
+            float nx = bounds.centerX() - paint.measureText(fittedNext) / 2f;
+            if ("left".equalsIgnoreCase(align)) nx = bounds.left + padding;
+            else if ("right".equalsIgnoreCase(align)) nx = bounds.right - padding - paint.measureText(fittedNext);
+            canvas.drawText(fittedNext, nx, y, paint);
+        }
+
+        if (usesAttribution && bounds.height() > headerSize * 4f) {
+            paint.setTextSize(Math.max(8f, subSize * 0.85f));
+            paint.setColor(0xFF71717A);
+            paint.setAlpha(alpha);
+            String attr = "Sumber lirik: LRCLIB";
+            float ax = bounds.centerX() - paint.measureText(attr) / 2f;
+            if ("left".equalsIgnoreCase(align)) ax = bounds.left + padding;
+            else if ("right".equalsIgnoreCase(align)) ax = bounds.right - padding - paint.measureText(attr);
+            canvas.drawText(attr, ax, bounds.bottom - padding * 0.6f, paint);
+        }
+    }
+
+    private static final class SongRequestOverlayState {
+        final String title;
+        final String artist;
+        final String platform;
+        final String requester;
+        final String playbackStatus;
+        final boolean isPlaying;
+        final int queueCount;
+        final String nextTitle;
+        final String lastError;
+
+        SongRequestOverlayState(String title, String artist, String platform, String requester,
+                                String playbackStatus, boolean isPlaying, int queueCount,
+                                String nextTitle, String lastError) {
+            this.title = title == null ? "" : title;
+            this.artist = artist == null ? "" : artist;
+            this.platform = platform == null ? "" : platform;
+            this.requester = requester == null ? "" : requester;
+            this.playbackStatus = playbackStatus == null ? "idle" : playbackStatus;
+            this.isPlaying = isPlaying;
+            this.queueCount = Math.max(0, queueCount);
+            this.nextTitle = nextTitle == null ? "" : nextTitle;
+            this.lastError = lastError == null ? "" : lastError;
+        }
+
+        static SongRequestOverlayState idle() {
+            return new SongRequestOverlayState("", "", "", "", "idle", false, 0, "", "");
+        }
+
+        String resolveStatusLabel() {
+            if (isPlaying) return "Memutar";
+            switch (playbackStatus) {
+                case "searching": return "Mencari...";
+                case "preparing": return "Memuat...";
+                case "buffering": return "Buffering...";
+                case "waiting_for_source": return "Menunggu sumber";
+                case "error": return "Error";
+                default: return title.isEmpty() ? "Idle" : "Dijeda";
+            }
+        }
+    }
+
+    private static final class LyricsOverlayState {
+        final String trackLabel;
+        final String statusLabel;
+        final String primaryText;
+        final String secondaryText;
+        final boolean synced;
+        final boolean usesLrclibAttribution;
+        final boolean initialized;
+
+        LyricsOverlayState(String trackLabel, String statusLabel, String primaryText,
+                           String secondaryText, boolean synced, boolean usesLrclibAttribution,
+                           boolean initialized) {
+            this.trackLabel = trackLabel == null ? "" : trackLabel;
+            this.statusLabel = statusLabel == null ? "" : statusLabel;
+            this.primaryText = primaryText == null ? "" : primaryText;
+            this.secondaryText = secondaryText == null ? "" : secondaryText;
+            this.synced = synced;
+            this.usesLrclibAttribution = usesLrclibAttribution;
+            this.initialized = initialized;
+        }
+
+        static LyricsOverlayState idle() {
+            return new LyricsOverlayState("", "", "", "", false, false, false);
+        }
     }
 
     private static final class LiveEvent {

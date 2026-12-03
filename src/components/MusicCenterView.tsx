@@ -91,8 +91,8 @@ function formatHistoryProviderLabel(provider: SongRequestProvider): string {
       return 'Open CC Archive';
     case 'wikimedia_commons':
       return 'Wikimedia CC';
-    case 'itunes_preview':
-      return 'iTunes Metadata';
+    case 'audius':
+      return 'Audius Open CC';
     case 'local_authorized':
       return 'Local Authorized';
     case 'authorized_stream':
@@ -417,8 +417,8 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
                     ? 'Open CC'
                     : p.id === 'wikimedia_commons'
                     ? 'Wikimedia CC'
-                    : p.id === 'itunes_preview'
-                    ? 'iTunes Metadata'
+                    : p.id === 'audius'
+                    ? 'Audius CC'
                     : p.id === 'local_authorized'
                     ? 'Local'
                     : p.id === 'youtube_music'
@@ -977,7 +977,7 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
                   Pencarian Katalog Musik Multi-Provider
                 </h3>
                 <p className="text-[11px] text-[var(--app-text-secondary)]">
-                  Pemutaran LIVE otomatis hanya menerima audio full-length berizin (Audio Lokal, Open CC Archive, Wikimedia Commons CC, Jamendo komersial, dan Backend Resmi). Hasil iTunes Search (klip 30 dtk), YouTube, dan Spotify ditampilkan sebagai metadata/referensi saja dan tidak dimasukkan ke antrean playback.
+                  Pemutaran LIVE otomatis hanya menerima audio full-length berizin (Audio Lokal, Audius Open CC, Open CC Archive, Wikimedia Commons CC, Jamendo komersial, dan Backend Resmi). Hasil YouTube dan Spotify ditampilkan sebagai metadata/referensi saja dan tidak dimasukkan ke antrean playback.
                 </p>
               </div>
               <form onSubmit={(e) => void handleCatalogSearch(e)} className="flex gap-2">
@@ -1023,8 +1023,6 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
                           {track.licenseType ? ` · ${track.licenseType}` : ''}
                           {track.playable
                             ? ' · Full-Length Playable'
-                            : track.provider === 'itunes_preview'
-                            ? ' · Metadata Only (Preview 30s Non-Playable)'
                             : ' · Metadata Only'}
                         </p>
                         {(track.attribution || track.licenseUrl || track.sourcePageUrl || track.externalUrl) && (

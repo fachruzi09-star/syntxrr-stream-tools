@@ -54,6 +54,9 @@ const NATIVE_OVERLAY_PROPERTY_KEYS = [
   'alertTitle', 'accentColor', 'badgeColor', 'comboLabel', 'giftName', 'targetGoal',
   'targetAmount', 'target', 'currency', 'barColor', 'imageAssetId', 'imageFit', 'objectFit',
   'videoAssetId', 'videoFit', 'loop', 'facingMode', 'cameraFit', 'mirror', 'borderGlow',
+  'stickerId', 'floatEffect', 'showFps', 'showBitrate',
+  'topCount', 'showAmounts', 'showAlbumArt', 'showArt', 'showRequester', 'showQueueCount', 'cardStyle',
+  'lyricsText', 'currentLine', 'align', 'autoFetchLyrics',
 ] as const;
 
 export const MODE_B_SINGLE_SCREEN_CAPTURE_MESSAGE =

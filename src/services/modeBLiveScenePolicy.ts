@@ -8,7 +8,8 @@ import type { NativeModeBOverlayElement } from './modeBComposition';
 const LIVE_REPLACEABLE_OVERLAY_TYPES = new Set([
   'shape', 'separator', 'text', 'running_text', 'dynamic_text', 'live_text',
   'username', 'counter', 'live_viewer_counter', 'combo_counter', 'chat_message',
-  'event_feed', 'event_alert', 'progress_bar', 'image', 'sticker', 'video', 'camera',
+  'event_feed', 'event_alert', 'progress_bar', 'leaderboard', 'song_request', 'lyrics',
+  'image', 'sticker', 'video', 'camera',
 ]);
 
 export function isLiveOverlaySceneReplaceable(

@@ -51,6 +51,7 @@ function runForegroundTests(): void {
 
   const decision = ownership.classifyLive(readNativeDeliveryStamp({ nativeSessionId: 7, nativeSequence: 1 }));
   assert(decision.runSideEffects, 'foreground event runs side effects in JS');
+  assert(decision.runCommands, 'foreground event allows chat commands');
   assert(!decision.displayOnly, 'foreground event is not display-only');
   assertEqual(decision.reason, 'live-foreground', 'foreground reason');
 }
@@ -62,6 +63,7 @@ function runBackgroundTests(): void {
 
   const decision = ownership.classifyLive(readNativeDeliveryStamp({ nativeSessionId: 7, nativeSequence: 2 }));
   assert(!decision.runSideEffects, 'background event never runs JS side effects');
+  assert(decision.runCommands, 'background live event still allows chat commands');
   assert(decision.displayOnly, 'background event is display-only');
   assertEqual(decision.reason, 'webview-not-interactive', 'background reason');
 }
@@ -79,6 +81,7 @@ function runNativeExecutedTests(): void {
     })
   );
   assert(!decision.runSideEffects, 'native-executed event is not replayed by JS');
+  assert(decision.runCommands, 'native-executed live event still allows JS chat commands');
   assertEqual(decision.reason, 'native-already-executed', 'native executed reason');
 }
 
@@ -96,6 +99,7 @@ function runTransitionIdempotenceTests(): void {
   ownership.setInteractive(true);
   const duplicate = ownership.classifyLive(readNativeDeliveryStamp({ nativeSessionId: 7, nativeSequence: 11 }));
   assert(!duplicate.runSideEffects, 'transition: duplicate after resume does not re-run');
+  assert(!duplicate.runCommands, 'transition: duplicate after resume does not re-run commands');
   assertEqual(duplicate.reason, 'duplicate', 'transition: duplicate reason');
 
   const duplicateLive = ownership.classifyLive(readNativeDeliveryStamp({ nativeSessionId: 7, nativeSequence: 10 }));
@@ -140,17 +144,20 @@ function runReplayTests(): void {
     readNativeDeliveryStamp({ nativeSessionId: 7, nativeSequence: 5, nativeDeliveryMode: 'replay' })
   );
   assert(!replay.runSideEffects, 'replay never runs side effects');
+  assert(!replay.runCommands, 'replay never runs commands');
   assert(replay.displayOnly, 'replay is display-only');
   assertEqual(replay.reason, 'replay-display-only', 'replay reason');
   assert(!ownership.isClaimed(7, 5), 'replay does not claim ownership');
 
   const liveAfterReplay = ownership.classifyLive(readNativeDeliveryStamp({ nativeSessionId: 7, nativeSequence: 5 }));
   assert(liveAfterReplay.runSideEffects, 'replayed sequence can still run once as live');
+  assert(liveAfterReplay.runCommands, 'replayed sequence runs commands once as live');
 
   const replayPayloadAsLive = ownership.classifyLive(
     readNativeDeliveryStamp({ nativeSessionId: 7, nativeSequence: 6, nativeDeliveryMode: 'replay' })
   );
   assert(!replayPayloadAsLive.runSideEffects, 'replay payload delivered on live channel stays display-only');
+  assert(!replayPayloadAsLive.runCommands, 'replay payload on live channel never runs commands');
 }
 
 function runStaleSessionTests(): void {
@@ -159,6 +166,7 @@ function runStaleSessionTests(): void {
 
   const stale = ownership.classifyLive(readNativeDeliveryStamp({ nativeSessionId: 8, nativeSequence: 3 }));
   assert(!stale.runSideEffects, 'stale session event display-only');
+  assert(!stale.runCommands, 'stale session event never runs commands');
   assertEqual(stale.reason, 'stale-session', 'stale session reason');
   assertEqual(ownership.getCurrentSessionId(), 9, 'current session unchanged by stale event');
 
@@ -186,11 +194,13 @@ function runUnstampedLegacyTests(): void {
   const ownership = new LiveEventOwnership();
   const foreground = ownership.classifyLive(readNativeDeliveryStamp({}));
   assert(foreground.runSideEffects, 'unstamped legacy event runs in foreground');
+  assert(foreground.runCommands, 'unstamped legacy event allows commands in foreground');
   assertEqual(foreground.reason, 'unstamped-live', 'unstamped legacy reason');
 
   ownership.setInteractive(false);
   const background = ownership.classifyLive(readNativeDeliveryStamp({}));
   assert(!background.runSideEffects, 'unstamped event in background is display-only');
+  assert(background.runCommands, 'unstamped live event in background still allows commands');
   assertEqual(background.reason, 'unstamped-background', 'unstamped background reason');
 }
 

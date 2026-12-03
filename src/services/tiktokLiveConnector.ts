@@ -1463,6 +1463,7 @@ export class TikTokLiveConnector {
       const displayOnly = ownership.displayOnly || staleIpcBacklog;
       const ttsAllowed = ownership.ttsAllowed && !staleIpcBacklog;
       const sfxAllowed = ownership.sfxAllowed && !staleIpcBacklog;
+      const commandsAllowed = ownership.runCommands && !staleIpcBacklog;
 
       if (outcome.event) {
         this.emitToBus({
@@ -1471,6 +1472,7 @@ export class TikTokLiveConnector {
           displayOnly,
           ttsAllowed,
           sfxAllowed,
+          commandsAllowed,
           nativeTtsStatus: stamp.ttsStatus,
           nativeSfxStatus: stamp.sfxStatus,
           nativeDeliveryMode: ownership.mode,
@@ -1507,6 +1509,7 @@ export class TikTokLiveConnector {
           displayOnly: true,
           ttsAllowed: false,
           sfxAllowed: false,
+          commandsAllowed: false,
           nativeDeliveryMode: replayOwnership.mode,
         });
         this.replayDiagnostics.replayedEventCount++;

@@ -18,6 +18,10 @@ final class ModeBStreamStatusSnapshot {
     final int outputHeight;
     final int outputFps;
     final ModeBCaptureDiagnostics.Snapshot captureDiagnostics;
+    final String requestedAudioSource;
+    final String activeAudioRoute;
+    final boolean audioFallbackActive;
+    final String audioFallbackReason;
 
     private ModeBStreamStatusSnapshot(
             String status,
@@ -27,7 +31,11 @@ final class ModeBStreamStatusSnapshot {
             int outputWidth,
             int outputHeight,
             int outputFps,
-            ModeBCaptureDiagnostics.Snapshot captureDiagnostics) {
+            ModeBCaptureDiagnostics.Snapshot captureDiagnostics,
+            String requestedAudioSource,
+            String activeAudioRoute,
+            boolean audioFallbackActive,
+            String audioFallbackReason) {
         this.status = status == null || status.trim().isEmpty() ? "idle" : status;
         this.message = message == null ? "" : message;
         this.streaming = streaming;
@@ -38,6 +46,20 @@ final class ModeBStreamStatusSnapshot {
         this.outputHeight = activeWithConfig ? outputHeight : 0;
         this.outputFps = activeWithConfig ? outputFps : 0;
         this.captureDiagnostics = captureDiagnostics;
+        this.requestedAudioSource = normalizeAudioRoute(requestedAudioSource, "mix");
+        this.activeAudioRoute = normalizeAudioRoute(activeAudioRoute, this.requestedAudioSource);
+        this.audioFallbackActive = audioFallbackActive
+                || ("mix".equals(this.requestedAudioSource) && "microphone".equals(this.activeAudioRoute));
+        this.audioFallbackReason = audioFallbackReason == null ? "" : audioFallbackReason.trim();
+    }
+
+    private static String normalizeAudioRoute(String raw, String fallback) {
+        if (raw == null) return fallback;
+        String clean = raw.trim();
+        if ("mix".equals(clean) || "internal".equals(clean) || "microphone".equals(clean)) {
+            return clean;
+        }
+        return fallback;
     }
 
     static int normalizeDimension(int rawWidthOrHeight) {
@@ -68,7 +90,8 @@ final class ModeBStreamStatusSnapshot {
     static final class Holder {
         private final Object lock = new Object();
         private ModeBStreamStatusSnapshot current = new ModeBStreamStatusSnapshot(
-                "idle", "Mode B belum dimulai.", false, 0L, 0, 0, 0, null);
+                "idle", "Mode B belum dimulai.", false, 0L, 0, 0, 0, null,
+                "mix", "mix", false, "");
         private int configuredWidth;
         private int configuredHeight;
         private int configuredFps;
@@ -87,7 +110,9 @@ final class ModeBStreamStatusSnapshot {
                 if (current.outputWidth != 0 || current.outputHeight != 0 || current.outputFps != 0) {
                     current = new ModeBStreamStatusSnapshot(
                             current.status, current.message, current.streaming, current.bitrateKbps,
-                            0, 0, 0, current.captureDiagnostics);
+                            0, 0, 0, current.captureDiagnostics,
+                            current.requestedAudioSource, current.activeAudioRoute,
+                            current.audioFallbackActive, current.audioFallbackReason);
                 }
             }
         }
@@ -110,11 +135,18 @@ final class ModeBStreamStatusSnapshot {
         }
 
         ModeBStreamStatusSnapshot publish(String status, String message, boolean streaming, long bitrateKbps) {
-            return publish(status, message, streaming, bitrateKbps, null);
+            return publish(status, message, streaming, bitrateKbps, null, "mix", "mix", false, "");
         }
 
         ModeBStreamStatusSnapshot publish(String status, String message, boolean streaming, long bitrateKbps,
                                           ModeBCaptureDiagnostics.Snapshot diagnostics) {
+            return publish(status, message, streaming, bitrateKbps, diagnostics, "mix", "mix", false, "");
+        }
+
+        ModeBStreamStatusSnapshot publish(String status, String message, boolean streaming, long bitrateKbps,
+                                          ModeBCaptureDiagnostics.Snapshot diagnostics,
+                                          String requestedAudioSource, String activeAudioRoute,
+                                          boolean audioFallbackActive, String audioFallbackReason) {
             synchronized (lock) {
                 if (!isSessionStatusEligibleForOutputConfig(status)) {
                     configuredWidth = 0;
@@ -124,7 +156,8 @@ final class ModeBStreamStatusSnapshot {
                 current = new ModeBStreamStatusSnapshot(
                         status, message, streaming, bitrateKbps,
                         configuredWidth, configuredHeight, configuredFps,
-                        diagnostics);
+                        diagnostics, requestedAudioSource, activeAudioRoute,
+                        audioFallbackActive, audioFallbackReason);
                 return current;
             }
         }

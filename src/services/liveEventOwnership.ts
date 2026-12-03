@@ -64,6 +64,8 @@ export interface SideEffectDecision {
   runTts: boolean;
   /** JS boleh menjalankan SFX untuk event ini. */
   runSfx: boolean;
+  /** JS boleh menjalankan chat command (Song Request) untuk event LIVE aktif ini, terpisah dari TTS/SFX. */
+  runCommands: boolean;
   /** Alias granular untuk konsumen yang memisahkan TTS dan SFX. */
   ttsAllowed: boolean;
   sfxAllowed: boolean;
@@ -332,20 +334,21 @@ export class LiveEventOwnership {
     const { sessionId, sequence } = stamp;
 
     if (sessionId === null || sequence === null) {
-      // Payload lama tanpa stempel: hormati status interaktif WebView.
+      // Payload lama tanpa stempel: hormati status interaktif WebView untuk TTS/SFX,
+      // namun chat command LIVE tetap diizinkan saat background.
       if (!this.interactive) {
         this.counters.nativeExecuted += 1;
-        return this.decide(stamp, false, false, 'unstamped-background', 'unstamped-background');
+        return this.decide(stamp, false, false, 'unstamped-background', 'unstamped-background', true);
       }
       this.counters.live += 1;
-      return this.decide(stamp, true, true, 'unstamped-live', 'unstamped-live');
+      return this.decide(stamp, true, true, 'unstamped-live', 'unstamped-live', true);
     }
 
     if (this.sessionId === null) {
       this.sessionId = sessionId;
     } else if (sessionId < this.sessionId) {
       this.counters.stale += 1;
-      return this.decide(stamp, false, false, 'stale-session', 'stale-session');
+      return this.decide(stamp, false, false, 'stale-session', 'stale-session', false);
     } else if (sessionId > this.sessionId) {
       // Sesi native baru (reconnect): mulai generation baru sebelum klasifikasi.
       this.beginSession(sessionId);
@@ -358,7 +361,7 @@ export class LiveEventOwnership {
 
     if (this.isClaimed(sessionId, sequence)) {
       this.counters.duplicate += 1;
-      return this.decide(stamp, false, false, 'duplicate', 'duplicate');
+      return this.decide(stamp, false, false, 'duplicate', 'duplicate', false);
     }
 
     // Event yang sudah dijalankan native tidak boleh diulang JS, tetapi status per efek
@@ -369,22 +372,23 @@ export class LiveEventOwnership {
       this.claim(sessionId, sequence);
       if (runTts || runSfx) {
         this.counters.partialFallback += 1;
-        return this.decide(stamp, runTts, runSfx, 'native-partial-fallback', 'native-partial-fallback');
+        return this.decide(stamp, runTts, runSfx, 'native-partial-fallback', 'native-partial-fallback', true);
       }
       this.counters.nativeExecuted += 1;
-      return this.decide(stamp, false, false, 'native-already-executed', 'native-already-executed');
+      return this.decide(stamp, false, false, 'native-already-executed', 'native-already-executed', true);
     }
     // Native sengaja membisukan efek (aturan pengguna / tipe tidak ditangani):
     // ini BUKAN kegagalan, jadi JS tidak boleh menjalankan efek yang dimatikan pengguna.
+    // Chat command (Song Request) tetap dieksekusi karena bukan efek TTS/SFX.
     if (stamp.mode === 'native_suppressed') {
       this.claim(sessionId, sequence);
       this.counters.nativeSuppressed += 1;
-      return this.decide(stamp, false, false, 'native-suppressed', 'native-suppressed');
+      return this.decide(stamp, false, false, 'native-suppressed', 'native-suppressed', true);
     }
     if (stamp.mode === 'replay') {
       this.claim(sessionId, sequence);
       this.counters.replayOnly += 1;
-      return this.decide(stamp, false, false, 'replay-payload', 'replay-payload');
+      return this.decide(stamp, false, false, 'replay-payload', 'replay-payload', false);
     }
 
     // Native melaporkan nol efek berjalan (gagal / executor tidak tersedia), sehingga JS
@@ -400,13 +404,13 @@ export class LiveEventOwnership {
       } else {
         this.counters.nativeSuppressed += 1;
       }
-      return this.decide(stamp, runTts, runSfx, 'native-fallback-js', 'native-fallback-js');
+      return this.decide(stamp, runTts, runSfx, 'native-fallback-js', 'native-fallback-js', true);
     }
 
     if (!this.interactive) {
       this.claim(sessionId, sequence);
       this.counters.nativeExecuted += 1;
-      return this.decide(stamp, false, false, 'webview-not-interactive', 'webview-not-interactive');
+      return this.decide(stamp, false, false, 'webview-not-interactive', 'webview-not-interactive', true);
     }
 
     // Revisi 26: event LIVE baru tetap diproses walau catch-up masih pending. Catch-up
@@ -416,20 +420,20 @@ export class LiveEventOwnership {
     this.claim(sessionId, sequence);
     if (!runTts && !runSfx) {
       this.counters.nativeSuppressed += 1;
-      return this.decide(stamp, false, false, 'live-no-effect-needed', 'live-no-effect-needed');
+      return this.decide(stamp, false, false, 'live-no-effect-needed', 'live-no-effect-needed', true);
     }
     if (this.catchUpPending) {
       this.counters.live += 1;
-      return this.decide(stamp, runTts, runSfx, 'live-during-catch-up', 'live-during-catch-up');
+      return this.decide(stamp, runTts, runSfx, 'live-during-catch-up', 'live-during-catch-up', true);
     }
     this.counters.live += 1;
-    return this.decide(stamp, runTts, runSfx, 'live-foreground', 'live-foreground');
+    return this.decide(stamp, runTts, runSfx, 'live-foreground', 'live-foreground', true);
   }
 
-  /** Klasifikasi event replay/histori. Selalu display-only. */
+  /** Klasifikasi event replay/histori. Selalu display-only dan tidak memicu command. */
   classifyReplay(stamp: NativeDeliveryStamp): SideEffectDecision {
     this.counters.replayOnly += 1;
-    return this.decide(stamp, false, false, 'replay-display-only', 'replay-display-only');
+    return this.decide(stamp, false, false, 'replay-display-only', 'replay-display-only', false);
   }
 
   snapshot(): {
@@ -464,7 +468,8 @@ export class LiveEventOwnership {
     runTts: boolean,
     runSfx: boolean,
     ttsReason: string,
-    sfxReason: string
+    sfxReason: string,
+    runCommands: boolean
   ): SideEffectDecision {
     const runSideEffects = runTts || runSfx;
     return {
@@ -472,6 +477,7 @@ export class LiveEventOwnership {
       displayOnly: !runSideEffects,
       runTts,
       runSfx,
+      runCommands,
       ttsAllowed: runTts,
       sfxAllowed: runSfx,
       ttsReason: runTts ? ttsReason : `${ttsReason}:tts-not-owned`,

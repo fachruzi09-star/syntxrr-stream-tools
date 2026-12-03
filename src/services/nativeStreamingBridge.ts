@@ -89,6 +89,10 @@ export interface ModeBStreamSnapshot {
   outputHeight?: number;
   outputFps?: number;
   canStartNewSession?: boolean;
+  requestedAudioSource?: ModeBAudioSource;
+  activeAudioRoute?: ModeBAudioSource;
+  audioFallbackActive?: boolean;
+  audioFallbackReason?: string;
   timestamp?: number;
   diagnostics?: ModeBCaptureDiagnosticsSnapshot;
 }
@@ -343,6 +347,47 @@ export function normalizeModeBStreamSnapshot(snapshot: ModeBStreamSnapshot): Mod
     normalized.diagnostics = normalizedDiagnostics;
   } else {
     delete normalized.diagnostics;
+  }
+
+  const rawRequestedAudio =
+    snapshot != null && typeof snapshot === 'object' && typeof snapshot.requestedAudioSource === 'string'
+      ? (snapshot.requestedAudioSource.trim() as ModeBAudioSource)
+      : undefined;
+  if (rawRequestedAudio && VALID_AUDIO_SOURCES.has(rawRequestedAudio)) {
+    normalized.requestedAudioSource = rawRequestedAudio;
+  } else {
+    delete normalized.requestedAudioSource;
+  }
+
+  const rawActiveAudio =
+    snapshot != null && typeof snapshot === 'object' && typeof snapshot.activeAudioRoute === 'string'
+      ? (snapshot.activeAudioRoute.trim() as ModeBAudioSource)
+      : undefined;
+  if (rawActiveAudio && VALID_AUDIO_SOURCES.has(rawActiveAudio)) {
+    normalized.activeAudioRoute = rawActiveAudio;
+  } else {
+    delete normalized.activeAudioRoute;
+  }
+
+  if (snapshot != null && typeof snapshot === 'object' && typeof snapshot.audioFallbackActive === 'boolean') {
+    normalized.audioFallbackActive =
+      snapshot.audioFallbackActive ||
+      (normalized.requestedAudioSource === 'mix' && normalized.activeAudioRoute === 'microphone');
+  } else if (normalized.requestedAudioSource === 'mix' && normalized.activeAudioRoute === 'microphone') {
+    normalized.audioFallbackActive = true;
+  } else {
+    delete normalized.audioFallbackActive;
+  }
+
+  if (
+    snapshot != null &&
+    typeof snapshot === 'object' &&
+    typeof snapshot.audioFallbackReason === 'string' &&
+    snapshot.audioFallbackReason.trim()
+  ) {
+    normalized.audioFallbackReason = snapshot.audioFallbackReason.trim();
+  } else {
+    delete normalized.audioFallbackReason;
   }
 
   return normalized;

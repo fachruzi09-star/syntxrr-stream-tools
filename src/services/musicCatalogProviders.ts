@@ -1586,171 +1586,452 @@ export class WikimediaCommonsMusicAdapter implements MusicCatalogAdapter {
 }
 
 // ============================================================================
-// 3c. Official iTunes Search API Adapter (Metadata & Discovery-Only; Preview Non-Playable)
+// 3c. Audius Open CC Full-Length Catalog Adapter (Zero-Key Discovery API)
 // ============================================================================
-interface ItunesTrackResult {
-  wrapperType?: string;
-  kind?: string;
-  trackId?: number;
-  artistName?: string;
-  collectionName?: string;
-  trackName?: string;
-  trackViewUrl?: string;
-  previewUrl?: string;
-  artworkUrl100?: string;
-  trackTimeMillis?: number;
-  isStreamable?: boolean;
+export interface AudiusTrackResult {
+  id?: string;
+  title?: string;
+  permalink?: string;
+  duration?: number;
+  is_streamable?: boolean;
+  license?: string;
+  creative_commons?: {
+    license?: string;
+    allow_commercial?: boolean;
+    allow_derivative?: boolean;
+  } | null;
+  artwork?: {
+    '150x150'?: string;
+    '480x480'?: string;
+    '1000x1000'?: string;
+  } | null;
+  user?: {
+    name?: string;
+    handle?: string;
+  } | null;
 }
 
-export class ItunesCatalogAdapter implements MusicCatalogAdapter {
-  public readonly id: MusicProviderId = 'itunes_preview';
-  public readonly displayName = 'Apple iTunes Catalog (Metadata / Preview 30s Only)';
-  public readonly kind: MusicProviderKind = 'discovery_metadata';
+const AUDIUS_APP_NAME = 'SYNTXRR_STREAM';
+const AUDIUS_DISCOVERY_CACHE_TTL_MS = 5 * 60_000;
+
+export function isValidAudiusHttpsOrigin(rawUrl: string | undefined | null): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      !host ||
+      host === 'localhost' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      /^\d+\.\d+\.\d+\.\d+$/.test(host) ||
+      host.includes(':')
+    ) {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+export function classifyAudiusCommercialCcLicense(raw: AudiusTrackResult): {
+  cleared: boolean;
+  kind: CommercialCcLicenseKind;
+  label: string;
+  licenseUrl?: string;
+} {
+  const ccObj =
+    raw.creative_commons && typeof raw.creative_commons === 'object' ? raw.creative_commons : null;
+  if (ccObj) {
+    if (ccObj.allow_commercial === false || ccObj.allow_derivative === false) {
+      return {
+        cleared: false,
+        kind: 'rejected',
+        label: (ccObj.license || raw.license || 'Non-Commercial / No-Derivatives').trim(),
+      };
+    }
+  }
+
+  const rawText = (ccObj?.license || raw.license || '').trim();
+  if (!rawText) {
+    return {
+      cleared: false,
+      kind: 'rejected',
+      label: 'Unverified License (Missing Creative Commons Metadata)',
+    };
+  }
+
+  if (/^https:\/\//i.test(rawText)) {
+    const classified = classifyCommercialCcLicenseUrl(rawText);
+    return {
+      cleared: classified.cleared,
+      kind: classified.kind,
+      label: classified.label,
+      licenseUrl: classified.cleared ? rawText : undefined,
+    };
+  }
+
+  const lower = rawText.toLowerCase();
+  if (
+    lower.includes('all rights reserved') ||
+    lower.includes('all_rights_reserved') ||
+    lower.includes('noncommercial') ||
+    lower.includes('non-commercial') ||
+    lower.includes('noderivatives') ||
+    lower.includes('no-derivatives') ||
+    lower.includes('no derivatives') ||
+    /(?:^|[\s_-])nc(?:$|[\s_-])/i.test(lower) ||
+    /(?:^|[\s_-])nd(?:$|[\s_-])/i.test(lower) ||
+    lower.includes('public domain mark') ||
+    /\bpdm\b/i.test(lower)
+  ) {
+    return {
+      cleared: false,
+      kind: lower.includes('public domain mark') || /\bpdm\b/i.test(lower) ? 'pdm' : 'rejected',
+      label: rawText,
+    };
+  }
+
+  if (/\bcc[-\s]?0\b/i.test(lower) || /\bcczero\b/i.test(lower) || lower === 'public domain') {
+    return {
+      cleared: true,
+      kind: 'cc0',
+      label: 'CC0 Public Domain',
+      licenseUrl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+    };
+  }
+
+  if (/\bcc[-\s]?by[-\s]?sa\b/i.test(lower) || lower.includes('attribution-sharealike') || lower.includes('attribution sharealike')) {
+    return {
+      cleared: true,
+      kind: 'cc_by_sa',
+      label: 'CC BY-SA',
+      licenseUrl: 'https://creativecommons.org/licenses/by-sa/4.0/',
+    };
+  }
+
+  if (/\bcc[-\s]?by\b/i.test(lower) || /\battribution\b/i.test(lower)) {
+    return {
+      cleared: true,
+      kind: 'cc_by',
+      label: 'CC BY',
+      licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+    };
+  }
+
+  return {
+    cleared: false,
+    kind: 'rejected',
+    label: rawText,
+  };
+}
+
+export class AudiusCatalogAdapter implements MusicCatalogAdapter {
+  public readonly id: MusicProviderId = 'audius';
+  public readonly displayName = 'Audius Open CC (Full-Length)';
+  public readonly kind: MusicProviderKind = 'open_cc_playable';
+
+  private cachedHosts: string[] = [];
+  private cachedHostsAtMs = 0;
 
   getProviderStatus(context: MusicCatalogContext): MusicProviderStatus {
-    const enabled = context.enableItunesCatalog === true;
+    const enabled = context.enableAudiusCatalog === true;
     return {
       id: this.id,
       name: this.displayName,
       kind: this.kind,
       configured: true,
       enabled,
-      supportsPlayableAudio: false,
+      supportsPlayableAudio: true,
       requiresCommercialLicense: false,
       statusText: enabled
-        ? 'Discovery metadata aktif (hanya preview 30s — bukan full-length, tidak diputar saat LIVE)'
+        ? 'Aktif (CC0 / CC BY / CC BY-SA penuh via node discovery Audius terverifikasi)'
         : 'Nonaktif',
     };
   }
 
-  private mapItunesMetadataTrack(raw: ItunesTrackResult, fallbackId?: string): NormalizedTrack | null {
-    const title = (raw.trackName || '').trim();
-    if (!title) return null;
-    const artist = (raw.artistName || '').trim() || 'Unknown Artist';
-    const trackIdStr = fallbackId || String(raw.trackId || encodeURIComponent(`${title}_${artist}`));
-    const fullDurationSec =
-      typeof raw.trackTimeMillis === 'number' && Number.isFinite(raw.trackTimeMillis) && raw.trackTimeMillis > 0
-        ? Math.round(raw.trackTimeMillis / 1000)
-        : 30;
-    const attributionText = `${title} — ${artist} (Metadata Katalog iTunes · Hanya Preview 30s, Bukan Full-Length)`;
+  private async resolveDiscoveryHosts(): Promise<string[]> {
+    const now = Date.now();
+    if (this.cachedHosts.length > 0 && now - this.cachedHostsAtMs < AUDIUS_DISCOVERY_CACHE_TTL_MS) {
+      return this.cachedHosts;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), AVAILABILITY_TIMEOUT_MS);
+    try {
+      const res = await fetch('https://api.audius.co', { signal: controller.signal });
+      if (res.ok) {
+        const payload = (await res.json()) as { data?: unknown };
+        const rawList = Array.isArray(payload?.data) ? payload.data : [];
+        const validHosts: string[] = [];
+        for (const item of rawList) {
+          const origin = isValidAudiusHttpsOrigin(typeof item === 'string' ? item : null);
+          if (origin && !validHosts.includes(origin)) {
+            validHosts.push(origin);
+          }
+        }
+        if (validHosts.length > 0) {
+          this.cachedHosts = validHosts.slice(0, 4);
+          this.cachedHostsAtMs = now;
+          return this.cachedHosts;
+        }
+      }
+    } catch {
+      // fall through
+    } finally {
+      clearTimeout(timer);
+    }
+
+    return this.cachedHosts;
+  }
+
+  public mapAudiusTrack(raw: AudiusTrackResult, discoveryOrigin: string): NormalizedTrack | null {
+    const trackIdRaw = (raw.id || '').trim();
+    const title = (raw.title || '').trim();
+    if (!trackIdRaw || !title) return null;
+
+    const artist = (raw.user?.name || raw.user?.handle || '').trim() || 'Audius Artist';
+    const rawDuration = typeof raw.duration === 'number' && Number.isFinite(raw.duration) && raw.duration > 0
+      ? Math.round(raw.duration)
+      : 0;
+    const hasKnownDuration = rawDuration > 0;
+    const isShortClip = hasKnownDuration && rawDuration < MIN_FULL_LENGTH_DURATION_SEC;
+    const hasValidDuration = hasKnownDuration && rawDuration >= MIN_FULL_LENGTH_DURATION_SEC;
+
+    const lic = classifyAudiusCommercialCcLicense(raw);
+    const streamable = raw.is_streamable !== false;
+    const validOrigin = isValidAudiusHttpsOrigin(discoveryOrigin);
+    const candidateStreamUrl = validOrigin
+      ? `${validOrigin}/v1/tracks/${encodeURIComponent(trackIdRaw)}/stream?app_name=${AUDIUS_APP_NAME}`
+      : undefined;
+    const validStreamUrl =
+      candidateStreamUrl && isPlayableAudioStreamUrl(candidateStreamUrl, 'audio/mpeg')
+        ? candidateStreamUrl
+        : undefined;
+
+    const status: CanonicalTrackStatus =
+      !lic.cleared || isShortClip
+        ? 'rejected_by_policy'
+        : !hasKnownDuration
+        ? 'metadata_only'
+        : !streamable || !validStreamUrl
+        ? 'unavailable'
+        : 'playable';
+
+    const playable = status === 'playable' && lic.cleared && hasValidDuration && Boolean(validStreamUrl);
+    const permalinkPath = (raw.permalink || '').trim();
+    const externalUrl = permalinkPath.startsWith('/')
+      ? `https://audius.co${permalinkPath}`
+      : isValidAudiusHttpsOrigin(permalinkPath)
+      ? permalinkPath
+      : undefined;
+    const coverArtUrl =
+      isValidAudiusHttpsOrigin(raw.artwork?.['480x480'])
+        ? raw.artwork!['480x480']!.trim()
+        : isValidAudiusHttpsOrigin(raw.artwork?.['150x150'])
+        ? raw.artwork!['150x150']!.trim()
+        : undefined;
+    const attributionText = `${title} — ${artist} (${lic.label} · Audius)`;
 
     return {
-      trackId: `itunes_${trackIdStr}`,
-      provider: 'itunes_preview',
-      providerTrackId: trackIdStr,
+      trackId: `audius_${trackIdRaw}`,
+      provider: 'audius',
+      providerTrackId: trackIdRaw,
       title,
       artist,
-      album: raw.collectionName?.trim() || undefined,
-      durationSec: fullDurationSec,
-      durationSource: raw.trackTimeMillis && raw.trackTimeMillis > 0 ? 'provider_metadata' : 'unknown',
-      coverArtUrl: raw.artworkUrl100?.trim() || undefined,
-      externalUrl: raw.trackViewUrl?.trim() || undefined,
-      // Kebijakan LIVE full-length: JANGAN pernah meneruskan previewUrl ke playbackSource.
-      playbackSource: undefined,
+      durationSec: rawDuration,
+      durationSource: hasKnownDuration ? 'provider_metadata' : 'unknown',
+      coverArtUrl,
+      externalUrl,
+      playbackSource: playable && validStreamUrl
+        ? {
+            audioUrl: validStreamUrl,
+            mimeType: 'audio/mpeg',
+            streamVerified: false,
+          }
+        : undefined,
       attribution: attributionText,
       licenseInfo: {
-        licenseName: 'iTunes Catalog Metadata (Preview 30s Non-Playable)',
-        commercialCleared: false,
-        isPreviewClip: true,
+        licenseName: `${lic.label} (Audius)`,
+        licenseUrl: lic.licenseUrl,
+        commercialCleared: lic.cleared,
+        isPreviewClip: isShortClip || undefined,
         attributionRequired: true,
         attributionText,
-        policyNote:
-          'iTunes Search API hanya menyediakan klip preview 30 detik (bukan lagu full-length) dan tidak diputar pada antrean LIVE.',
       },
-      availability: 'metadata_only',
-      status: 'metadata_only',
-      playable: false,
-      unavailabilityReason: `Lagu "${title}" ditemukan di iTunes, tetapi iTunes hanya menyediakan klip preview 30 detik (bukan lagu full-length) sehingga tidak dimasukkan ke playback LIVE.`,
+      availability: playable
+        ? 'available'
+        : status === 'rejected_by_policy'
+        ? 'policy_blocked'
+        : status === 'metadata_only'
+        ? 'metadata_only'
+        : 'unavailable',
+      status,
+      playable,
+      unavailabilityReason: !lic.cleared
+        ? `Trek Audius "${title}" ditolak karena lisensi "${lic.label}" tidak lolos clearance CC komersial (hanya CC0 / CC BY / CC BY-SA).`
+        : isShortClip
+        ? `Durasi trek Audius (${rawDuration} detik) kurang dari minimum full-length (${MIN_FULL_LENGTH_DURATION_SEC} detik).`
+        : !hasKnownDuration
+        ? 'Durasi trek Audius tidak tersedia dari metadata sehingga tidak diputar pada siaran LIVE.'
+        : !streamable || !validStreamUrl
+        ? 'Trek Audius tidak menyediakan stream audio yang valid.'
+        : undefined,
     };
   }
 
   async search(query: string, context: MusicCatalogContext): Promise<NormalizedTrack[]> {
-    if (context.enableItunesCatalog !== true) {
+    if (context.enableAudiusCatalog !== true) {
       return [];
     }
     const cleanQuery = query.trim();
     if (!cleanQuery) return [];
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), SEARCH_TIMEOUT_MS);
-    try {
-      const searchUrl = new URL('https://itunes.apple.com/search');
-      searchUrl.searchParams.set('term', cleanQuery);
-      searchUrl.searchParams.set('media', 'music');
-      searchUrl.searchParams.set('entity', 'song');
-      searchUrl.searchParams.set('limit', '10');
+    const hosts = await this.resolveDiscoveryHosts();
+    if (hosts.length === 0) return [];
 
-      const res = await fetch(searchUrl.toString(), { signal: controller.signal });
-      if (!res.ok) return [];
-      const payload = (await res.json()) as { results?: ItunesTrackResult[] };
-      const items = Array.isArray(payload?.results) ? payload.results : [];
+    for (const host of hosts.slice(0, 2)) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), SEARCH_TIMEOUT_MS);
+      try {
+        const searchUrl = new URL(`${host}/v1/tracks/search`);
+        searchUrl.searchParams.set('query', cleanQuery);
+        searchUrl.searchParams.set('app_name', AUDIUS_APP_NAME);
 
-      const results: NormalizedTrack[] = [];
-      for (const raw of items) {
-        if (!raw || raw.wrapperType !== 'track' || raw.kind !== 'song') continue;
-        const candidate = this.mapItunesMetadataTrack(raw);
-        if (!candidate) continue;
+        const res = await fetch(searchUrl.toString(), { signal: controller.signal });
+        if (!res.ok) continue;
+        const payload = (await res.json()) as { data?: AudiusTrackResult[] };
+        const items = Array.isArray(payload?.data) ? payload.data : [];
 
-        // Tolak hasil iTunes yang sama sekali tidak relevan terhadap query viewer.
-        if (scoreTrackRelevance(candidate, cleanQuery) <= 0) continue;
-        results.push(candidate);
+        const results: NormalizedTrack[] = [];
+        for (const raw of items.slice(0, 12)) {
+          const candidate = this.mapAudiusTrack(raw, host);
+          if (!candidate) continue;
+          if (scoreTrackRelevance(candidate, cleanQuery) <= 0) continue;
+          results.push(candidate);
+        }
+        return results;
+      } catch {
+        // try next discovery host
+      } finally {
+        clearTimeout(timer);
       }
-
-      return results;
-    } catch {
-      return [];
-    } finally {
-      clearTimeout(timer);
     }
+
+    return [];
   }
 
   async getTrackDetails(trackId: string, context: MusicCatalogContext): Promise<NormalizedTrack | null> {
-    if (context.enableItunesCatalog === false) {
+    if (context.enableAudiusCatalog !== true) {
       return null;
     }
-    const numericId = trackId.replace(/^itunes_/, '');
-    if (!/^\d+$/.test(numericId)) return null;
-    try {
-      const lookupUrl = new URL('https://itunes.apple.com/lookup');
-      lookupUrl.searchParams.set('id', numericId);
-      const res = await fetch(lookupUrl.toString());
-      if (!res.ok) return null;
-      const payload = (await res.json()) as { results?: ItunesTrackResult[] };
-      const raw = payload?.results?.[0];
-      if (!raw) return null;
-      return this.mapItunesMetadataTrack(raw, numericId);
-    } catch {
-      return null;
+    const rawId = trackId.replace(/^audius_/, '').trim();
+    if (!rawId) return null;
+
+    const hosts = await this.resolveDiscoveryHosts();
+    for (const host of hosts.slice(0, 2)) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), AVAILABILITY_TIMEOUT_MS);
+      try {
+        const url = new URL(`${host}/v1/tracks/${encodeURIComponent(rawId)}`);
+        url.searchParams.set('app_name', AUDIUS_APP_NAME);
+        const res = await fetch(url.toString(), { signal: controller.signal });
+        if (!res.ok) continue;
+        const payload = (await res.json()) as { data?: AudiusTrackResult };
+        if (!payload?.data) continue;
+        return this.mapAudiusTrack(payload.data, host);
+      } catch {
+        // try next host
+      } finally {
+        clearTimeout(timer);
+      }
     }
+    return null;
   }
 
-  async resolvePlayableSource(): Promise<PlayableSourceResolution> {
+  async resolvePlayableSource(
+    trackId: string,
+    context: MusicCatalogContext
+  ): Promise<PlayableSourceResolution> {
+    const track = await this.getTrackDetails(trackId, context);
+    if (!track) {
+      return {
+        resolved: false,
+        status: 'unavailable',
+        reason: 'Detail trek Audius tidak ditemukan.',
+      };
+    }
+    const rights = this.validatePlaybackRights(track);
+    if (!rights.allowed || !track.playbackSource?.audioUrl) {
+      return {
+        resolved: false,
+        status: rights.status,
+        reason: rights.reason || track.unavailabilityReason,
+      };
+    }
     return {
-      resolved: false,
-      status: 'metadata_only',
-      reason: 'iTunes hanya menyediakan klip preview 30 detik (bukan lagu full-length) dan tidak diputar saat LIVE.',
+      resolved: true,
+      status: 'playable',
+      audioUrl: track.playbackSource.audioUrl,
+      mimeType: track.playbackSource.mimeType || 'audio/mpeg',
     };
   }
 
-  validatePlaybackRights(): RightsValidationResult {
-    return {
-      allowed: false,
-      status: 'metadata_only',
-      commercialCleared: false,
-      reason: 'Klip preview 30 detik iTunes tidak memenuhi kebijakan pemutaran lagu full-length LIVE.',
-    };
+  validatePlaybackRights(track: NormalizedTrack): RightsValidationResult {
+    if (!track.licenseInfo.commercialCleared || !isCommercialClearedLicenseUrl(track.licenseInfo.licenseUrl)) {
+      return {
+        allowed: false,
+        status: 'rejected_by_policy',
+        commercialCleared: false,
+        reason: 'Lisensi Audius bukan CC0 / CC BY / CC BY-SA komersial resmi.',
+      };
+    }
+    if (
+      track.durationSource !== 'provider_metadata' ||
+      !Number.isFinite(track.durationSec) ||
+      track.durationSec < MIN_FULL_LENGTH_DURATION_SEC
+    ) {
+      return {
+        allowed: false,
+        status: track.durationSec > 0 ? 'rejected_by_policy' : 'metadata_only',
+        commercialCleared: true,
+        reason:
+          track.durationSec > 0
+            ? `Durasi trek Audius (${track.durationSec} detik) kurang dari minimum ${MIN_FULL_LENGTH_DURATION_SEC} detik.`
+            : 'Durasi trek Audius tidak diketahui dari metadata.',
+      };
+    }
+    if (!isPlayableAudioStreamUrl(track.playbackSource?.audioUrl, track.playbackSource?.mimeType)) {
+      return {
+        allowed: false,
+        status: 'unavailable',
+        commercialCleared: true,
+        reason: 'URL stream Audius tidak tersedia atau tidak valid.',
+      };
+    }
+    return { allowed: true, status: 'playable', commercialCleared: true };
   }
 
   getAttribution(track: NormalizedTrack): string {
     return track.attribution;
   }
 
-  async getAvailability(): Promise<TrackAvailabilityResult> {
-    return {
-      available: false,
-      status: 'metadata_only',
-      reason: 'Metadata only — iTunes bukan penyedia audio full-length untuk LIVE.',
-    };
+  async getAvailability(
+    track: NormalizedTrack,
+    context: MusicCatalogContext
+  ): Promise<TrackAvailabilityResult> {
+    if (!track.playbackSource?.audioUrl) {
+      return { available: false, status: 'unavailable', reason: 'Stream audio Audius kosong.' };
+    }
+    if (context.verifyRemoteStreamAvailability === false) {
+      return { available: true, status: 'playable', mimeType: track.playbackSource.mimeType || 'audio/mpeg' };
+    }
+    return verifyRemoteStreamAvailability(track.playbackSource.audioUrl);
   }
 }
 
@@ -2236,7 +2517,7 @@ export class MusicCatalogOrchestrator {
   private readonly jamendoAdapter = new JamendoCatalogAdapter();
   private readonly openCcAdapter = new InternetArchiveMusicAdapter();
   private readonly wikimediaAdapter = new WikimediaCommonsMusicAdapter();
-  private readonly itunesAdapter = new ItunesCatalogAdapter();
+  private readonly audiusAdapter = new AudiusCatalogAdapter();
   private readonly localAdapter = new LocalAuthorizedCatalogAdapter();
   private readonly youtubeAdapter = new YouTubeDiscoveryAdapter();
   private readonly spotifyAdapter = new SpotifyDiscoveryAdapter();
@@ -2248,9 +2529,9 @@ export class MusicCatalogOrchestrator {
       this.backendAdapter,
       this.jamendoAdapter,
       this.localAdapter,
+      this.audiusAdapter,
       this.openCcAdapter,
       this.wikimediaAdapter,
-      this.itunesAdapter,
       this.youtubeAdapter,
       this.spotifyAdapter,
     ];
@@ -2282,11 +2563,11 @@ export class MusicCatalogOrchestrator {
       this.localAdapter,
       this.backendAdapter,
       this.jamendoAdapter,
+      this.audiusAdapter,
       this.openCcAdapter,
       this.wikimediaAdapter,
     ];
     const discoveryAdapters: MusicCatalogAdapter[] = [
-      this.itunesAdapter,
       this.youtubeAdapter,
       this.spotifyAdapter,
     ];
@@ -2365,14 +2646,14 @@ export class MusicCatalogOrchestrator {
     let errorMessage: string | undefined;
     if (!bestTrack) {
       const anyDiscoveryConfigured = providerStatuses.some(
-        (s) => (s.id === 'youtube_music' || s.id === 'spotify' || s.id === 'itunes_preview') && s.configured && s.enabled
+        (s) => (s.id === 'youtube_music' || s.id === 'spotify') && s.configured && s.enabled
       );
       const anyPlayableEnabled = providerStatuses.some(
         (s) => s.supportsPlayableAudio && s.enabled
       );
       if (!anyDiscoveryConfigured && !anyPlayableEnabled) {
         errorMessage =
-          'Semua provider musik sedang nonaktif. Aktifkan katalog audio full-length (Audio Lokal / Backend / Jamendo / Wikimedia CC / Open CC).';
+          'Semua provider musik sedang nonaktif. Aktifkan katalog audio full-length (Audio Lokal / Backend / Jamendo / Audius Open CC / Wikimedia CC / Open CC).';
       } else {
         errorMessage = `Lagu "${cleanQuery}" tidak ditemukan di provider katalog aktif (${providerStatuses
           .filter((s) => s.enabled)

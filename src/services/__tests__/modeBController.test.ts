@@ -254,10 +254,19 @@ async function runTests(): Promise<void> {
     });
     assertEqual(mismatchSwap.allowed, false, 'live preset switch blocks orientation change');
 
-    // Live preset containing non-live-replaceable widget (e.g. song_request) is blocked honestly
+    // Live preset containing non-live-replaceable widget (e.g. browser_embed) is blocked honestly
+    const unsupportedSceneElements = [
+      ...DEFAULT_STUDIO_ELEMENTS,
+      {
+        ...DEFAULT_STUDIO_ELEMENTS[0],
+        id: 'browser_embed_blocked',
+        name: 'Browser Embed',
+        type: 'browser_embed' as const,
+      },
+    ];
     const nonReplaceableSwap = await applyLiveSceneChangeToModeB({
-      elements: DEFAULT_STUDIO_ELEMENTS,
-      targetPreset: createPreset({ id: 'p_portrait_sr', canvasOrientation: '9:16' }),
+      elements: unsupportedSceneElements,
+      targetPreset: createPreset({ id: 'p_portrait_browser', canvasOrientation: '9:16' }),
       activePreset: createPreset({ id: 'p_portrait', canvasOrientation: '9:16' }),
       modeBStatus: liveStatus,
       resolveAssets: async () => [],
@@ -265,7 +274,7 @@ async function runTests(): Promise<void> {
     assertEqual(nonReplaceableSwap.allowed, false, 'live swap blocks elements outside LIVE_REPLACEABLE_OVERLAY_TYPES');
 
     // Same-orientation live overlay swap with supported live overlay types succeeds
-    const liveSafeElements = DEFAULT_STUDIO_ELEMENTS.filter((el) => el.type !== 'song_request');
+    const liveSafeElements = DEFAULT_STUDIO_ELEMENTS;
     const validSwap = await applyLiveSceneChangeToModeB({
       elements: liveSafeElements,
       targetPreset: createPreset({

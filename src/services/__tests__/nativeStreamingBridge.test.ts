@@ -931,6 +931,41 @@ async function runTests(): Promise<void> {
   assertEqual(diagStreamEvents[0].diagnostics?.resizeFailure, 'gagal resize sementara', 'streamState preserves resizeFailure');
   await diagSub?.remove();
 
+  // Audio mix fallback telemetry assertions (Track E)
+  const audioFallbackEvents: ModeBStreamSnapshot[] = [];
+  const audioSub = await onModeBStreamState((s) => audioFallbackEvents.push(s));
+  diagPlugin.emitState({
+    status: 'live',
+    message: 'Sedang LIVE (Audio Mikrofon Fallback)',
+    isStreaming: true,
+    bitrateKbps: 3000,
+    requestedAudioSource: 'mix',
+    activeAudioRoute: 'microphone',
+    audioFallbackActive: true,
+    audioFallbackReason: 'AudioPlaybackCapture ditolak sistem Android',
+  });
+  assertEqual(audioFallbackEvents.length, 1, 'audio fallback snapshot delivered');
+  assertEqual(audioFallbackEvents[0].requestedAudioSource, 'mix', 'preserves requestedAudioSource=mix');
+  assertEqual(audioFallbackEvents[0].activeAudioRoute, 'microphone', 'preserves activeAudioRoute=microphone');
+  assertEqual(audioFallbackEvents[0].audioFallbackActive, true, 'preserves audioFallbackActive=true');
+  assertEqual(
+    audioFallbackEvents[0].audioFallbackReason,
+    'AudioPlaybackCapture ditolak sistem Android',
+    'preserves audioFallbackReason',
+  );
+
+  // Also infers audioFallbackActive when native reports requested=mix and active=microphone without explicit flag
+  diagPlugin.emitState({
+    status: 'live',
+    message: 'Sedang LIVE',
+    isStreaming: true,
+    bitrateKbps: 3000,
+    requestedAudioSource: 'mix',
+    activeAudioRoute: 'microphone',
+  });
+  assertEqual(audioFallbackEvents[1].audioFallbackActive, true, 'infers audioFallbackActive when mix falls back to microphone');
+  await audioSub?.remove();
+
   await __resetNativeStreamingBridgeForTests();
   const browserFallbackStatus = await getModeBStreamStatus();
   assertEqual(browserFallbackStatus.canStartNewSession, false, 'non-Android status returns canStartNewSession=false');

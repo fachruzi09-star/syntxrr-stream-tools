@@ -7,7 +7,8 @@ import static org.junit.Assert.*;
 public class ModeBLiveScenePolicyTest {
     @Test public void acceptsSupportedStaticOverlayTypes() {
         assertTrue(ModeBLiveScenePolicy.supportsStaticOverlayTypes(Arrays.asList(
-                "text", "shape", "separator", "running_text", "counter", "event_feed", "progress_bar")));
+                "text", "shape", "separator", "running_text", "counter", "event_feed", "progress_bar",
+                "leaderboard", "song_request", "lyrics")));
     }
 
     @Test public void acceptsImageStickerVideoAndCameraWithSceneAssetNamespaces() {
@@ -18,8 +19,9 @@ public class ModeBLiveScenePolicyTest {
         assertTrue(ModeBLiveScenePolicy.supportsStaticOverlayTypes(Arrays.asList("camera")));
     }
 
-    @Test public void rejectsUnknownTypesAndNullInput() {
+    @Test public void rejectsUnknownAndUnsupportedBrowserEmbedTypes() {
         assertFalse(ModeBLiveScenePolicy.supportsStaticOverlayTypes(Arrays.asList("text", "browser_source")));
+        assertFalse(ModeBLiveScenePolicy.supportsStaticOverlayTypes(Arrays.asList("text", "browser_embed")));
         assertFalse(ModeBLiveScenePolicy.supportsStaticOverlayTypes(null));
         assertFalse(ModeBLiveScenePolicy.supportsStaticOverlayType(null));
     }

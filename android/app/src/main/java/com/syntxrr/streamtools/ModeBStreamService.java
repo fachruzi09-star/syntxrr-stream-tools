@@ -123,7 +123,10 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
     private long hostWaitGeneration;
     private ValueAnimator hostWaitAnimator;
     private ModeBScreensaverPolicy screensaverPolicy = ModeBScreensaverPolicy.disabled();
+    private String requestedAudioSource = "mix";
     private String activeAudioRoute = "mix";
+    private boolean audioFallbackActive = false;
+    private String audioFallbackReason = "";
     private ModeBReshareWaitingView reshareWaitingView;
     private ModeBReshareFloatingOverlay reshareFloatingOverlay;
     private ModeBSceneReplacementFilter reshareWaitingFilter;
@@ -276,8 +279,28 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
     }
 
     private static void publish(String status, String message, boolean streaming, long bitrateKbps) {
+        ModeBStreamService service = activeInstance.get();
+        String reqAudio = service != null ? service.requestedAudioSource : "mix";
+        String actAudio = service != null ? service.activeAudioRoute : "mix";
+        boolean fbActive = service != null && service.audioFallbackActive;
+        String fbReason = service != null ? service.audioFallbackReason : "";
+        if (service != null) {
+            StudioOverlayView activeOverlay = service.studioOverlayView;
+            if (activeOverlay != null) {
+                activeOverlay.updateStreamTelemetry(
+                        status, service.streamOutputWidth, service.streamOutputHeight,
+                        service.streamOutputFps, bitrateKbps);
+            }
+            StudioOverlayView stagedOverlay = service.pendingSceneView;
+            if (stagedOverlay != null && stagedOverlay != activeOverlay) {
+                stagedOverlay.updateStreamTelemetry(
+                        status, service.streamOutputWidth, service.streamOutputHeight,
+                        service.streamOutputFps, bitrateKbps);
+            }
+        }
         final ModeBStreamStatusSnapshot snapshot =
-                SNAPSHOT_HOLDER.publish(status, message, streaming, bitrateKbps, CAPTURE_DIAGNOSTICS.snapshot());
+                SNAPSHOT_HOLDER.publish(status, message, streaming, bitrateKbps,
+                        CAPTURE_DIAGNOSTICS.snapshot(), reqAudio, actAudio, fbActive, fbReason);
         Listener listener = listenerRef.get();
         if (listener != null) {
             MAIN.post(() -> listener.onModeBStreamState(snapshot));
@@ -485,6 +508,9 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
             throw new SecurityException("Android memerlukan izin RECORD_AUDIO untuk sumber audio Mode B yang dipilih. "
                     + "Mode Internal tetap menangkap audio perangkat dan tidak dialihkan ke mikrofon.");
         }
+        requestedAudioSource = audioSource;
+        audioFallbackActive = false;
+        audioFallbackReason = "";
 
         ModeBScreenCaptureLayerSpec captureSpec = ModeBScreenCaptureLayerSpec.requireActiveFromJson(
                 intent.getStringExtra(EXTRA_SCREEN_CAPTURE_LAYER));
@@ -705,6 +731,15 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         if (selectedAudioSource instanceof ModeBSafeMixAudioSource) activeAudioRoute = "mix";
         else if (selectedAudioSource instanceof ModeBSafeInternalAudioSource) activeAudioRoute = "internal";
         else activeAudioRoute = "microphone";
+        if ("mix".equals(requestedAudioSource) && "microphone".equals(activeAudioRoute)) {
+            audioFallbackActive = true;
+            audioFallbackReason = (audioNotice != null && !audioNotice.trim().isEmpty())
+                    ? audioNotice.trim()
+                    : "Audio capture sistem tidak tersedia; siaran memakai mikrofon saja.";
+        } else {
+            audioFallbackActive = false;
+            audioFallbackReason = "";
+        }
         audioSilencedForReshare = false;
         reshareWaiting = false;
         reshareInProgress = false;
@@ -975,8 +1010,10 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
                         if (!ModeBAudioSourceSwap.isRecoverySafe(mixFailure)) throw mixFailure;
                         replaceAudioSourceSafely(current, new ModeBSafeMicrophoneSource(screensaverAudioQueue));
                         activeAudioRoute = "microphone";
+                        audioFallbackActive = true;
+                        audioFallbackReason = "Audio capture sistem tidak tersedia pada izin baru; melanjutkan dengan mikrofon sesuai fallback Mode Campuran.";
                         audioSilencedForReshare = false;
-                        publish("resharing", "Audio capture sistem tidak tersedia pada izin baru; melanjutkan dengan mikrofon sesuai fallback Mode Campuran.", true, latestConnectedBitrateKbps);
+                        publish("resharing", audioFallbackReason, true, latestConnectedBitrateKbps);
                     }
                 }
             } catch (RuntimeException audioFailure) {
@@ -2043,6 +2080,10 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
     private void attachStudioOverlay(String overlayJson, int width, int height, int fps) {
         studioOverlayView = new StudioOverlayView(getApplicationContext(), width, height, overlayJson, bitmapBudget,
                 activeSceneAssetNamespace, getOrCreateVisualWorker());
+        ModeBStreamStatusSnapshot currentSnapshot = SNAPSHOT_HOLDER.get();
+        studioOverlayView.updateStreamTelemetry(
+                currentSnapshot != null ? currentSnapshot.status : "starting",
+                width, height, fps, latestConnectedBitrateKbps);
         synchronized (pendingOverlayEvents) {
             while (!pendingOverlayEvents.isEmpty()) studioOverlayView.addLiveEvent(pendingOverlayEvents.removeFirst());
         }
@@ -2312,6 +2353,9 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
                 return;
             }
             previousView.copyLiveStateTo(stagedCandidate);
+            stagedCandidate.updateStreamTelemetry(
+                    statusSnapshot.status, streamOutputWidth, streamOutputHeight,
+                    streamOutputFps, latestConnectedBitrateKbps);
             int widthSpec = View.MeasureSpec.makeMeasureSpec(streamOutputWidth, View.MeasureSpec.EXACTLY);
             int heightSpec = View.MeasureSpec.makeMeasureSpec(streamOutputHeight, View.MeasureSpec.EXACTLY);
             stagedCandidate.measure(widthSpec, heightSpec);
@@ -2995,7 +3039,10 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         reshareInProgress = false;
         reshareFinishing = false;
         audioSilencedForReshare = false;
+        requestedAudioSource = "mix";
         activeAudioRoute = "mix";
+        audioFallbackActive = false;
+        audioFallbackReason = "";
         reshareWaitingView = null;
         reshareWaitingFilter = null;
         hideReshareFloatingControlInternal();

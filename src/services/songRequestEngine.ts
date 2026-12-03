@@ -1,7 +1,7 @@
 // Dedicated Song Request Engine (Mode A & Mode B) — SYNTXRR STREAM
 // Integrates with streamEventBus (!play, !sr, !songrequest, !queue, !np, !nowplaying, verified host !next/!skip),
-// full-length audio catalogs (Local Authorized, Backend, Jamendo commercial/CC-BY/CC0, Wikimedia Commons CC, Open CC Internet Archive)
-// + metadata discovery (iTunes Search, YouTube Music, YouTube, Spotify — metadata only, never played in LIVE),
+// full-length audio catalogs (Local Authorized, Backend, Jamendo commercial/CC-BY/CC0, Audius Open CC, Wikimedia Commons CC, Open CC Internet Archive)
+// + metadata discovery (YouTube Music, YouTube, Spotify — metadata only, never played in LIVE),
 // Android NativeMusicPlayer (MediaPlayer + MediaSession + ALLOW_CAPTURE_BY_ALL), and HTML5 Audio fallback on Web.
 // All Now Playing / isPlaying / progress / error states reflect actual confirmed playback engine state.
 
@@ -48,7 +48,7 @@ export type SongRequestProvider =
   | 'jamendo'
   | 'internet_archive'
   | 'wikimedia_commons'
-  | 'itunes_preview'
+  | 'audius'
   | 'local_authorized';
 
 export type SongRequestSourceType =
@@ -86,7 +86,7 @@ export interface SongRequestItem {
     | 'Jamendo'
     | 'Archive'
     | 'Wikimedia'
-    | 'iTunes'
+    | 'Audius'
     | 'Local';
   rightsHolder?: string;
   licenseType?: string;
@@ -453,7 +453,7 @@ export function normalizeSongRequestProvider(
     provider === 'jamendo' ||
     provider === 'internet_archive' ||
     provider === 'wikimedia_commons' ||
-    provider === 'itunes_preview' ||
+    provider === 'audius' ||
     provider === 'local_authorized'
   ) {
     return provider;
@@ -608,7 +608,7 @@ export function isPlayableSongRequestItem(
 ): boolean {
   if (!item || typeof item !== 'object') return false;
   if (item.playable !== true) return false;
-  if (item.provider === 'itunes_preview') return false;
+  if (String(item.provider || '').toLowerCase() === 'itunes_preview') return false;
   if (typeof item.licenseType === 'string' && /30s\s*preview/i.test(item.licenseType)) {
     return false;
   }
@@ -643,7 +643,7 @@ export function formatCatalogPlatformLabel(item: Partial<SongRequestItem>): stri
   if (item.provider === 'jamendo') return 'Jamendo';
   if (item.provider === 'internet_archive') return 'Open CC Archive';
   if (item.provider === 'wikimedia_commons') return 'Wikimedia CC';
-  if (item.provider === 'itunes_preview') return 'iTunes Preview 30s';
+  if (item.provider === 'audius' || item.platform === 'Audius') return 'Audius';
   if (item.provider === 'local_authorized') return 'Audio Lokal';
   return 'Katalog';
 }
@@ -686,7 +686,9 @@ export function sanitizeReferenceUrl(url: unknown): string | undefined {
 export function sanitizeHistoryTrackSnapshot(
   item: Partial<SongRequestItem | SongRequestHistoryTrackSnapshot>
 ): SongRequestHistoryTrackSnapshot {
-  const isLegacyRemovedAudius = String(item.provider || '').toLowerCase() === 'audius';
+  const isLegacyRemovedItunes =
+    String(item.provider || '').toLowerCase() === 'itunes_preview' ||
+    String(item.platform || '').toLowerCase() === 'itunes';
   const provider = normalizeSongRequestProvider(
     item.provider,
     item.sourceType === 'youtube_metadata' || item.sourceType === 'spotify_metadata' || item.sourceType === 'remote_url'
@@ -706,8 +708,7 @@ export function sanitizeHistoryTrackSnapshot(
       : undefined;
   const hasTrustedRemoteDuration = cleanDurationSec >= MIN_FULL_LENGTH_DURATION_SEC;
   const safeAudioUrl =
-    !isLegacyRemovedAudius &&
-    provider !== 'itunes_preview' &&
+    !isLegacyRemovedItunes &&
     sourceType === 'remote_url' &&
     item.playable === true &&
     hasTrustedRemoteDuration &&
@@ -737,8 +738,7 @@ export function sanitizeHistoryTrackSnapshot(
       ? ((item as { attribution?: string }).attribution || '').trim()
       : cleanCopyrightNotice;
   const isPlayableSnapshot =
-    !isLegacyRemovedAudius &&
-    provider !== 'itunes_preview' &&
+    !isLegacyRemovedItunes &&
     sourceType === 'remote_url' &&
     item.playable === true &&
     Boolean(safeAudioUrl) &&
@@ -2464,12 +2464,16 @@ export class SongRequestEngine {
     this.busUnsubscribe = streamEventBus.subscribe((event: StreamEvent) => {
       if (event.type !== 'chat') return;
       if (!this.state.policy.enabled) return;
-      // Event replay/display-only atau sideEffectsAllowed=false dilarang memicu Song Request baru
-      if (
-        event.displayOnly === true ||
-        event.sideEffectsAllowed === false ||
-        event.nativeDeliveryMode === 'replay'
-      ) {
+      // Event replay dilarang memicu command; untuk event LIVE aktif, hormati commandsAllowed
+      // agar command (!play, !sr, !next, !queue) tetap berjalan walau TTS/SFX sudah ditangani native.
+      if (event.nativeDeliveryMode === 'replay') {
+        return;
+      }
+      if (typeof event.commandsAllowed === 'boolean') {
+        if (!event.commandsAllowed) {
+          return;
+        }
+      } else if (event.displayOnly === true || event.sideEffectsAllowed === false) {
         return;
       }
 
@@ -2632,8 +2636,8 @@ export class SongRequestEngine {
         ? 'Archive'
         : track.provider === 'wikimedia_commons'
         ? 'Wikimedia'
-        : track.provider === 'itunes_preview'
-        ? 'iTunes'
+        : track.provider === 'audius'
+        ? 'Audius'
         : track.provider === 'local_authorized'
         ? 'Local'
         : 'Stream';
@@ -2644,7 +2648,6 @@ export class SongRequestEngine {
       Number.isFinite(track.durationSec) &&
       track.durationSec >= MIN_FULL_LENGTH_DURATION_SEC;
     const playable =
-      track.provider !== 'itunes_preview' &&
       track.playable &&
       track.status === 'playable' &&
       (isLocal || hasTrustedRemoteDuration);
@@ -2799,7 +2802,7 @@ export class SongRequestEngine {
     const ctx = this.getCatalogContext();
     const statuses = this.catalogOrchestrator.getProviderStatuses(ctx);
     const hasAnyOrchestratorProvider = statuses.some(
-      (s) => s.enabled && (s.supportsPlayableAudio || s.id === 'itunes_preview')
+      (s) => s.enabled && s.supportsPlayableAudio
     );
     const hasEnvYoutubeKey = Boolean(
       statuses.find((s) => s.id === 'youtube_music')?.configured
@@ -3045,7 +3048,7 @@ export class SongRequestEngine {
       this.state.playbackStatus === 'error' ||
       this.state.playbackStatus === 'waiting_for_source';
 
-    // Metadata-only catalog entries (YouTube Music, YouTube, Spotify, iTunes preview) MUST NOT enter playback queue
+    // Metadata-only catalog entries (YouTube Music, YouTube, Spotify) MUST NOT enter playback queue
     // and MUST NOT consume viewer cooldown.
     if (playableCandidates.length === 0) {
       const fallbackItem = resolution.metadataFallback || candidatePool[0];

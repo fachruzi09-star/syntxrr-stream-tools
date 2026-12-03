@@ -109,11 +109,20 @@ import {
   isModeBSceneMutationLocked,
   isNativeStreamingAvailable,
   onModeBStreamState,
+  pushModeBOverlayEvent,
   requestModeBScreenReshare,
   setModeBHostWait,
   stopModeBStream,
   type ModeBStreamSnapshot,
 } from './services/nativeStreamingBridge';
+import {
+  buildLyricsLookupKey,
+  buildLyricsRenderModel,
+  fetchLyricsFromLrclib,
+  getCachedLyricsLookup,
+  resolveActiveLyricsPlaybackSource,
+  type LyricsLookupResult,
+} from './services/lyricsService';
 import { shouldLockModeBSceneMutations } from './services/modeBSceneMutationPolicy';
 import {
   applyLiveSceneChangeToModeB,
@@ -482,7 +491,7 @@ export default function App() {
             backendUrl: import.meta.env.VITE_MUSIC_BACKEND_URL || '',
             jamendoClientId: import.meta.env.VITE_JAMENDO_CLIENT_ID || '',
             jamendoCommercialLicensed: import.meta.env.VITE_JAMENDO_COMMERCIAL_LICENSED === 'true',
-            enableItunesCatalog: true,
+            enableAudiusCatalog: true,
             enableWikimediaCatalog: true,
             enableOpenCcCatalog: true,
             enableLocalAuthorizedCatalog: true,
@@ -618,7 +627,7 @@ export default function App() {
         backendUrl: import.meta.env.VITE_MUSIC_BACKEND_URL || '',
         jamendoClientId: import.meta.env.VITE_JAMENDO_CLIENT_ID || '',
         jamendoCommercialLicensed: import.meta.env.VITE_JAMENDO_COMMERCIAL_LICENSED === 'true',
-        enableItunesCatalog: true,
+        enableAudiusCatalog: true,
         enableWikimediaCatalog: true,
         enableOpenCcCatalog: true,
         enableLocalAuthorizedCatalog: true,
@@ -667,6 +676,168 @@ export default function App() {
       audioEngine.setOnEnded(null);
     };
   }, [unifiedQueue, srState.currentTrack, srState.queue]);
+
+  // Synchronize live Song Request & Lyrics widget state into native Mode B overlay compositor
+  const [modeBLyricsLookup, setModeBLyricsLookup] = useState<{
+    lookupKey: string;
+    result: LyricsLookupResult | null;
+    loading: boolean;
+  }>({ lookupKey: '', result: null, loading: false });
+  const lastModeBSrDetailRef = useRef<string>('');
+  const lastModeBLyricsDetailRef = useRef<string>('');
+
+  const modeBActiveForMediaSync =
+    isModeBOperatingMode(settings.operatingMode) &&
+    (modeBStatus.isStreaming ||
+      ['connecting', 'live', 'host_wait', 'reshare_waiting', 'resharing'].includes(
+        modeBStatus.status,
+      )) &&
+    isNativeStreamingAvailable();
+
+  const visibleLyricsElementForModeB = studioElements.find(
+    (el) => el.visible !== false && el.type === 'lyrics',
+  );
+  const modeBLyricsAutoFetchEnabled = visibleLyricsElementForModeB
+    ? visibleLyricsElementForModeB.properties?.autoFetchLyrics !== false
+    : false;
+  const modeBActiveLyricsPlayback = modeBActiveForMediaSync && visibleLyricsElementForModeB
+    ? resolveActiveLyricsPlaybackSource(srState, audioEngineState)
+    : null;
+  const modeBLyricsLookupKey = modeBActiveLyricsPlayback
+    ? buildLyricsLookupKey({
+        trackName: modeBActiveLyricsPlayback.title,
+        artistName: modeBActiveLyricsPlayback.artist,
+        albumName: modeBActiveLyricsPlayback.album,
+        durationSec: modeBActiveLyricsPlayback.durationSec,
+      })
+    : '';
+
+  useEffect(() => {
+    if (!modeBActiveForMediaSync || !visibleLyricsElementForModeB || !modeBLyricsAutoFetchEnabled) {
+      return;
+    }
+    if (!modeBActiveLyricsPlayback || !modeBLyricsLookupKey) {
+      return;
+    }
+    const cached = getCachedLyricsLookup(modeBLyricsLookupKey);
+    if (cached) {
+      setModeBLyricsLookup((prev) =>
+        prev.lookupKey === modeBLyricsLookupKey && !prev.loading && prev.result === cached
+          ? prev
+          : { lookupKey: modeBLyricsLookupKey, result: cached, loading: false },
+      );
+      return;
+    }
+
+    const controller = new AbortController();
+    setModeBLyricsLookup({ lookupKey: modeBLyricsLookupKey, result: null, loading: true });
+    void fetchLyricsFromLrclib(
+      {
+        trackName: modeBActiveLyricsPlayback.title,
+        artistName: modeBActiveLyricsPlayback.artist,
+        albumName: modeBActiveLyricsPlayback.album,
+        durationSec: modeBActiveLyricsPlayback.durationSec,
+      },
+      { signal: controller.signal },
+    ).then((result) => {
+      if (controller.signal.aborted || result.status === 'aborted') return;
+      setModeBLyricsLookup({ lookupKey: modeBLyricsLookupKey, result, loading: false });
+    });
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    modeBActiveForMediaSync,
+    Boolean(visibleLyricsElementForModeB),
+    modeBLyricsAutoFetchEnabled,
+    modeBLyricsLookupKey,
+  ]);
+
+  useEffect(() => {
+    if (!modeBActiveForMediaSync) {
+      lastModeBSrDetailRef.current = '';
+      lastModeBLyricsDetailRef.current = '';
+      return;
+    }
+
+    const trunc = (val: unknown, max: number): string => {
+      const s = typeof val === 'string' ? val.replace(/[\r\n]+/g, ' ').trim() : '';
+      return s.length <= max ? s : s.slice(0, max - 1) + '…';
+    };
+
+    const srPayloadObj = {
+      t: trunc(srState.currentTrack?.title, 72),
+      a: trunc(srState.currentTrack?.artist, 48),
+      p: trunc(srState.currentTrack?.platform, 20),
+      r: trunc(srState.currentTrack?.requester, 32),
+      s: trunc(srState.playbackStatus, 24),
+      pl: srState.isPlaying === true,
+      q: Array.isArray(srState.queue) ? srState.queue.length : 0,
+      nt: trunc(srState.queue?.[0]?.title, 52),
+      err: trunc(srState.lastError, 68),
+    };
+    const srDetailJson = JSON.stringify(srPayloadObj);
+    if (srDetailJson !== lastModeBSrDetailRef.current && srDetailJson.length <= 450) {
+      lastModeBSrDetailRef.current = srDetailJson;
+      void pushModeBOverlayEvent({
+        id: `sr_state_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        type: 'song_request',
+        username: srPayloadObj.r || 'song_request',
+        detail: srDetailJson,
+        timestamp: Date.now(),
+      });
+    }
+
+    if (visibleLyricsElementForModeB) {
+      const props = (visibleLyricsElementForModeB.properties || {}) as Record<string, unknown>;
+      const manualInput =
+        typeof props.lyricsText === 'string'
+          ? props.lyricsText
+          : typeof props.currentLine === 'string'
+            ? props.currentLine
+            : '';
+      const matchingLookup =
+        modeBLyricsLookup.lookupKey === modeBLyricsLookupKey ? modeBLyricsLookup.result : null;
+      const matchingLoading =
+        modeBLyricsLookup.lookupKey === modeBLyricsLookupKey && modeBLyricsLookup.loading;
+      const model = buildLyricsRenderModel({
+        manualInput,
+        autoFetchEnabled: props.autoFetchLyrics !== false,
+        playback: modeBActiveLyricsPlayback,
+        lookupResult: matchingLookup,
+        isLoading: matchingLoading,
+      });
+
+      const lyricsPayloadObj = {
+        tr: trunc(model.trackLabel, 64),
+        st: trunc(model.statusLabel, 28),
+        p1: trunc(model.primaryText, 120),
+        p2: trunc(model.secondaryText, 90),
+        sy: model.synced === true,
+        lr: model.usesLrclibAttribution === true,
+      };
+      const lyricsDetailJson = JSON.stringify(lyricsPayloadObj);
+      if (lyricsDetailJson !== lastModeBLyricsDetailRef.current && lyricsDetailJson.length <= 450) {
+        lastModeBLyricsDetailRef.current = lyricsDetailJson;
+        void pushModeBOverlayEvent({
+          id: `lyrics_state_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          type: 'lyrics',
+          username: 'lyrics',
+          detail: lyricsDetailJson,
+          timestamp: Date.now(),
+        });
+      }
+    }
+  }, [
+    modeBActiveForMediaSync,
+    srState,
+    audioEngineState,
+    visibleLyricsElementForModeB,
+    modeBActiveLyricsPlayback,
+    modeBLyricsLookupKey,
+    modeBLyricsLookup,
+  ]);
 
   const handleDismissAlert = useCallback(() => {
     setActiveFloatingAlert(null);
@@ -1891,9 +2062,7 @@ export default function App() {
     duration: item.durationSec,
     requesterName: item.requester,
     platform:
-      String(item.platform || '') === 'Audius'
-        ? 'Manual'
-        : item.platform || (item.provider === 'youtube_music' ? 'YouTube Music' : 'TikTok'),
+      item.platform || (item.provider === 'youtube_music' ? 'YouTube Music' : 'TikTok'),
     addedAt: item.requestedAt,
     status,
     notes: item.notes,
@@ -1920,10 +2089,8 @@ export default function App() {
         duration: srState.durationSec || srState.currentTrack.durationSec,
         requesterName: srState.currentTrack.requester,
         platform:
-          String(srState.currentTrack.platform || '') === 'Audius'
-            ? 'Manual'
-            : srState.currentTrack.platform ||
-              (srState.currentTrack.provider === 'youtube_music' ? 'YouTube Music' : 'TikTok'),
+          srState.currentTrack.platform ||
+          (srState.currentTrack.provider === 'youtube_music' ? 'YouTube Music' : 'TikTok'),
         status: srState.isPlaying ? 'playing' : 'queued',
         requestedAt: srState.currentTrack.requestedAt,
         source:

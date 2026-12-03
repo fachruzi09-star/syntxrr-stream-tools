@@ -313,7 +313,7 @@ export const ViewerRequestPortal: React.FC<ViewerRequestPortalProps> = ({
           <span>Multi-Provider &amp; TikTok Chat (!play / !sr)</span>
         </div>
         <p className="leading-relaxed">
-          Penonton di live chat cukup mengetik <code>!play judul lagu</code> atau <code>!sr judul lagu</code> saat Mode A maupun Mode B aktif. Pemutaran LIVE otomatis hanya menerima audio full-length berizin (Audio Lokal, Open CC Archive, Wikimedia Commons CC, Jamendo terotorisasi, dan Backend Resmi); hasil iTunes 30 dtk/YouTube/Spotify hanya tampil sebagai referensi non-playable.
+          Penonton di live chat cukup mengetik <code>!play judul lagu</code> atau <code>!sr judul lagu</code> saat Mode A maupun Mode B aktif. Pemutaran LIVE otomatis hanya menerima audio full-length berizin (Audio Lokal, Audius Open CC, Open CC Archive, Wikimedia Commons CC, Jamendo terotorisasi, dan Backend Resmi); hasil YouTube dan Spotify hanya tampil sebagai referensi non-playable.
         </p>
       </div>
     </div>

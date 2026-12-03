@@ -11,6 +11,7 @@ import {
   parseSafeNumericNominal,
 } from '../studioElementCatalog';
 import { DEFAULT_STUDIO_ELEMENTS } from '../storage';
+import { createModeBOverlaySnapshot } from '../modeBComposition';
 
 let assertionCount = 0;
 
@@ -443,8 +444,26 @@ function runStudioElementsConsistencyTests(): void {
   });
   assertEqual(normNonScreenText.properties.cropMode, undefined, 'text element does not receive screen_capture cropMode');
 
+  // 12. Track D: Honest browser_embed status & Mode B composition parity for sticker, live_text, leaderboard, song_request, lyrics
+  const browserEmbedEntry = getStudioSourceCatalogEntry('browser_embed');
+  assertEqual(browserEmbedEntry.status, 'NOT_SUPPORTED', 'browser_embed honestly marked NOT_SUPPORTED');
+
+  const modeBSnapshot = createModeBOverlaySnapshot([
+    createStudioElementFromSource('sticker', []),
+    createStudioElementFromSource('live_text', []),
+    createStudioElementFromSource('leaderboard', []),
+    createStudioElementFromSource('song_request', []),
+    createStudioElementFromSource('lyrics', []),
+  ]);
+  const snapshotByType = new Map(modeBSnapshot.map((el) => [el.type, el]));
+  assertEqual(snapshotByType.get('sticker')?.properties.stickerId, 'fire', 'Mode B snapshot preserves stickerId');
+  assertEqual(snapshotByType.get('live_text')?.properties.showFps, true, 'Mode B snapshot preserves showFps');
+  assertEqual(snapshotByType.get('leaderboard')?.properties.topCount, 3, 'Mode B snapshot preserves topCount');
+  assertEqual(snapshotByType.get('song_request')?.properties.showRequester, true, 'Mode B snapshot preserves showRequester');
+  assertEqual(snapshotByType.get('lyrics')?.properties.autoFetchLyrics, true, 'Mode B snapshot preserves autoFetchLyrics');
+
   console.log(
-    `Studio elements consistency tests passed: ${assertionCount} assertions (26 catalog sources, factory parity, non-mutation, multi-cam facingMode, non-destructive alias normalization, A2.8.3 camera parity, A2.8.4 screen_capture cropMode).`,
+    `Studio elements consistency tests passed: ${assertionCount} assertions (26 catalog sources, factory parity, non-mutation, multi-cam facingMode, non-destructive alias normalization, A2.8.3 camera parity, A2.8.4 screen_capture cropMode, Track D Mode B parity).`,
   );
 }
 

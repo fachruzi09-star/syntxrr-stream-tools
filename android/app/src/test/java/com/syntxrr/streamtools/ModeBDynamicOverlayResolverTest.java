@@ -487,4 +487,23 @@ public class ModeBDynamicOverlayResolverTest {
         assertTrue(inUseFrameBitmap.recycled.get());
         assertTrue(extra.recycled.get());
     }
+
+    @Test
+    public void resolvesSortedAndClampedLeaderboardEntries() {
+        ModeBDynamicOverlayResolver.DynamicAggregates agg = new ModeBDynamicOverlayResolver.DynamicAggregates();
+        agg.donorTotals.put("Rina", 120L);
+        agg.donorTotals.put("Budi", 500L);
+        agg.donorTotals.put("Andi", 300L);
+        agg.donorTotals.put("Siti", 50L);
+
+        List<ModeBDynamicOverlayResolver.LeaderboardEntry> top2 =
+                ModeBDynamicOverlayResolver.resolveLeaderboardEntries(agg, 2);
+        assertEquals(2, top2.size());
+        assertEquals("Budi", top2.get(0).username);
+        assertEquals(500L, top2.get(0).coins);
+        assertEquals("Andi", top2.get(1).username);
+        assertEquals(300L, top2.get(1).coins);
+
+        assertEquals(0, ModeBDynamicOverlayResolver.resolveLeaderboardEntries(null, 5).size());
+    }
 }

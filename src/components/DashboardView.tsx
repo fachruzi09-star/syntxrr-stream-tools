@@ -1226,7 +1226,26 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       <div className="font-mono-num font-bold text-[var(--app-text)] mt-0.5 truncate">
                         {settings.targetResolution} · {settings.frameRate} FPS
                       </div>
-                      <div className="text-[10px] text-[var(--app-text-muted)] truncate">H.264 HW · AAC</div>
+                      <div className="text-[10px] text-[var(--app-text-muted)] truncate">
+                        H.264 HW · AAC
+                        {isModeBBusy && modeBStatus.activeAudioRoute
+                          ? ` · ${
+                              modeBStatus.activeAudioRoute === 'mix'
+                                ? isEnglish
+                                  ? 'Mix'
+                                  : 'Campuran'
+                                : modeBStatus.activeAudioRoute === 'internal'
+                                ? 'Internal'
+                                : modeBStatus.audioFallbackActive
+                                ? isEnglish
+                                  ? 'Mic (Fallback)'
+                                  : 'Mic (Fallback)'
+                                : isEnglish
+                                ? 'Mic'
+                                : 'Mikrofon'
+                            }`
+                          : ''}
+                      </div>
                     </div>
                   </div>
                   <p className="text-[11px] text-[var(--app-text-muted)] leading-relaxed pt-2 border-t border-[var(--app-border)]" role="status" aria-live="polite">
@@ -1478,6 +1497,35 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   );
                 })}
               </div>
+
+              {(modeBStatus.audioFallbackActive ||
+                (modeBStatus.requestedAudioSource === 'mix' &&
+                  modeBStatus.activeAudioRoute === 'microphone')) && (
+                <div
+                  role="alert"
+                  className="rounded-xl border px-3 py-2 text-[11px] leading-relaxed flex items-start gap-2"
+                  style={{
+                    color: 'var(--app-warn)',
+                    backgroundColor: 'var(--app-warn-soft)',
+                    borderColor: 'color-mix(in srgb, var(--app-warn) 38%, transparent)',
+                  }}
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <span className="font-bold">
+                      {isEnglish
+                        ? 'Fallback Active: Microphone Only'
+                        : 'Fallback Aktif: Memakai Mikrofon Saja'}
+                    </span>
+                    <span className="block text-[var(--app-text-secondary)] mt-0.5">
+                      {modeBStatus.audioFallbackReason ||
+                        (isEnglish
+                          ? 'Android system playback capture was unavailable for Mixed mode; broadcast audio is currently captured from microphone only.'
+                          : 'Audio capture sistem Android tidak tersedia untuk mode Campuran; audio siaran saat ini hanya berasal dari mikrofon.')}
+                    </span>
+                  </div>
+                </div>
+              )}
 
               {activePreset?.backgroundUri && (
                 <p

@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { PluginListenerHandle } from '@capacitor/core';
 import {
-  ItunesCatalogAdapter,
+  AudiusCatalogAdapter,
   WikimediaCommonsMusicAdapter,
   JamendoCatalogAdapter,
   InternetArchiveMusicAdapter,
@@ -260,66 +260,81 @@ async function runTests(): Promise<void> {
 
   try {
     // =========================================================================
-    // 1. iTunes 30s Preview strictly Metadata/Discovery-Only (NEVER Playable)
+    // 1. Audius Open CC (Full-Length >= 45s & Commercial CC0/CC BY/CC BY-SA Only) + Legacy iTunes Blocked
     // =========================================================================
-    const itunesAdapter = new ItunesCatalogAdapter();
-    assertEqual(itunesAdapter.kind, 'discovery_metadata', '1a: iTunes adapter kind is discovery_metadata');
+    const audiusAdapter = new AudiusCatalogAdapter();
+    assertEqual(audiusAdapter.kind, 'open_cc_playable', '1a: Audius adapter kind is open_cc_playable');
     assertEqual(
-      itunesAdapter.getProviderStatus({ enableItunesCatalog: true }).supportsPlayableAudio,
-      false,
-      '1b: iTunes status reports supportsPlayableAudio=false even when opted in'
+      audiusAdapter.getProviderStatus({ enableAudiusCatalog: true }).supportsPlayableAudio,
+      true,
+      '1b: Audius status reports supportsPlayableAudio=true when enabled'
     );
 
-    globalThis.fetch = (async () =>
-      new Response(
-        JSON.stringify({
-          results: [
-            {
-              wrapperType: 'track',
-              kind: 'song',
-              trackId: 111,
-              trackName: 'Komang',
-              artistName: 'Raim Laode',
-              collectionName: 'Komang - Single',
-              previewUrl: 'https://audio-ssl.itunes.apple.com/itunes-assets/Komang.m4a',
-              trackViewUrl: 'https://music.apple.com/id/album/komang/111',
-              artworkUrl100: 'https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg',
-              isStreamable: true,
-            },
-            {
-              wrapperType: 'track',
-              kind: 'song',
-              trackId: 222,
-              trackName: 'Unrelated Symphony No 9',
-              artistName: 'Classic Studio',
-              previewUrl: 'https://audio-ssl.itunes.apple.com/itunes-assets/Unrelated.m4a',
-              isStreamable: true,
-            },
-          ],
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      )) as typeof fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const urlStr = typeof input === 'string' ? input : input.toString();
+      if (urlStr === 'https://api.audius.co') {
+        return new Response(
+          JSON.stringify({ data: ['https://discoveryprovider.audius.co'] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (urlStr.includes('discoveryprovider.audius.co/v1/tracks/search')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'aud_ok_1',
+                title: 'Komang Acoustic CC',
+                duration: 195,
+                is_streamable: true,
+                permalink: '/openartist/komang-acoustic-cc',
+                user: { name: 'Open Artist', handle: 'openartist' },
+                creative_commons: { license: 'CC BY 4.0', allow_commercial: true, allow_derivative: true },
+              },
+              {
+                id: 'aud_nc_1',
+                title: 'Komang NonCommercial',
+                duration: 210,
+                is_streamable: true,
+                user: { name: 'NC Artist' },
+                creative_commons: { license: 'CC BY-NC 4.0', allow_commercial: false, allow_derivative: true },
+              },
+              {
+                id: 'aud_short_1',
+                title: 'Komang Intro Clip',
+                duration: 30,
+                is_streamable: true,
+                user: { name: 'Short Artist' },
+                creative_commons: { license: 'CC0', allow_commercial: true, allow_derivative: true },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
 
-    const itunesTracks = await itunesAdapter.search('Komang Raim', { enableItunesCatalog: true });
-    assertEqual(itunesTracks.length, 1, '1d: iTunes filters out unrelated hits');
-    assertEqual(itunesTracks[0].provider, 'itunes_preview', '1e: normalized provider is itunes_preview');
-    assertEqual(itunesTracks[0].playable, false, '1f: iTunes search result is playable=false');
-    assertEqual(itunesTracks[0].status, 'metadata_only', '1g: iTunes status is metadata_only');
-    assertEqual(itunesTracks[0].playbackSource, undefined, '1h: iTunes never populates playbackSource');
-    assertEqual(itunesTracks[0].licenseInfo.commercialCleared, false, '1i: commercialCleared=false');
-    assertEqual(itunesTracks[0].licenseInfo.isPreviewClip, true, '1j: isPreviewClip=true');
+    const audiusTracks = await audiusAdapter.search('Komang', { enableAudiusCatalog: true });
+    assertEqual(audiusTracks.length, 3, '1c: Audius evaluates CC/duration policy per candidate');
+    const playableAudius = audiusTracks.filter((t) => t.playable);
+    assertEqual(playableAudius.length, 1, '1d: Audius accepts only Commercial CC >= 45s full-length tracks');
+    assertEqual(playableAudius[0].provider, 'audius', '1e: normalized provider is audius');
+    assertEqual(playableAudius[0].status, 'playable', '1f: valid Audius CC track status is playable');
     assert(
-      (itunesTracks[0].unavailabilityReason || '').toLowerCase().includes('preview 30 detik'),
-      '1k: iTunes unavailabilityReason explains 30s preview clip is non-playable'
+      Boolean(playableAudius[0].playbackSource?.audioUrl?.startsWith('https://discoveryprovider.audius.co/v1/tracks/aud_ok_1/stream')),
+      '1g: Audius populates verified HTTPS discovery stream URL'
     );
-    assertEqual(
-      itunesAdapter.validatePlaybackRights().allowed,
-      false,
-      '1l: iTunes validatePlaybackRights always rejects playback'
-    );
+    assertEqual(playableAudius[0].licenseInfo.commercialCleared, true, '1h: commercialCleared=true');
+    const ncAudius = audiusTracks.find((t) => t.providerTrackId === 'aud_nc_1');
+    const shortAudius = audiusTracks.find((t) => t.providerTrackId === 'aud_short_1');
+    assertEqual(ncAudius?.playable, false, '1i: Audius CC BY-NC rejected');
+    assertEqual(ncAudius?.playbackSource, undefined, '1j: non-commercial Audius omits playbackSource');
+    assertEqual(shortAudius?.playable, false, '1k: Audius <45s short clip rejected');
+    assertEqual(shortAudius?.status, 'rejected_by_policy', '1l: short clip rejected_by_policy');
 
-    // Spoofed playable=true itunes_preview item MUST still be rejected by engine policy
-    const spoofedItunesItem: SongRequestItem = {
+    // Legacy or spoofed itunes_preview items MUST always be rejected by engine & history sanitizer
+    const spoofedItunesItem = {
       id: 'spoof_itunes_1',
       title: 'Komang',
       artist: 'Raim Laode',
@@ -327,40 +342,37 @@ async function runTests(): Promise<void> {
       durationSec: 30,
       requestedAt: Date.now(),
       sourceType: 'remote_url',
-      provider: 'itunes_preview',
+      provider: 'itunes_preview' as unknown as SongRequestItem['provider'],
       playable: true,
       audioUrl: 'https://audio-ssl.itunes.apple.com/itunes-assets/Komang.m4a',
-      platform: 'iTunes',
-    };
+      platform: 'iTunes' as unknown as SongRequestItem['platform'],
+    } as SongRequestItem;
     assertEqual(
       isPlayableSongRequestItem(spoofedItunesItem),
       false,
-      '1m: isPlayableSongRequestItem rejects spoofed itunes_preview item'
+      '1m: isPlayableSongRequestItem rejects legacy itunes_preview item'
     );
+    const sanitizedLegacyItunes = sanitizeHistoryTrackSnapshot(spoofedItunesItem);
+    assertEqual(sanitizedLegacyItunes.playable, false, '1n: legacy itunes_preview snapshot downgraded to playable=false');
+    assertEqual(sanitizedLegacyItunes.audioUrl, undefined, '1o: legacy itunes_preview audioUrl stripped');
 
-    const itunesOnlyEngine = new SongRequestEngine(new MusicCatalogOrchestrator());
+    const audiusEngine = new SongRequestEngine(new MusicCatalogOrchestrator());
     try {
       MockHtmlAudio.playedUrls = [];
-      itunesOnlyEngine.configureContext({
+      audiusEngine.configureContext({
         operatingMode: 'MODE_A_TIKTOK_COMPANION',
         catalogContext: {
-          enableItunesCatalog: true,
+          enableAudiusCatalog: true,
           enableWikimediaCatalog: false,
           enableOpenCcCatalog: false,
           enableLocalAuthorizedCatalog: false,
         },
       });
-      const itunesRes = await itunesOnlyEngine.handlePlayCommand('viewer_itunes', 'Komang', false);
-      assertEqual(itunesRes.success, false, '1n: engine does NOT play iTunes 30s preview');
-      assertEqual(itunesOnlyEngine.getState().queue.length, 0, '1o: iTunes never enters queue');
-      assertEqual(MockHtmlAudio.playedUrls.length, 0, '1p: iTunes URL never passed to HTML5 Audio');
-      assertEqual(
-        itunesOnlyEngine.getState().lastCatalogReference?.provider,
-        'itunes_preview',
-        '1q: iTunes retained only as non-playable lastCatalogReference'
-      );
+      const audiusRes = await audiusEngine.handlePlayCommand('viewer_audius', 'Komang Acoustic CC', false);
+      assertEqual(audiusRes.success, true, '1p: engine plays Commercial CC >= 45s Audius track');
+      assert(MockHtmlAudio.playedUrls.length === 1, '1q: verified Audius stream passed to HTML5 Audio');
     } finally {
-      itunesOnlyEngine.destroy();
+      audiusEngine.destroy();
     }
 
     // =========================================================================
@@ -581,18 +593,24 @@ async function runTests(): Promise<void> {
           { status: 200 }
         );
       }
-      if (urlStr.includes('itunes.apple.com')) {
+      if (urlStr === 'https://api.audius.co') {
+        return new Response(
+          JSON.stringify({ data: ['https://discoveryprovider.audius.co'] }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('discoveryprovider.audius.co/v1/tracks/search')) {
         return new Response(
           JSON.stringify({
-            results: [
+            data: [
               {
-                wrapperType: 'track',
-                kind: 'song',
-                trackId: 555,
-                trackName: 'Lofi Chill Beat',
-                artistName: 'Apple Artist',
-                previewUrl: 'https://audio-ssl.itunes.apple.com/itunes-assets/Lofi.m4a',
-                isStreamable: true,
+                id: 'aud_lofi_555',
+                title: 'Lofi Chill Beat',
+                duration: 165,
+                is_streamable: true,
+                permalink: '/openartist/lofi-chill-beat',
+                user: { name: 'Audius LoFi Artist' },
+                creative_commons: { license: 'CC BY 4.0', allow_commercial: true, allow_derivative: true },
               },
             ],
           }),
@@ -626,7 +644,7 @@ async function runTests(): Promise<void> {
     const rankedRes = await priorityOrchestrator.searchCatalog('Lofi Chill Beat', {
       enableLocalAuthorizedCatalog: true,
       enableWikimediaCatalog: true,
-      enableItunesCatalog: true,
+      enableAudiusCatalog: true,
       getLocalTracksMeta: async () => [
         {
           id: 'local_lofi_1',
@@ -643,9 +661,14 @@ async function runTests(): Promise<void> {
         id === 'local_lofi_1' ? new File(['abc'], 'Lofi Chill Beat.mp3', { type: 'audio/mpeg' }) : undefined,
     });
     assertEqual(rankedRes.tracks[0].provider, 'local_authorized', '2l: local_authorized ranks #1 above remote CC');
-    assertEqual(rankedRes.tracks[1].provider, 'wikimedia_commons', '2m: playable full-length Wikimedia CC ranks #2');
-    assertEqual(rankedRes.tracks[2].provider, 'itunes_preview', '2n: non-playable iTunes discovery stays in metadata reference');
-    assertEqual(rankedRes.tracks[2].playable, false, '2o: iTunes result in orchestrator remains playable=false');
+    assert(
+      rankedRes.tracks.some((t) => t.provider === 'audius' && t.playable && t.durationSec >= 45),
+      '2m: playable full-length Audius CC >= 45s returned in orchestrator'
+    );
+    assert(
+      rankedRes.tracks.some((t) => t.provider === 'wikimedia_commons' && t.playable && t.durationSec >= 45),
+      '2n: playable full-length Wikimedia CC >= 45s returned in orchestrator'
+    );
 
     // =========================================================================
     // 3b. Metadata-only results (YouTube Music & Spotify) never queue or consume cooldown
@@ -679,7 +702,7 @@ async function runTests(): Promise<void> {
           enableLocalAuthorizedCatalog: false,
           enableOpenCcCatalog: false,
           enableWikimediaCatalog: false,
-          enableItunesCatalog: false,
+          enableAudiusCatalog: false,
         },
       });
       const r1 = await metaEngine.handlePlayCommand('viewer_meta_cool', 'Exclusive Hit Song', false);
@@ -769,7 +792,7 @@ async function runTests(): Promise<void> {
         catalogContext: {
           enableOpenCcCatalog: true,
           enableWikimediaCatalog: true,
-          enableItunesCatalog: false,
+          enableAudiusCatalog: false,
           enableLocalAuthorizedCatalog: false,
           verifyRemoteStreamAvailability: false,
         },
@@ -974,7 +997,7 @@ async function runTests(): Promise<void> {
         catalogContext: {
           enableOpenCcCatalog: false,
           enableWikimediaCatalog: true,
-          enableItunesCatalog: false,
+          enableAudiusCatalog: false,
           enableLocalAuthorizedCatalog: false,
           verifyRemoteStreamAvailability: false,
         },
@@ -1103,7 +1126,7 @@ async function runTests(): Promise<void> {
         catalogContext: {
           enableOpenCcCatalog: false,
           enableWikimediaCatalog: false,
-          enableItunesCatalog: false,
+          enableAudiusCatalog: false,
           enableLocalAuthorizedCatalog: false,
         },
       });
@@ -1488,7 +1511,7 @@ async function runTests(): Promise<void> {
         catalogContext: {
           enableWikimediaCatalog: true,
           enableOpenCcCatalog: false,
-          enableItunesCatalog: false,
+          enableAudiusCatalog: false,
           enableLocalAuthorizedCatalog: false,
         },
       });
@@ -1821,7 +1844,7 @@ async function runTests(): Promise<void> {
         catalogContext: {
           enableOpenCcCatalog: false,
           enableWikimediaCatalog: true,
-          enableItunesCatalog: false,
+          enableAudiusCatalog: false,
           enableLocalAuthorizedCatalog: false,
           verifyRemoteStreamAvailability: false,
         },
@@ -4097,6 +4120,132 @@ async function runTests(): Promise<void> {
       }
     } finally {
       s22Clock.restore();
+    }
+
+    // =========================================================================
+    // 18. Track A: Chat Command Decoupling (commandsAllowed vs sideEffectsAllowed / replay)
+    // =========================================================================
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const urlStr = typeof input === 'string' ? input : input.toString();
+      if (urlStr === 'https://api.audius.co') {
+        return new Response(JSON.stringify({ data: ['https://discoveryprovider.audius.co'] }), { status: 200 });
+      }
+      if (urlStr.includes('discoveryprovider.audius.co/v1/tracks/search')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'aud_cmd_1',
+                title: 'Track Command Test',
+                duration: 150,
+                is_streamable: true,
+                user: { name: 'Cmd Artist' },
+                creative_commons: { license: 'CC BY 4.0', allow_commercial: true, allow_derivative: true },
+              },
+              {
+                id: 'aud_cmd_2',
+                title: 'Track Background Command',
+                duration: 155,
+                is_streamable: true,
+                user: { name: 'Cmd Artist 2' },
+                creative_commons: { license: 'CC0', allow_commercial: true, allow_derivative: true },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const cmdEngine = new SongRequestEngine(new MusicCatalogOrchestrator());
+    try {
+      MockHtmlAudio.playedUrls = [];
+      cmdEngine.configureContext({
+        operatingMode: 'MODE_A_TIKTOK_COMPANION',
+        catalogContext: {
+          enableAudiusCatalog: true,
+          enableWikimediaCatalog: false,
+          enableOpenCcCatalog: false,
+          enableLocalAuthorizedCatalog: false,
+        },
+      });
+      cmdEngine.updatePolicy({ userCooldownSec: 0 });
+      const nowMs = Date.now();
+      cmdEngine.handleLiveConnectionChange(true, nowMs - 5000, {
+        roomId: 'room_cmd_1',
+        username: 'host_cmd',
+      });
+
+      // 18a: native_executed (TTS/SFX handled natively, commandsAllowed=true, sideEffectsAllowed=false) STILL executes !sr
+      streamEventBus.emit({
+        id: 'cmd_native_exec_1',
+        type: 'chat',
+        username: 'viewer_native_exec',
+        detail: '!sr Track Command Test',
+        timestamp: nowMs,
+        nativeDeliveryMode: 'native_executed',
+        sideEffectsAllowed: false,
+        commandsAllowed: true,
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assertEqual(
+        cmdEngine.getState().currentTrack?.providerTrackId,
+        'aud_cmd_1',
+        '18a: native_executed chat event with commandsAllowed=true executes !sr'
+      );
+
+      // 18b: background webview-not-interactive (displayOnly=true, sideEffectsAllowed=false, commandsAllowed=true) STILL queues !sr
+      streamEventBus.emit({
+        id: 'cmd_bg_live_2',
+        type: 'chat',
+        username: 'viewer_bg_live',
+        detail: '!sr Track Background Command',
+        timestamp: nowMs + 5,
+        nativeDeliveryMode: 'live',
+        displayOnly: true,
+        sideEffectsAllowed: false,
+        commandsAllowed: true,
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      assertEqual(cmdEngine.getState().queue.length, 1, '18b: background live event with commandsAllowed=true queues !sr');
+
+      // 18c: !queue & !np execute when commandsAllowed=true even with sideEffectsAllowed=false
+      streamEventBus.emit({
+        id: 'cmd_queue_3',
+        type: 'chat',
+        username: 'viewer_info',
+        detail: '!queue',
+        timestamp: nowMs + 10,
+        nativeDeliveryMode: 'native_executed',
+        sideEffectsAllowed: false,
+        commandsAllowed: true,
+      });
+      assert(
+        cmdEngine.getState().recentAnnouncements.some((a) => a.includes('Antrean (')),
+        '18c: !queue runs with commandsAllowed=true'
+      );
+
+      // 18d: replay event NEVER executes command even if detail starts with !sr
+      const announcementsBeforeReplay = cmdEngine.getState().recentAnnouncements.length;
+      streamEventBus.emit({
+        id: 'cmd_replay_4',
+        type: 'chat',
+        username: 'viewer_replay',
+        detail: '!queue',
+        timestamp: nowMs + 15,
+        nativeDeliveryMode: 'replay',
+        displayOnly: true,
+        sideEffectsAllowed: false,
+        commandsAllowed: false,
+      });
+      assertEqual(
+        cmdEngine.getState().recentAnnouncements.length,
+        announcementsBeforeReplay,
+        '18d: replay event blocked from executing !queue'
+      );
+    } finally {
+      cmdEngine.destroy();
     }
 
     console.log(`songRequestComplete.test.ts: PASS (${assertions} assertions)`);

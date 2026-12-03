@@ -370,23 +370,24 @@ async function runTests(): Promise<void> {
       engine.destroy();
     }
 
-    // 5. Legacy IndexedDB Audius history snapshot sanitizes safely to non-playable metadata record
-    const legacyAudiusSnapshot = sanitizeHistoryTrackSnapshot({
-      id: 'legacy_aud_1',
-      title: 'Legacy Track',
-      artist: 'Old Creator',
-      provider: 'audius' as never,
+    // 5. Legacy IndexedDB itunes_preview history snapshot sanitizes safely to non-playable metadata record
+    const legacyItunesSnapshot = sanitizeHistoryTrackSnapshot({
+      id: 'legacy_itunes_1',
+      title: 'Legacy Preview Track',
+      artist: 'Old Preview Artist',
+      provider: 'itunes_preview' as never,
       sourceType: 'remote_url',
       playable: true,
-      audioUrl: 'https://creatornode.audius.co/tracks/cidstream/QmLegacy',
-      externalUrl: 'https://audius.co/oldcreator/legacy-track',
+      audioUrl: 'https://audio-ssl.itunes.apple.com/itunes-assets/Legacy.m4a',
+      externalUrl: 'https://music.apple.com/track/123',
     });
-    assertEqual(legacyAudiusSnapshot.playable, false, '5a: legacy Audius history entry downgraded to playable=false');
-    assertEqual(legacyAudiusSnapshot.audioUrl, undefined, '5b: legacy Audius audioUrl stripped safely');
+    assertEqual(legacyItunesSnapshot.playable, false, '5a: legacy itunes_preview history entry downgraded to playable=false');
+    assertEqual(legacyItunesSnapshot.audioUrl, undefined, '5b: legacy itunes_preview audioUrl stripped safely');
 
-    // 6. Static compliance check: official API only, zero scraping / undocumented endpoints, zero Audius code
+    // 6. Static compliance check: official YouTube API only, zero scraping / undocumented endpoints, zero iTunes catalog, Audius CC restored
     const ytmSource = readFileSync(join(process.cwd(), 'src', 'services', 'youtubeMusicService.ts'), 'utf8');
     const engineSource = readFileSync(join(process.cwd(), 'src', 'services', 'songRequestEngine.ts'), 'utf8');
+    const providersSource = readFileSync(join(process.cwd(), 'src', 'services', 'musicCatalogProviders.ts'), 'utf8');
     assert(
       ytmSource.includes('https://www.googleapis.com/youtube/v3/search') &&
         !ytmSource.includes('youtubei') &&
@@ -395,8 +396,10 @@ async function runTests(): Promise<void> {
       '6a: youtubeMusicService.ts uses official YouTube Data API v3 only with zero scraping or audio extraction'
     );
     assert(
-      !engineSource.includes('audiusService') && !engineSource.includes('api.audius.co'),
-      '6b: songRequestEngine.ts has zero Audius imports or endpoints'
+      !engineSource.includes('itunes.apple.com') &&
+        !engineSource.includes('ItunesCatalogAdapter') &&
+        providersSource.includes('class AudiusCatalogAdapter'),
+      '6b: songRequestEngine.ts has zero iTunes endpoints and AudiusCatalogAdapter is restored in musicCatalogProviders.ts'
     );
 
     console.log(`youtubeMusicSongRequest.test.ts: PASS (${assertions} assertions)`);

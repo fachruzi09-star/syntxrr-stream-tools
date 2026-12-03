@@ -643,6 +643,12 @@ public final class NativeStreamingPlugin extends Plugin implements ModeBStreamSe
         payload.put("isStreaming", snapshot.streaming);
         payload.put("bitrateKbps", snapshot.bitrateKbps);
         payload.put("canStartNewSession", ModeBStreamService.canStartNewSession());
+        payload.put("requestedAudioSource", snapshot.requestedAudioSource);
+        payload.put("activeAudioRoute", snapshot.activeAudioRoute);
+        payload.put("audioFallbackActive", snapshot.audioFallbackActive);
+        if (snapshot.audioFallbackReason != null && !snapshot.audioFallbackReason.isEmpty()) {
+            payload.put("audioFallbackReason", snapshot.audioFallbackReason);
+        }
         if (snapshot.hasOutputDimensions()) {
             payload.put("outputWidth", snapshot.outputWidth);
             payload.put("outputHeight", snapshot.outputHeight);
