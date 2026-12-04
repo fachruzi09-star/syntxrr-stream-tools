@@ -467,7 +467,10 @@ export async function importPresetPackageFile(file: File): Promise<ImportedPrese
     : [];
   const canvas = parsed.schemaVersion === 2 ? parseCanvas(rawPreset.canvas, canvasOrientation) : defaultCanvasSpec(canvasOrientation);
 
-  if (!Array.isArray(parsed.media) || parsed.media.length > 100) {
+  // Paket v1 lama bisa tidak membawa blok media sama sekali (hanya referensi URL).
+  // Menolaknya membuat file lama tidak bisa diimpor padahal strukturnya sah.
+  const rawMediaList = parsed.media === undefined && parsed.schemaVersion === 1 ? [] : parsed.media;
+  if (!Array.isArray(rawMediaList) || rawMediaList.length > 100) {
     throw new Error('Daftar media preset tidak valid atau terlalu banyak.');
   }
   const referencedAssets = collectAssetReferences(
@@ -482,7 +485,7 @@ export async function importPresetPackageFile(file: File): Promise<ImportedPrese
   );
   const mediaByOriginalId = new Map<string, StoredStudioMediaAsset & { blob: Blob }>();
   let totalBytes = 0;
-  for (const rawMedia of parsed.media) {
+  for (const rawMedia of rawMediaList) {
     if (!isRecord(rawMedia) || typeof rawMedia.id !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(rawMedia.id)) {
       throw new Error('Identitas media dalam file preset tidak valid.');
     }

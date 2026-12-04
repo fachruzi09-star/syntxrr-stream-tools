@@ -56,6 +56,7 @@ import {
   hideFloatingHud,
 } from '../services/nativeCompanionBridge';
 import { useTranslation } from '../i18n/I18nContext';
+import { collectSongRequestCommandTraceReport } from '../services/songRequestCommandTrace';
 
 /* ============================================================================
  * STATUS BADGES
@@ -535,6 +536,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [storageInfo, setStorageInfo] = useState<{ usage: number; quota: number } | null>(null);
   const [cacheMessage, setCacheMessage] = useState<string | null>(null);
   const [diagnosticsMessage, setDiagnosticsMessage] = useState<string | null>(null);
+  const [commandTraceLines, setCommandTraceLines] = useState<string[]>([]);
+  const [commandTraceBusy, setCommandTraceBusy] = useState(false);
   const [hudMessage, setHudMessage] = useState<string | null>(null);
 
   const hudAppearanceSignatureRef = useRef<string>('');
@@ -564,6 +567,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       statusTimerRef.current = null;
     };
   }, []);
+
+  // Trace eksekusi perintah Song Request (Mode A) yang aman privasi.
+  const refreshCommandTrace = useCallback(async (): Promise<string[]> => {
+    setCommandTraceBusy(true);
+    try {
+      const lines = await collectSongRequestCommandTraceReport();
+      if (isMountedRef.current) setCommandTraceLines(lines);
+      return lines;
+    } catch {
+      const fallback = ['=== SONG REQUEST COMMAND TRACE (MODE A) ===', 'trace tidak tersedia'];
+      if (isMountedRef.current) setCommandTraceLines(fallback);
+      return fallback;
+    } finally {
+      if (isMountedRef.current) setCommandTraceBusy(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshCommandTrace();
+  }, [refreshCommandTrace]);
 
   const showSaveStatus = (message: string, kind: SaveStatusKind) => {
     if (!isMountedRef.current) return;
@@ -995,7 +1018,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     reader.readAsText(file);
   };
 
-  const diagnosticsLines = [
+  const baseDiagnosticsLines = [
     `${isEnglish ? 'Application' : 'Aplikasi'}: SYNTXRR STREAM ${APP_VERSION}`,
     `Package: com.syntxrr.streamtools`,
     `${isEnglish ? 'Native Android runtime' : 'Runtime native Android'}: ${
@@ -1059,9 +1082,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }`,
   ];
 
+  const diagnosticsLines = [...baseDiagnosticsLines, ...commandTraceLines];
+
   const copyDiagnostics = async () => {
+    const freshTrace = await refreshCommandTrace();
+    const lines = freshTrace.length > 0 ? [...baseDiagnosticsLines, ...freshTrace] : diagnosticsLines;
     try {
-      await navigator.clipboard.writeText(diagnosticsLines.join('\n'));
+      await navigator.clipboard.writeText(lines.join('\n'));
       setDiagnosticsMessage(
         isEnglish ? 'Diagnostics copied to clipboard.' : 'Diagnostik disalin ke clipboard.'
       );
@@ -2627,17 +2654,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   title={t('settings.diag.title', 'Diagnostik')}
                   status="functional"
                   action={
-                    <button
-                      type="button"
-                      onClick={() => void copyDiagnostics()}
-                      className="btn-press min-h-[36px] px-2.5 rounded-lg bg-[var(--app-surface-muted)] hover:bg-[var(--app-surface-hover)] border border-[var(--app-border-strong)] text-[11px] font-semibold text-[var(--app-text)] inline-flex items-center gap-1.5"
-                    >
-                      <Copy className="w-3 h-3 shrink-0" />
-                      <span>{t('settings.diag.copy', 'Salin Diagnostik')}</span>
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void refreshCommandTrace()}
+                        className="btn-press min-h-[36px] px-2.5 rounded-lg bg-[var(--app-surface-muted)] hover:bg-[var(--app-surface-hover)] border border-[var(--app-border-strong)] text-[11px] font-semibold text-[var(--app-text)] inline-flex items-center gap-1.5"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 shrink-0 ${commandTraceBusy ? 'animate-spin' : ''}`}
+                        />
+                        <span>{isEnglish ? 'Refresh trace' : 'Segarkan trace'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void copyDiagnostics()}
+                        className="btn-press min-h-[36px] px-2.5 rounded-lg bg-[var(--app-surface-muted)] hover:bg-[var(--app-surface-hover)] border border-[var(--app-border-strong)] text-[11px] font-semibold text-[var(--app-text)] inline-flex items-center gap-1.5"
+                      >
+                        <Copy className="w-3 h-3 shrink-0" />
+                        <span>{t('settings.diag.copy', 'Salin Diagnostik')}</span>
+                      </button>
+                    </div>
                   }
                 >
-                  <div className="max-h-28 overflow-y-auto rounded-lg bg-[var(--app-bg)] border border-[var(--app-border)] p-2">
+                  <div className="max-h-56 overflow-y-auto rounded-lg bg-[var(--app-bg)] border border-[var(--app-border)] p-2">
                     <ul className="space-y-0.5">
                       {diagnosticsLines.map((line) => (
                         <li

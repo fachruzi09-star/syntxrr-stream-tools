@@ -249,6 +249,102 @@ final class NativeLiveSideEffectBridge {
         return stamped(event, decision, false, null, null);
     }
 
+    /**
+     * Menandai bahwa event fallback sudah DISERAHKAN ke WebView (listener ada dan emit
+     * tidak melempar) dan kini menunggu ACK eksplisit dari JavaScript.
+     *
+     * Penting: ini BUKAN konfirmasi. `notifyListeners()` Capacitor mengembalikan void dan
+     * hanya mencatat "No listeners found" di log bila tidak ada listener, sehingga emit
+     * yang tidak melempar sama sekali tidak membuktikan JS menerima/memproses event.
+     * Utang efek tetap JS_OWED sampai {@link #confirmJsAck} dipanggil dengan session dan
+     * sequence yang cocok.
+     *
+     * @return true bila event memang berutang ke JS dan kini menunggu ACK.
+     */
+    boolean markDispatchedAwaitingJsAck(@Nullable JSONObject stampedEvent, long dispatchedAtMs) {
+        if (!isJsFallbackEvent(stampedEvent)) {
+            return false;
+        }
+        return mRuntime.markJsAckPending(
+                stampedEvent.optLong("nativeSessionId", 0L),
+                stampedEvent.optLong("nativeSequence", 0L),
+                dispatchedAtMs
+        );
+    }
+
+    /**
+     * ACK eksplisit dari JavaScript. Hanya ACK dengan session+sequence yang cocok dan masih
+     * JS_OWED yang menutup utang efek. Idempoten untuk ACK duplikat.
+     */
+    boolean confirmJsAck(long sessionId, long sequence) {
+        return mRuntime.confirmJsAck(sessionId, sequence);
+    }
+
+    /** True bila ledger sudah menandai event ini milik JS (ACK sudah diterima). */
+    boolean isJsOwned(long sessionId, long sequence) {
+        return mRuntime.isJsOwned(sessionId, sequence);
+    }
+
+    /** True bila event fallback sudah dikirim dan masih menunggu ACK JS. */
+    boolean isJsAckPending(long sessionId, long sequence) {
+        return mRuntime.isJsAckPending(sessionId, sequence);
+    }
+
+    /**
+     * Kedaluwarsakan ACK yang tidak datang. Event tetap JS_OWED sehingga tidak pernah
+     * ditandai selesai secara palsu dan layak dikirim ulang.
+     *
+     * @return daftar key "sessionId:sequence" yang kedaluwarsa.
+     */
+    @NonNull
+    java.util.List<String> expireJsAckTimeouts(long nowMs) {
+        return mRuntime.expireJsAckTimeouts(nowMs, NativeLiveRuntime.JS_ACK_TIMEOUT_MS);
+    }
+
+    /**
+     * Menandai bahwa pengiriman event berstempel "native_fallback_js" ke WebView GAGAL
+     * (bridge null, emit melempar, batch dibatalkan). Utang efek tetap dipegang JS
+     * sehingga event yang sama masih boleh dikirim ulang, bukan dianggap duplikat.
+     *
+     * @return true bila event memang sedang berutang ke JS.
+     */
+    boolean markJsDeliveryFailed(@Nullable JSONObject stampedEvent, @Nullable String reason) {
+        if (!isJsFallbackEvent(stampedEvent)) {
+            return false;
+        }
+        boolean owed = mRuntime.recordJsDeliveryFailure(
+                stampedEvent.optLong("nativeSessionId", 0L),
+                stampedEvent.optLong("nativeSequence", 0L)
+        );
+        if (owed) {
+            Log.w(TAG, "Pengiriman fallback JS gagal untuk sequence "
+                    + stampedEvent.optLong("nativeSequence", 0L)
+                    + ": " + (reason == null ? "unknown" : reason));
+        }
+        return owed;
+    }
+
+    /**
+     * Event dianggap fallback JS bila stempelnya native_fallback_js ATAU ledger runtime
+     * masih mencatat utang efek untuk event itu. Pemeriksaan ledger dipakai sebagai
+     * jaring pengaman: bila stempel gagal dipasang (copy payload error), event yang
+     * sebenarnya berutang ke JS tetap dikonfirmasi sehingga TTS/SFX tidak diulang.
+     */
+    private boolean isJsFallbackEvent(@Nullable JSONObject stampedEvent) {
+        if (stampedEvent == null) {
+            return false;
+        }
+        long sessionId = stampedEvent.optLong("nativeSessionId", 0L);
+        long sequence = stampedEvent.optLong("nativeSequence", 0L);
+        if (sequence <= 0L) {
+            return false;
+        }
+        if (MODE_NATIVE_FALLBACK_JS.equals(stampedEvent.optString(FIELD_DELIVERY_MODE, ""))) {
+            return true;
+        }
+        return mRuntime.isJsOwed(sessionId, sequence);
+    }
+
     /** Hasil eksekusi native beserta alasan diagnostik. */
     static final class ExecutorOutcome {
         final NativeLiveRuntime.ExecutionOutcome outcome;
@@ -535,6 +631,11 @@ final class NativeLiveSideEffectBridge {
                 + ",\"nativeSfxFailed\":" + mNativeSfxFailedCount
                 + ",\"nativeSuppressed\":" + mNativeSuppressedCount
                 + ",\"nativeFallback\":" + mNativeFallbackCount
+                + ",\"jsAckPending\":" + mRuntime.getJsAckPendingCount()
+                + ",\"jsAckReceived\":" + mRuntime.getJsAckReceivedCount()
+                + ",\"jsAckDuplicate\":" + mRuntime.getJsAckDuplicateCount()
+                + ",\"jsAckTimeout\":" + mRuntime.getJsAckTimeoutCount()
+                + ",\"jsAckStale\":" + mRuntime.getJsAckStaleCount()
                 + ",\"rulesEnabled\":" + getRules().enabled
                 + "}";
     }

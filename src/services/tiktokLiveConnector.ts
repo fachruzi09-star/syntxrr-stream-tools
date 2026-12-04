@@ -21,6 +21,7 @@ import type {
 import { streamEventBus } from './eventBus';
 import { LiveEventOwnership, readNativeDeliveryStamp } from './liveEventOwnership';
 import {
+  acknowledgeNativeTikTokEvent,
   connectTikTokLiveNative,
   disconnectTikTokLiveNative,
   getTikTokLiveEventsSinceNative,
@@ -97,6 +98,12 @@ export interface TikTokTransportAdapter {
   }) => Promise<NativeTikTokReplaySnapshot | null>;
   onState: (cb: (payload: NativeTikTokStatePayload) => void) => Promise<PluginListenerHandle | null>;
   onEvent: (cb: (payload: NativeTikTokRawEventPayload) => void) => Promise<PluginListenerHandle | null>;
+  /**
+   * ACK eksplisit ke native bahwa event sudah masuk jalur pemrosesan connector.
+   * Dapat mengembalikan boolean / Promise<boolean> sebagai bukti konfirmasi native;
+   * adapter uji yang mengembalikan void dianggap berhasil jika tidak melempar.
+   */
+  acknowledgeEvent?: (sessionId: number, sequence: number) => void | boolean | Promise<boolean>;
 }
 
 const DEFAULT_NATIVE_ADAPTER: TikTokTransportAdapter = {
@@ -107,6 +114,7 @@ const DEFAULT_NATIVE_ADAPTER: TikTokTransportAdapter = {
   getEventsSince: getTikTokLiveEventsSinceNative,
   onState: onTikTokLiveState,
   onEvent: onTikTokLiveEvent,
+  acknowledgeEvent: acknowledgeNativeTikTokEvent,
 };
 
 function sanitizeUsernameInput(raw: string): string {
@@ -424,13 +432,59 @@ export type TikTokCommandDispatchStage =
   | 'dropped_before_bus'
   | 'dispatched_to_bus';
 
+export type TikTokCommandCategory =
+  | 'play'
+  | 'skip'
+  | 'next'
+  | 'queue'
+  | 'now_playing'
+  | 'other';
+
+/**
+ * Kategori perintah saja (bukan teks chat). Dipakai diagnostik agar pesan penuh,
+ * query lagu, dan identitas penonton tidak pernah disimpan untuk keperluan trace.
+ */
+export function classifyCommandCategory(text: string): TikTokCommandCategory {
+  const head = (text || '').trim().split(/\s+/)[0].toLowerCase();
+  switch (head) {
+    case '!play':
+    case '!sr':
+    case '!songrequest':
+      return 'play';
+    case '!skip':
+      return 'skip';
+    case '!next':
+      return 'next';
+    case '!queue':
+      return 'queue';
+    case '!np':
+    case '!nowplaying':
+      return 'now_playing';
+    default:
+      return head.startsWith('!') ? 'other' : 'other';
+  }
+}
+
+export interface TikTokCommandTraceCounters {
+  /** Event chat '!' yang benar-benar sampai ke callback JavaScript. */
+  jsReceived: number;
+  /** Perintah yang benar-benar dipublikasikan ke streamEventBus. */
+  dispatchedToBus: number;
+  /** Perintah yang dihentikan di sisi JS sebelum bus. */
+  droppedBeforeBus: number;
+}
+
 export interface TikTokCommandPipelineTrace {
   traceId: string;
   recordedAtMs: number;
   method: string;
-  msgId?: string;
-  username: string;
-  commandText: string;
+  /**
+   * Tidak ada msgId, username, maupun eventId di sini: diagnostik hanya butuh urutan
+   * native (sessionId + sequence) untuk menghubungkan tahap, bukan identitas penonton
+   * atau id pesan mentah.
+   */
+  /** Kategori perintah (mis. 'play'), bukan teks chat penuh. */
+  command: TikTokCommandCategory;
   nativeSessionId: number | null;
   nativeSequence: number | null;
   nativeDeliveryMode: StreamEvent['nativeDeliveryMode'] | 'unknown';
@@ -443,13 +497,14 @@ export interface TikTokCommandPipelineTrace {
   displayOnly: boolean;
   ttsAllowed: boolean;
   sfxAllowed: boolean;
-  eventId?: string;
   outcome: TikTokCommandTraceOutcome;
   lastSuccessfulStage: TikTokCommandDispatchStage;
   dispatchedToBusOnly: boolean;
 }
 
 const MAX_PENDING_SEQUENCED_EVENTS = 256;
+/** Batas memori jejak ACK logis (bukan bukti pemrosesan, hanya penekan ACK ganda). */
+const MAX_ACKNOWLEDGED_SEQUENCES = 2048;
 const MAX_REPLAY_PAGE_LIMIT = 256;
 const MAX_REPLAY_PAGES = 16;
 const MAX_RECENT_SEQUENCE_CACHE = 512;
@@ -549,6 +604,12 @@ export class TikTokLiveConnector {
   private drainPromise: Promise<void> | null = null;
   private pendingSequencedEvents: SequencedRawEvent[] = [];
   private pendingLegacyEvents: NativeTikTokRawEventPayload[] = [];
+  /** session:sequence yang sudah dikonfirmasi diterima oleh native (terpisah dari status processed). */
+  private confirmedAckSequences = new Set<string>();
+  /** session:sequence yang ACK-nya sedang menunggu konfirmasi async dari bridge/batcher. */
+  private inFlightAckSequences = new Set<string>();
+  /** Generasi ACK untuk mencegah konfirmasi terlambat dari sesi lama bocor ke sesi baru. */
+  private ackGeneration = 0;
   private readonly recentSequenceCache = new BoundedEventDeduplicator(MAX_RECENT_SEQUENCE_CACHE);
   private readonly supersededSessionIds = new BoundedEventDeduplicator(MAX_SUPERSEDED_SESSIONS);
   private replayDiagnostics = {
@@ -560,6 +621,11 @@ export class TikTokLiveConnector {
   };
   private commandDiagnostics: TikTokCommandPipelineTrace[] = [];
   private commandTraceCounter = 0;
+  private commandTraceCounters: TikTokCommandTraceCounters = {
+    jsReceived: 0,
+    dispatchedToBus: 0,
+    droppedBeforeBus: 0,
+  };
 
   constructor(
     adapter: TikTokTransportAdapter = DEFAULT_NATIVE_ADAPTER,
@@ -599,8 +665,14 @@ export class TikTokLiveConnector {
     return this.commandDiagnostics.map((entry) => ({ ...entry }));
   }
 
+  /** Penghitung tahap JS: penerimaan nyata di callback, publikasi bus, dan drop pra-bus. */
+  getCommandTraceCounters(): TikTokCommandTraceCounters {
+    return { ...this.commandTraceCounters };
+  }
+
   clearCommandDiagnostics(): void {
     this.commandDiagnostics = [];
+    this.commandTraceCounters = { jsReceived: 0, dispatchedToBus: 0, droppedBeforeBus: 0 };
   }
 
   async waitForReplayIdle(): Promise<void> {
@@ -888,6 +960,7 @@ export class TikTokLiveConnector {
 
   private invalidateReplayAndQueues(clearSuperseded: boolean): void {
     this.replayGeneration++;
+    this.ackGeneration++;
     this.replayInFlight = false;
     this.drainPromise = null;
     this.pendingSequencedEvents = [];
@@ -895,10 +968,36 @@ export class TikTokLiveConnector {
     this.nativeSessionId = null;
     this.lastProcessedSequence = 0;
     this.recentSequenceCache.clear();
+    this.confirmedAckSequences.clear();
+    this.inFlightAckSequences.clear();
     if (clearSuperseded) {
       this.supersededSessionIds.clear();
     }
     this.replayNormalizer.reset();
+  }
+
+  /**
+   * Tahap 4: JavaScript benar-benar menerima event chat '!' dari bridge native.
+   * Penghitung ini hanya naik di callback JS, bukan dari penghitung native.
+   */
+  private noteJsCommandReceipt(raw: NativeTikTokRawEventPayload): void {
+    if (!raw || typeof raw !== 'object') return;
+    const method = typeof raw.method === 'string' ? raw.method.trim() : '';
+    if (
+      method !== 'WebcastChatMessage' &&
+      method !== 'WebcastEmoteChatMessage' &&
+      method !== 'chat'
+    ) {
+      return;
+    }
+    const record = raw as unknown as Record<string, unknown>;
+    const text = (
+      (typeof raw.content === 'string' ? raw.content : '') ||
+      (typeof record.comment === 'string' ? record.comment : '') ||
+      (typeof record.text === 'string' ? record.text : '')
+    ).trim();
+    if (!text.startsWith('!')) return;
+    this.commandTraceCounters.jsReceived++;
   }
 
   private switchToNewNativeSession(newSessionId: number | null): void {
@@ -906,16 +1005,113 @@ export class TikTokLiveConnector {
       this.supersededSessionIds.markAndCheckDuplicate(String(this.nativeSessionId));
     }
     this.replayGeneration++;
+    this.ackGeneration++;
     this.replayInFlight = false;
     this.drainPromise = null;
     this.nativeSessionId = newSessionId;
     this.lastProcessedSequence = 0;
     this.pendingSequencedEvents = [];
     this.recentSequenceCache.clear();
+    this.confirmedAckSequences.clear();
+    this.inFlightAckSequences.clear();
     this.replayNormalizer.reset();
   }
 
   private handleIncomingRawEvent(raw: NativeTikTokRawEventPayload): void {
+    // Connector adalah SATU-SATUNYA pemilik keputusan ACK. ACK tidak dikirim di sini:
+    // hanya setelah tryProcessLiveRawEvent()/drain benar-benar berhasil (atau duplikat
+    // yang terbukti sudah diproses tetapi ACK-nya belum dikonfirmasi native).
+    this.processIncomingRawEvent(raw);
+  }
+
+  /**
+   * Mengirim ACK ke native untuk event yang sudah terbukti diproses, dan baru menandai
+   * sequence sebagai confirmed SETELAH native mengonfirmasi penerimaan.
+   *
+   * Tidak dipanggil untuk payload invalid, event yang masih menunggu drain, event yang
+   * terbuang karena antrean penuh, replay display-only, atau event sesi yang sudah
+   * digantikan. Bila ACK gagal atau belum dikonfirmasi, duplikat berikutnya tetap memicu
+   * pemulihan ACK tanpa menjalankan ulang side effect (TTS/SFX).
+   */
+  private acknowledgeProcessedEvent(sessionId: number, sequence: number): void {
+    if (
+      typeof sessionId !== 'number' ||
+      !Number.isFinite(sessionId) ||
+      sessionId <= 0 ||
+      typeof sequence !== 'number' ||
+      !Number.isFinite(sequence) ||
+      sequence <= 0
+    ) {
+      return;
+    }
+    if (this.nativeSessionId !== null && sessionId !== this.nativeSessionId) {
+      return;
+    }
+    if (this.supersededSessionIds.has(String(sessionId))) {
+      return;
+    }
+    const ackFn = this.adapter.acknowledgeEvent;
+    if (typeof ackFn !== 'function') {
+      return;
+    }
+    const key = `${sessionId}:${sequence}`;
+    if (this.confirmedAckSequences.has(key) || this.inFlightAckSequences.has(key)) {
+      return;
+    }
+
+    const currentAckGen = this.ackGeneration;
+    let ackOutcome: void | boolean | Promise<boolean>;
+    try {
+      ackOutcome = ackFn(sessionId, sequence);
+    } catch {
+      // Gagal mengirim ACK: JANGAN tandai confirmed agar pengiriman ulang memulihkan ACK.
+      return;
+    }
+
+    const markConfirmed = () => {
+      if (
+        currentAckGen !== this.ackGeneration ||
+        (this.nativeSessionId !== null && this.nativeSessionId !== sessionId) ||
+        this.supersededSessionIds.has(String(sessionId))
+      ) {
+        return;
+      }
+      this.confirmedAckSequences.add(key);
+      while (this.confirmedAckSequences.size > MAX_ACKNOWLEDGED_SEQUENCES) {
+        const oldest = this.confirmedAckSequences.values().next();
+        if (oldest.done) break;
+        this.confirmedAckSequences.delete(oldest.value);
+      }
+    };
+
+    if (ackOutcome && typeof (ackOutcome as Promise<boolean>).then === 'function') {
+      this.inFlightAckSequences.add(key);
+      void Promise.resolve(ackOutcome).then(
+        (confirmed) => {
+          if (currentAckGen === this.ackGeneration) {
+            this.inFlightAckSequences.delete(key);
+          }
+          if (confirmed === true) {
+            markConfirmed();
+          }
+        },
+        () => {
+          if (currentAckGen === this.ackGeneration) {
+            this.inFlightAckSequences.delete(key);
+          }
+        }
+      );
+      return;
+    }
+
+    if (ackOutcome === false) {
+      return;
+    }
+    markConfirmed();
+  }
+
+  private processIncomingRawEvent(raw: NativeTikTokRawEventPayload): void {
+    this.noteJsCommandReceipt(raw);
     const seqMeta = getSequencedMeta(raw);
 
     // Jalur legacy untuk event tanpa nativeSequence/nativeSessionId
@@ -973,6 +1169,12 @@ export class TikTokLiveConnector {
         sfxAllowed: false,
         staleIpcBacklog: false,
       });
+      // Duplikat hanya di-ACK karena sequence ini TERBUKTI sudah diproses sebelumnya
+      // (cursor lastProcessedSequence atau cache recent). Bila ACK sebelumnya belum
+      // dikonfirmasi native, panggilan ini memulihkan ACK tanpa menjalankan TTS/SFX ulang.
+      if (raw.nativeDeliveryMode !== 'replay') {
+        this.acknowledgeProcessedEvent(seqMeta.sessionId, seqMeta.sequence);
+      }
       return;
     }
 
@@ -984,6 +1186,9 @@ export class TikTokLiveConnector {
           if (this.tryProcessLiveRawEvent(raw)) {
             this.lastProcessedSequence = seqMeta.sequence;
             this.recentSequenceCache.markAndCheckDuplicate(`${seqMeta.sessionId}:${seqMeta.sequence}`);
+            if (raw.nativeDeliveryMode !== 'replay') {
+              this.acknowledgeProcessedEvent(seqMeta.sessionId, seqMeta.sequence);
+            }
           }
           return;
         }
@@ -991,6 +1196,9 @@ export class TikTokLiveConnector {
         if (this.tryProcessLiveRawEvent(raw)) {
           this.lastProcessedSequence = seqMeta.sequence;
           this.recentSequenceCache.markAndCheckDuplicate(`${seqMeta.sessionId}:${seqMeta.sequence}`);
+          if (raw.nativeDeliveryMode !== 'replay') {
+            this.acknowledgeProcessedEvent(seqMeta.sessionId, seqMeta.sequence);
+          }
         }
         return;
       }
@@ -1272,6 +1480,10 @@ export class TikTokLiveConnector {
       if (this.nativeSessionId === headSession && headSequence <= this.lastProcessedSequence) {
         this.pendingSequencedEvents.shift();
         this.replayDiagnostics.duplicateSequenceCount++;
+        // Duplikat terbukti sudah diproses — pulihkan ACK bila belum dikonfirmasi native.
+        if (head.nativeDeliveryMode !== 'replay') {
+          this.acknowledgeProcessedEvent(headSession, headSequence);
+        }
         continue;
       }
 
@@ -1289,6 +1501,9 @@ export class TikTokLiveConnector {
         if (this.tryProcessLiveRawEvent(head)) {
           this.lastProcessedSequence = headSequence;
           this.recentSequenceCache.markAndCheckDuplicate(`${headSession}:${headSequence}`);
+          if (head.nativeDeliveryMode !== 'replay') {
+            this.acknowledgeProcessedEvent(headSession, headSequence);
+          }
         }
         continue;
       }
@@ -1323,6 +1538,9 @@ export class TikTokLiveConnector {
         if (this.tryProcessLiveRawEvent(currentHead)) {
           this.lastProcessedSequence = headSequence;
           this.recentSequenceCache.markAndCheckDuplicate(`${headSession}:${headSequence}`);
+          if (currentHead.nativeDeliveryMode !== 'replay') {
+            this.acknowledgeProcessedEvent(headSession, headSequence);
+          }
         }
       }
     }
@@ -1553,6 +1771,8 @@ export class TikTokLiveConnector {
           nativeDeliveryMode: ownership.mode,
           ...(nativeReceivedAtMs !== null ? { nativeReceivedAtMs } : {}),
         };
+        // Publikasikan dulu, baru catat tahap bus: stage hanya naik bila publikasi nyata terjadi.
+        this.emitToBus(emittedEvent);
         this.recordRawCommandTrace(raw, {
           outcome: 'dispatched_to_bus',
           ownershipReason: ownership.reason,
@@ -1565,11 +1785,8 @@ export class TikTokLiveConnector {
           staleIpcBacklog,
           ipcDelayMs,
           nativeReceivedAtMs,
-          eventId: emittedEvent.id,
-          username: emittedEvent.username,
           commandText: emittedEvent.detail,
         });
-        this.emitToBus(emittedEvent);
       }
       if (outcome.giftComboUpdate) {
         this.updateToBus(outcome.giftComboUpdate);
@@ -1606,8 +1823,6 @@ export class TikTokLiveConnector {
           ttsAllowed: false,
           sfxAllowed: false,
           staleIpcBacklog: false,
-          eventId: outcome.event.id,
-          username: outcome.event.username,
           commandText: outcome.event.detail,
         });
         this.replayToBus({
@@ -1645,8 +1860,7 @@ export class TikTokLiveConnector {
       staleIpcBacklog: boolean;
       ipcDelayMs?: number | null;
       nativeReceivedAtMs?: number | null;
-      eventId?: string;
-      username?: string;
+      /** Hanya dibaca untuk mengklasifikasikan kategori; tidak pernah disimpan. */
       commandText?: string;
     }
   ): void {
@@ -1687,13 +1901,7 @@ export class TikTokLiveConnector {
       traceId: `tt_cmd_${++this.commandTraceCounter}_${Date.now()}`,
       recordedAtMs: Date.now(),
       method: method || 'unknown',
-      msgId: typeof raw.msgId === 'string' ? raw.msgId : undefined,
-      username:
-        meta.username ||
-        (typeof raw.username === 'string' ? raw.username : '') ||
-        (typeof raw.nickname === 'string' ? raw.nickname : '') ||
-        'Viewer',
-      commandText: rawText,
+      command: classifyCommandCategory(rawText),
       nativeSessionId: seqMeta ? seqMeta.sessionId : null,
       nativeSequence: seqMeta ? seqMeta.sequence : null,
       nativeDeliveryMode: meta.nativeDeliveryMode,
@@ -1706,13 +1914,18 @@ export class TikTokLiveConnector {
       displayOnly: meta.displayOnly,
       ttsAllowed: meta.ttsAllowed,
       sfxAllowed: meta.sfxAllowed,
-      eventId: meta.eventId,
       outcome: meta.outcome,
       lastSuccessfulStage:
         meta.outcome === 'dispatched_to_bus' ? 'dispatched_to_bus' : 'dropped_before_bus',
       dispatchedToBusOnly: meta.outcome === 'dispatched_to_bus',
     };
 
+    // Tahap 6 hanya dihitung saat perintah benar-benar dipublikasikan ke bus.
+    if (trace.outcome === 'dispatched_to_bus') {
+      this.commandTraceCounters.dispatchedToBus++;
+    } else {
+      this.commandTraceCounters.droppedBeforeBus++;
+    }
     this.commandDiagnostics.push(trace);
     if (this.commandDiagnostics.length > MAX_COMMAND_DIAGNOSTICS) {
       this.commandDiagnostics.shift();

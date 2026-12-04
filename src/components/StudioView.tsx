@@ -47,6 +47,13 @@ import {
 } from '../services/presetModel';
 import type { PresetGroupBounds } from '../services/presetModel';
 import { executeProtectedStudioMediaDelete } from '../services/studioMediaReferences';
+import {
+  buildStudioMediaItems,
+  findMissingStudioMediaAssetIds,
+  mergeStudioMediaItems,
+  resolveStudioMediaSrc,
+  type StudioMediaAssetLike,
+} from '../services/studioMediaLibrary';
 import type { ModeBStreamSnapshot } from '../services/nativeStreamingBridge';
 import {
   MODE_B_SCREENSAVER_DEFAULT_FADE_MS,
@@ -1133,6 +1140,23 @@ export const StudioView: React.FC<StudioViewProps> = ({
     }
   }, [activeGroups, selectedGroupId]);
 
+  // Seleksi layer harus ikut elemen/grup yang benar-benar ada. Tanpa ini, menghapus
+  // elemen yang terpilih menyisakan pilihan hantu sehingga tombol "Buat Grup (n)"
+  // menampilkan jumlah salah dan aksinya tidak melakukan apa pun.
+  useEffect(() => {
+    setSelectedLayerElementIds((previous) => {
+      const next = previous.filter((id) => elements.some((element) => element.id === id));
+      return next.length === previous.length ? previous : next;
+    });
+  }, [elements]);
+
+  useEffect(() => {
+    setSelectedLayerGroupIds((previous) => {
+      const next = previous.filter((id) => activeGroups.some((group) => group.id === id));
+      return next.length === previous.length ? previous : next;
+    });
+  }, [activeGroups]);
+
   useEffect(() => {
     if (!isHeaderMenuOpen) return;
     const handleOutsidePointerDown = (event: PointerEvent) => {
@@ -1166,36 +1190,40 @@ export const StudioView: React.FC<StudioViewProps> = ({
     };
   }, [isCanvasLivePreview]);
 
-  // Hydrate persisted Studio media assets (images & MP4/video blobs) from IndexedDB cleanly
+  /**
+   * Satu object URL per aset lokal, dipakai ulang lintas render dan di-revoke saat
+   * unmount atau saat aset dihapus.
+   */
+  const resolveOrCreateObjectUrl = useCallback((asset: { id: string; blob: Blob }): string | null => {
+    const existing = createdObjectUrlsRef.current.get(asset.id);
+    if (existing) return existing;
+    try {
+      const url = URL.createObjectURL(asset.blob);
+      createdObjectUrlsRef.current.set(asset.id, url);
+      return url;
+    } catch (error) {
+      console.warn('Gagal membuat object URL media Studio:', error);
+      return null;
+    }
+  }, []);
+
+  /** Menggabungkan aset tersimpan ke pustaka media di memori secara idempoten. */
+  const mergeHydratedMediaAssets = useCallback(
+    (assets: ReadonlyArray<StudioMediaAssetLike>) => {
+      const items = buildStudioMediaItems(assets, resolveOrCreateObjectUrl);
+      if (items.length === 0) return;
+      setMediaLibrary((prev) => mergeStudioMediaItems(prev, items));
+    },
+    [resolveOrCreateObjectUrl],
+  );
+
+  // Hydrate persisted Studio media assets (images & video blobs) from IndexedDB cleanly
   useEffect(() => {
     let cancelled = false;
     void StorageService.getStudioMediaAssets()
       .then((assets) => {
-        if (cancelled || !assets.length) return;
-        const hydrated: LocalMediaItem[] = [];
-        for (const asset of assets) {
-          if (asset.type !== 'image' && asset.type !== 'video') continue;
-          let objUrl = createdObjectUrlsRef.current.get(asset.id);
-          if (!objUrl) {
-            objUrl = URL.createObjectURL(asset.blob);
-            createdObjectUrlsRef.current.set(asset.id, objUrl);
-          }
-          hydrated.push({
-            id: asset.id,
-            assetId: asset.id,
-            mimeType: asset.mimeType,
-            name: asset.name,
-            type: asset.type,
-            url: objUrl,
-            sizeBytes: asset.sizeBytes,
-            addedAt: asset.addedAt,
-          });
-        }
-        if (hydrated.length === 0) return;
-        setMediaLibrary((prev) => {
-          const seenIds = new Set(hydrated.map((item) => item.id));
-          return [...hydrated, ...prev.filter((item) => !seenIds.has(item.id))];
-        });
+        if (cancelled) return;
+        mergeHydratedMediaAssets(assets);
       })
       .catch((err) => {
         console.warn('Gagal memuat pustaka media Studio dari penyimpanan lokal:', err);
@@ -1204,7 +1232,44 @@ export const StudioView: React.FC<StudioViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [mergeHydratedMediaAssets]);
+
+  /**
+   * Aset yang dirujuk elemen/preset aktif tetapi belum ada di memori dimuat dari
+   * IndexedDB. Diperlukan untuk media hasil impor preset (ID baru, belum pernah masuk
+   * pustaka sesi ini) dan untuk sesi setelah reload: tanpa ini `studio-media://<id>`
+   * dirender kosong dan media impor tidak muncul di tab Media.
+   */
+  useEffect(() => {
+    const knownAssetIds = mediaLibrary.map((item) => item.assetId || item.id);
+    const missing = findMissingStudioMediaAssetIds(
+      {
+        elements,
+        backgroundUri: activePreset?.backgroundUri,
+        screensaver: activePreset?.screensaver,
+      },
+      knownAssetIds,
+    );
+    if (missing.length === 0) return;
+    let cancelled = false;
+    void StorageService.getStudioMediaAssetsByIds(missing)
+      .then((assets) => {
+        if (cancelled) return;
+        mergeHydratedMediaAssets(assets);
+      })
+      .catch((err) => {
+        console.warn('Gagal memuat aset media elemen Studio dari penyimpanan lokal:', err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    elements,
+    activePreset?.backgroundUri,
+    activePreset?.screensaver,
+    mediaLibrary,
+    mergeHydratedMediaAssets,
+  ]);
 
   // Cleanup all remaining camera, screen tracks, and object URLs strictly on component unmount
   useEffect(() => {
@@ -2632,14 +2697,14 @@ export const StudioView: React.FC<StudioViewProps> = ({
       (typeof explicitAssetId === 'string' && explicitAssetId.trim()) ||
       getStudioMediaAssetIdFromUri(rawUrl);
 
-    if (assetId) {
-      const matched = mediaLibrary.find((m) => m.assetId === assetId || m.id === assetId);
-      if (matched?.url) return matched.url;
-      const cached = createdObjectUrlsRef.current.get(assetId);
-      if (cached) return cached;
-      return '';
-    }
-    return typeof rawUrl === 'string' ? rawUrl : '';
+    // Aset lokal yang belum ter-hidrasi dikembalikan sebagai '' dan dimuat oleh effect
+    // hidrasi aset hilang; URL eksternal (https/blob) dikembalikan apa adanya.
+    return resolveStudioMediaSrc({
+      assetId: assetId || undefined,
+      rawUrl,
+      library: mediaLibrary,
+      cachedUrl: assetId ? createdObjectUrlsRef.current.get(assetId) : undefined,
+    }).src;
   };
 
   // Render Element on Canvas (All 26 SourceTypes explicitly handled with non-destructive render-time normalization)

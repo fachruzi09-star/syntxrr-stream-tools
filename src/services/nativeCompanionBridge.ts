@@ -24,6 +24,7 @@ import {
   type BackgroundRuntimeConfigInput,
   type BackgroundRuntimeRules,
 } from './backgroundRuntimeConfig';
+import { createTikTokEventAckBatcher } from './tiktokEventAck';
 
 export interface OverlayPermissionResult {
   granted: boolean;
@@ -324,10 +325,65 @@ export interface FloatingCompanionPluginInterface {
     eventName: 'tiktokLiveEvent',
     listenerFunc: (data: NativeTikTokRawEventPayload) => void
   ): Promise<PluginListenerHandle>;
+  /**
+   * ACK eksplisit bahwa event batch sudah diterima dan masuk jalur pemrosesan
+   * TikTokLiveConnector. Native hanya boleh menutup utang efek setelah ACK ini.
+   */
+  ackTikTokEventBatch(options: {
+    sessionId: number;
+    sequences: number[];
+  }): Promise<{ accepted?: boolean; confirmed?: number; duplicates?: number; ignored?: number }>;
 }
 
 // Register the custom Capacitor native plugin
 const FloatingCompanion = registerPlugin<FloatingCompanionPluginInterface>('FloatingCompanion');
+
+/**
+ * Mengirim ACK event TikTok ke native. Kegagalan dikembalikan sebagai `sent: false` agar
+ * batcher bisa mencoba lagi (native akan mengirim ulang setelah batas waktu ACK).
+ */
+async function sendTikTokEventAck(sessionId: number, sequences: number[]): Promise<boolean> {
+  if (!isNativeAndroid() || sequences.length === 0) {
+    return false;
+  }
+  try {
+    const result = await FloatingCompanion.ackTikTokEventBatch({ sessionId, sequences });
+    return !!result && result.accepted !== false;
+  } catch (error: any) {
+    console.warn('Gagal mengirim ACK event TikTok ke native:', error);
+    return false;
+  }
+}
+
+/**
+ * Batcher ACK: satu panggilan native per sesi/window, duplikat ditekan, sesi lama
+ * diabaikan. ACK dikirim setelah event benar-benar masuk jalur pemrosesan connector.
+ */
+export const tiktokEventAckBatcher = createTikTokEventAckBatcher({
+  send: sendTikTokEventAck,
+});
+
+/**
+ * Dicatat oleh TikTokLiveConnector setelah event diterima jalur pemrosesan. Mengembalikan
+ * `true` hanya setelah native mengonfirmasi penerimaan (atau `false` bila sesi berakhir/gagal).
+ */
+export function acknowledgeNativeTikTokEvent(sessionId: number, sequence: number): Promise<boolean> {
+  return tiktokEventAckBatcher.record(sessionId, sequence);
+}
+
+/** Bersihkan antrean ACK tertunda ketika sesi berakhir. */
+export function resetNativeTikTokEventAcks(sessionId?: number): void {
+  if (sessionId === undefined) {
+    tiktokEventAckBatcher.reset();
+  } else {
+    tiktokEventAckBatcher.endSession(sessionId);
+  }
+}
+
+/** Kirim ACK yang masih tertunda (dipakai saat shutdown/uji). */
+export async function flushTikTokEventAcks(): Promise<void> {
+  await tiktokEventAckBatcher.flush();
+}
 
 /**
  * Check if the current execution runtime is a native Android environment.
@@ -870,6 +926,7 @@ export async function disconnectTikTokLiveNative(): Promise<{
   status?: NativeTikTokStatePayload;
 }> {
   if (!isNativeAndroid()) {
+    tiktokEventAckBatcher.reset();
     return { success: true };
   }
 
@@ -877,6 +934,8 @@ export async function disconnectTikTokLiveNative(): Promise<{
     return await FloatingCompanion.disconnectTikTokLive();
   } catch {
     return { success: false };
+  } finally {
+    tiktokEventAckBatcher.reset();
   }
 }
 
@@ -1008,6 +1067,10 @@ export interface BackgroundRuntimeConfigResult {
 }
 
 export interface NativeCommandDispatchTelemetry {
+  /** Native hanya menerima event chat '!' (bukan bukti JS memproses). */
+  cmdReceivedNative: number;
+  /** Perintah masuk antrean batch native (belum tentu terkirim). */
+  cmdQueuedInNativeBatch: number;
   cmdDispatchedToJs: number;
   cmdBufferedNativeOnly: number;
   cmdDispatchFailed: number;
@@ -1100,6 +1163,8 @@ export async function getBackgroundRuntimeStats(): Promise<BackgroundRuntimeStat
           : 0,
       stats,
       commandDispatch: {
+        cmdReceivedNative: readFiniteCounter(stats, 'cmdReceivedNative'),
+        cmdQueuedInNativeBatch: readFiniteCounter(stats, 'cmdQueuedInNativeBatch'),
         cmdDispatchedToJs: readFiniteCounter(stats, 'cmdDispatchedToJs'),
         cmdBufferedNativeOnly: readFiniteCounter(stats, 'cmdBufferedNativeOnly'),
         cmdDispatchFailed: readFiniteCounter(stats, 'cmdDispatchFailed'),
@@ -1226,9 +1291,12 @@ export async function onTikTokLiveEvent(
         try {
           callback(rawEvent);
         } catch (err) {
+          // Callback gagal: JANGAN ACK. Native akan mengirim ulang setelah batas waktu.
           console.warn('Gagal memproses item dalam tiktokLiveEventBatch:', err);
         }
       }
+      // ACK BUKAN di sini: TikTokLiveConnector memutuskan ACK setelah pemrosesan/drain
+      // berhasil, lalu memanggil adapter.acknowledgeEvent (batcher di atas).
     });
   } catch (error: any) {
     console.warn('Gagal mendaftarkan listener tiktokLiveEventBatch:', error);
@@ -1268,6 +1336,9 @@ export const nativeCompanionBridge = {
   onTikTokLiveState,
   onTikTokLiveEventBatch,
   onTikTokLiveEvent,
+  acknowledgeNativeTikTokEvent,
+  resetNativeTikTokEventAcks,
+  flushTikTokEventAcks,
 };
 
 export default nativeCompanionBridge;

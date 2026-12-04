@@ -53,17 +53,39 @@ export function validateModeBRtmpConfig(
   const server = typeof rtmpServer === 'string' ? rtmpServer.trim().replace(/\/+$/, '') : '';
   const key = typeof streamKey === 'string' ? streamKey.trim() : '';
 
-  const isServerValid = /^rtmps?:\/\/\S+$/i.test(server);
+  let isServerValid = false;
   const hasStreamKey = key.length > 0;
 
   let serverError: string | undefined;
   let streamKeyError: string | undefined;
 
-  if (!isServerValid) {
+  if (!/^rtmps?:\/\/\S+$/i.test(server)) {
     serverError = 'Masukkan URL server RTMP atau RTMPS yang valid (contoh: rtmp://... atau rtmps://...).';
+  } else {
+    // Regex saja menerima host kosong/tidak masuk akal (mis. "rtmp://?") dan URL dengan
+    // kredensial, yang membuat RootEncoder gagal konek walau UI menyatakan valid.
+    try {
+      const parsed = new URL(server);
+      if (!parsed.hostname) {
+        serverError = 'URL server RTMP tidak memiliki host yang valid.';
+      } else if (parsed.username || parsed.password) {
+        serverError = 'URL server RTMP tidak boleh memuat username/password. Gunakan Stream Key.';
+      } else if (parsed.search || parsed.hash) {
+        serverError = 'URL server RTMP tidak boleh memuat query (?) atau fragmen (#).';
+      } else {
+        isServerValid = true;
+      }
+    } catch {
+      serverError = 'URL server RTMP tidak dapat dibaca.';
+    }
   }
+
   if (!hasStreamKey) {
     streamKeyError = 'Stream Key wajib diisi di Pengaturan sebelum memulai siaran Mode B.';
+  } else if (/[\s#?]/.test(key)) {
+    // Spasi/#/? memotong URL akhir, sehingga stream terkirim ke nama stream yang salah.
+    streamKeyError =
+      'Stream Key tidak boleh mengandung spasi, tanda # atau ? karena akan memotong URL RTMP.';
   }
 
   const summaryError = serverError && streamKeyError
@@ -71,10 +93,10 @@ export function validateModeBRtmpConfig(
     : serverError || streamKeyError;
 
   return {
-    valid: isServerValid && hasStreamKey,
+    valid: isServerValid && hasStreamKey && !streamKeyError,
     server,
     hasStreamKey,
-    rtmpUrl: isServerValid && hasStreamKey ? `${server}/${key}` : undefined,
+    rtmpUrl: isServerValid && hasStreamKey && !streamKeyError ? `${server}/${key}` : undefined,
     serverError,
     streamKeyError,
     summaryError,
