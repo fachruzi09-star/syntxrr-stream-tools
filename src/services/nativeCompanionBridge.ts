@@ -24,6 +24,7 @@ import {
   type BackgroundRuntimeConfigInput,
   type BackgroundRuntimeRules,
 } from './backgroundRuntimeConfig';
+import { createTikTokEventAckBatcher } from './tiktokEventAck';
 
 export interface OverlayPermissionResult {
   granted: boolean;
@@ -324,10 +325,56 @@ export interface FloatingCompanionPluginInterface {
     eventName: 'tiktokLiveEvent',
     listenerFunc: (data: NativeTikTokRawEventPayload) => void
   ): Promise<PluginListenerHandle>;
+  /**
+   * ACK eksplisit bahwa event batch sudah diterima dan masuk jalur pemrosesan
+   * TikTokLiveConnector. Native hanya boleh menutup utang efek setelah ACK ini.
+   */
+  ackTikTokEventBatch(options: {
+    sessionId: number;
+    sequences: number[];
+  }): Promise<{ accepted?: boolean; confirmed?: number; duplicates?: number; ignored?: number }>;
 }
 
 // Register the custom Capacitor native plugin
 const FloatingCompanion = registerPlugin<FloatingCompanionPluginInterface>('FloatingCompanion');
+
+/**
+ * Mengirim ACK event TikTok ke native. Kegagalan dikembalikan sebagai `sent: false` agar
+ * batcher bisa mencoba lagi (native akan mengirim ulang setelah batas waktu ACK).
+ */
+async function sendTikTokEventAck(sessionId: number, sequences: number[]): Promise<boolean> {
+  if (!isNativeAndroid() || sequences.length === 0) {
+    return false;
+  }
+  try {
+    const result = await FloatingCompanion.ackTikTokEventBatch({ sessionId, sequences });
+    return !!result && result.accepted !== false;
+  } catch (error: any) {
+    console.warn('Gagal mengirim ACK event TikTok ke native:', error);
+    return false;
+  }
+}
+
+/**
+ * Batcher ACK: satu panggilan native per sesi/window, duplikat ditekan, sesi lama
+ * diabaikan. ACK dikirim setelah event benar-benar masuk jalur pemrosesan connector.
+ */
+export const tiktokEventAckBatcher = createTikTokEventAckBatcher({
+  send: sendTikTokEventAck,
+});
+
+/**
+ * Dicatat oleh TikTokLiveConnector setelah event diterima jalur pemrosesan. Tidak
+ * di-ACK bila callback pemrosesan melempar, sehingga native tetap menganggapnya utang.
+ */
+export function acknowledgeNativeTikTokEvent(sessionId: number, sequence: number): void {
+  tiktokEventAckBatcher.record(sessionId, sequence);
+}
+
+/** Kirim ACK yang masih tertunda (dipakai saat shutdown/uji). */
+export async function flushTikTokEventAcks(): Promise<void> {
+  await tiktokEventAckBatcher.flush();
+}
 
 /**
  * Check if the current execution runtime is a native Android environment.
@@ -1225,6 +1272,10 @@ export async function onTikTokLiveEvent(
       if (!batch || typeof batch !== 'object' || Array.isArray(batch) || !Array.isArray(batch.events)) {
         return;
       }
+      const batchSessionId =
+        typeof batch.sessionId === 'number' && Number.isFinite(batch.sessionId) && batch.sessionId > 0
+          ? Math.trunc(batch.sessionId)
+          : 0;
       for (const rawEvent of batch.events) {
         if (!isValidNativeTikTokRawEvent(rawEvent)) {
           continue;
@@ -1232,7 +1283,20 @@ export async function onTikTokLiveEvent(
         try {
           callback(rawEvent);
         } catch (err) {
+          // Callback gagal: JANGAN ACK. Native akan mengirim ulang setelah batas waktu.
           console.warn('Gagal memproses item dalam tiktokLiveEventBatch:', err);
+          continue;
+        }
+        const eventSessionId =
+          typeof rawEvent.nativeSessionId === 'number' && Number.isFinite(rawEvent.nativeSessionId)
+            ? Math.trunc(rawEvent.nativeSessionId)
+            : batchSessionId;
+        const eventSequence =
+          typeof rawEvent.nativeSequence === 'number' && Number.isFinite(rawEvent.nativeSequence)
+            ? Math.trunc(rawEvent.nativeSequence)
+            : 0;
+        if (eventSessionId > 0 && eventSequence > 0) {
+          acknowledgeNativeTikTokEvent(eventSessionId, eventSequence);
         }
       }
     });
@@ -1274,6 +1338,8 @@ export const nativeCompanionBridge = {
   onTikTokLiveState,
   onTikTokLiveEventBatch,
   onTikTokLiveEvent,
+  acknowledgeNativeTikTokEvent,
+  flushTikTokEventAcks,
 };
 
 export default nativeCompanionBridge;

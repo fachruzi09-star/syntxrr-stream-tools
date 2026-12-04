@@ -32,6 +32,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 
 /**
  * FloatingCompanionPlugin
@@ -70,6 +71,10 @@ public class FloatingCompanionPlugin extends Plugin {
     private static final int MAX_JS_DELIVERY_RETRIES = 3;
     /** Field internal (tidak dibaca JS) untuk menghitung percobaan kirim ulang. */
     private static final String FIELD_JS_DELIVERY_RETRY = "nativeJsDeliveryRetry";
+    /** Jeda pemeriksaan ACK yang belum datang (harus lebih kecil dari batas retry). */
+    private static final long JS_ACK_SWEEP_INTERVAL_MS = 1200L;
+    /** Kapasitas event fallback yang ditahan sampai ACK/retry selesai. */
+    private static final int JS_ACK_RETENTION_CAPACITY = 128;
 
     private static final Object sSharedLock = new Object();
     private static final NativeTikTokEventBuffer sEventBuffer = new NativeTikTokEventBuffer();
@@ -557,8 +562,25 @@ public class FloatingCompanionPlugin extends Plugin {
         tryEmitToJs(event, data);
     }
 
+    /**
+     * Mengirim event ke JS dan melaporkan apakah pengiriman benar-benar mungkin.
+     *
+     * PENTING (Capacitor Android yang dipakai proyek): `Plugin.notifyListeners()` bertipe
+     * void. Bila tidak ada listener, ia hanya mencatat "No listeners found" lalu return
+     * tanpa melempar exception (lihat Plugin.java: eventListeners kosong -> return). Jadi
+     * emit tanpa exception BUKAN bukti JS menerima atau memproses event. Karena itu
+     * keberadaan listener diperiksa eksplisit lewat {@link Plugin#hasListeners(String)}.
+     *
+     * @return true hanya bila listener terdaftar dan notifikasi tidak melempar.
+     */
     private boolean tryEmitToJs(@NonNull String event, @NonNull JSObject data) {
         try {
+            if (!hasListeners(event)) {
+                android.util.Log.w("FloatingCompanion",
+                        "Tidak ada listener JS terdaftar untuk event " + event
+                                + "; event tidak dianggap terkirim.");
+                return false;
+            }
             notifyListeners(event, data);
             return true;
         } catch (Exception e) {
@@ -1326,6 +1348,30 @@ public class FloatingCompanionPlugin extends Plugin {
         }
     };
 
+    /**
+     * Event fallback yang sudah dikirim (atau dicoba kirim) ke WebView dan masih menunggu
+     * ACK eksplisit dari JS, key "sessionId:sequence". Disimpan agar bisa dikirim ulang
+     * dengan aman ketika listener belum siap, emit gagal, WebView terputus, atau ACK tidak
+     * datang. Bounded supaya tidak tumbuh tanpa batas.
+     */
+    private final java.util.LinkedHashMap<String, JSONObject> mJsAckRetention =
+            new java.util.LinkedHashMap<String, JSONObject>(32, 0.75f, false) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, JSONObject> eldest) {
+                    return size() > JS_ACK_RETENTION_CAPACITY;
+                }
+            };
+    private boolean mJsAckSweepScheduled = false;
+    private final Runnable mJsAckSweepRunnable = new Runnable() {
+        @Override
+        public void run() {
+            synchronized (mBatchLock) {
+                mJsAckSweepScheduled = false;
+            }
+            sweepJsAckRetention();
+        }
+    };
+
     private void enqueueTikTokEventForBatch(@NonNull JSONObject sequencedEvent) {
         final boolean shouldScheduleDelayed;
         final boolean shouldPostImmediate;
@@ -1544,7 +1590,7 @@ public class FloatingCompanionPlugin extends Plugin {
         return requeued;
     }
 
-    private static void recordDrainedCommandDispatchOutcome(
+    private void recordDrainedCommandDispatchOutcome(
             @NonNull List<JSONObject> drained,
             long fallbackSessionId,
             boolean executed,
@@ -1563,9 +1609,15 @@ public class FloatingCompanionPlugin extends Plugin {
             // pengiriman berikutnya men-dispatch ulang (tidak hilang) dan tetap tidak
             // menjalankan efek dua kali setelah WebView mengonfirmasi penerimaan.
             if (emitted) {
-                bridge.markDeliveredToJs(evt);
+                // Emit hanya membuktikan listener terdaftar dan notifikasi tidak melempar.
+                // Status TETAP JS_OWED sampai ACK eksplisit dari JS; event ditahan agar
+                // bisa diretry bila ACK tidak pernah datang.
+                if (bridge.markDispatchedAwaitingJsAck(evt, System.currentTimeMillis())) {
+                    retainJsAckEvent(evt);
+                }
             } else {
                 bridge.markJsDeliveryFailed(evt, fallbackFailureReason);
+                retainJsAckEvent(evt);
             }
             if (!isChatCommandEvent(evt)) {
                 continue;
@@ -1586,6 +1638,85 @@ public class FloatingCompanionPlugin extends Plugin {
         }
     }
 
+    private static String jsAckKey(long sessionId, long sequence) {
+        return sessionId + ":" + sequence;
+    }
+
+    /** Menahan event fallback sampai ACK diterima atau retry selesai. */
+    private void retainJsAckEvent(@NonNull JSONObject evt) {
+        long sequence = evt.optLong("nativeSequence", 0L);
+        if (sequence <= 0L) {
+            return;
+        }
+        long sessionId = evt.optLong("nativeSessionId", sEventBuffer.getCurrentSessionId());
+        synchronized (mBatchLock) {
+            mJsAckRetention.put(jsAckKey(sessionId, sequence), evt);
+            scheduleJsAckSweepLocked();
+        }
+    }
+
+    private void scheduleJsAckSweepLocked() {
+        if (mJsAckSweepScheduled) {
+            return;
+        }
+        mJsAckSweepScheduled = true;
+        mMainHandler.postDelayed(mJsAckSweepRunnable, JS_ACK_SWEEP_INTERVAL_MS);
+    }
+
+    private static boolean jsRetryExhausted(@NonNull JSONObject evt) {
+        return evt.optInt(FIELD_JS_DELIVERY_RETRY, 0) >= MAX_JS_DELIVERY_RETRIES;
+    }
+
+    /**
+     * Pemeriksaan berkala: ACK yang tidak datang dalam batas waktu, atau event yang gagal
+     * dikirim (listener belum ada / emit melempar / WebView terputus), dikembalikan ke
+     * antrean batch dengan percobaan terbatas. Event yang ACK-nya masih dalam batas waktu
+     * TIDAK diretry, sehingga TTS/SFX tidak berjalan dua kali.
+     */
+    private void sweepJsAckRetention() {
+        NativeLiveSideEffectBridge bridge = obtainLiveRuntime();
+        List<String> expiredKeys = bridge.expireJsAckTimeouts(System.currentTimeMillis());
+        List<JSONObject> retry = new ArrayList<>();
+        synchronized (mBatchLock) {
+            for (String key : expiredKeys) {
+                JSONObject evt = mJsAckRetention.remove(key);
+                if (evt != null) {
+                    retry.add(evt);
+                }
+            }
+            Iterator<Map.Entry<String, JSONObject>> iterator = mJsAckRetention.entrySet().iterator();
+            while (iterator.hasNext()) {
+                Map.Entry<String, JSONObject> entry = iterator.next();
+                JSONObject evt = entry.getValue();
+                if (jsRetryExhausted(evt)) {
+                    iterator.remove();
+                    continue;
+                }
+                boolean stillAwaitingAck = bridge.isJsAckPending(
+                        evt.optLong("nativeSessionId", 0L),
+                        evt.optLong("nativeSequence", 0L)
+                );
+                if (!stillAwaitingAck) {
+                    iterator.remove();
+                    retry.add(evt);
+                }
+            }
+            for (JSONObject evt : retry) {
+                bridge.markJsDeliveryFailed(evt, "js-ack-timeout");
+            }
+            if (!retry.isEmpty()) {
+                requeueUndeliveredFallbackLocked(retry);
+                if (!mBatchFlushScheduled) {
+                    mBatchFlushScheduled = true;
+                    mMainHandler.postDelayed(mFlushTikTokBatchRunnable, EVENT_BATCH_FLUSH_INTERVAL_MS);
+                }
+            }
+            if (!mJsAckRetention.isEmpty()) {
+                scheduleJsAckSweepLocked();
+            }
+        }
+    }
+
     private void clearPendingTikTokEventBatch() {
         List<JSONObject> clearedCommands = new ArrayList<>();
         synchronized (mBatchLock) {
@@ -1600,7 +1731,12 @@ public class FloatingCompanionPlugin extends Plugin {
             mCoalescedViewerCount = 0;
             mBatchFlushScheduled = false;
             mBatchImmediateFlushScheduled = false;
+            // Sesi/WebView berhenti: ACK tidak mungkin datang lagi untuk event tertahan.
+            // Event tetap JS_OWED di ledger native dan akan didorong ulang saat listener siap.
+            mJsAckRetention.clear();
+            mJsAckSweepScheduled = false;
         }
+        mMainHandler.removeCallbacks(mJsAckSweepRunnable);
         if (!clearedCommands.isEmpty()) {
             NativeLiveRuntime runtime = obtainLiveRuntime().getRuntime();
             long fallbackSession = sEventBuffer.getCurrentSessionId();
@@ -1613,6 +1749,52 @@ public class FloatingCompanionPlugin extends Plugin {
             }
         }
         mMainHandler.removeCallbacks(mFlushTikTokBatchRunnable);
+    }
+
+    /**
+     * ACK eksplisit dari JavaScript bahwa batch sudah diterima DAN sudah masuk jalur
+     * pemrosesan TikTokLiveConnector.
+     *
+     * Native hanya mengubah JS_OWED -> JS_OWNED untuk ACK yang cocok session+sequence.
+     * ACK duplikat idempoten: tidak menjalankan TTS/SFX lagi. ACK sesi lama diabaikan.
+     */
+    @PluginMethod
+    public void ackTikTokEventBatch(PluginCall call) {
+        long sessionId = readLongOption(call, "sessionId", 0L);
+        JSArray sequences = call.getArray("sequences");
+        boolean accepted = sessionId > 0L && sequences != null;
+        int confirmed = 0;
+        int duplicates = 0;
+        int ignored = 0;
+        if (accepted) {
+            NativeLiveSideEffectBridge bridge = obtainLiveRuntime();
+            int length = Math.min(sequences.length(), 256);
+            synchronized (mBatchLock) {
+                for (int index = 0; index < length; index += 1) {
+                    long sequence = sequences.optLong(index, 0L);
+                    if (sequence <= 0L) {
+                        ignored++;
+                        continue;
+                    }
+                    String key = jsAckKey(sessionId, sequence);
+                    if (bridge.confirmJsAck(sessionId, sequence)) {
+                        confirmed++;
+                        mJsAckRetention.remove(key);
+                    } else if (bridge.isJsOwned(sessionId, sequence)) {
+                        duplicates++;
+                        mJsAckRetention.remove(key);
+                    } else {
+                        ignored++;
+                    }
+                }
+            }
+        }
+        JSObject ret = new JSObject();
+        ret.put("accepted", accepted);
+        ret.put("confirmed", confirmed);
+        ret.put("duplicates", duplicates);
+        ret.put("ignored", ignored);
+        call.resolve(ret);
     }
 
     private static long readLongOption(@NonNull PluginCall call, @NonNull String key, long defaultValue) {

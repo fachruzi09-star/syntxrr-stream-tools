@@ -1,6 +1,8 @@
 package com.syntxrr.streamtools;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -25,7 +27,8 @@ import java.util.Map;
  *      * JS_OWED  : JS berutang efek, tetapi pengiriman ke WebView BELUM terbukti.
  *                   Event yang sama masih boleh dikirim ulang (tidak boleh hilang)
  *                   karena JS terbukti belum menerimanya.
- *      * JS_OWNED : JS sudah mengonfirmasi penerimaan ({@link #confirmJsDelivery}).
+ *      * JS_OWNED : JS sudah mengirim ACK eksplisit yang cocok session+sequence
+ *                   ({@link #confirmJsAck}). Hanya ACK ini yang boleh menutup utang.
  *                   Pengiriman ulang menjadi display-only sehingga TTS/SFX tidak
  *                   pernah dijalankan dua kali.
  *    Tanpa pemisahan ini, kegagalan emit ke WebView menghapus event secara diam-diam.
@@ -78,6 +81,15 @@ final class NativeLiveRuntime {
 
     /** Kapasitas ledger idempotensi (bounded, in-memory). */
     static final int LEDGER_CAPACITY = 1024;
+
+    /** Kapasitas antrean ACK yang menunggu konfirmasi JS (bounded). */
+    static final int JS_ACK_PENDING_CAPACITY = 512;
+
+    /**
+     * Batas waktu ACK eksplisit dari JS. Event yang sudah dikirim ke WebView tetapi belum
+     * di-ACK sampai batas ini tetap JS_OWED dan layak dikirim ulang (retry terbatas).
+     */
+    static final long JS_ACK_TIMEOUT_MS = 3000L;
 
     /** Hasil klasifikasi satu event. */
     static final class Decision {
@@ -179,8 +191,25 @@ final class NativeLiveRuntime {
     private long mReplayOnlyCount = 0L;
     private long mLiveJsCount = 0L;
     private long mSuppressedCount = 0L;
+    /**
+     * Event JS_OWED yang sudah dikirim ke WebView dan sedang menunggu ACK eksplisit.
+     * key "sessionId:sequence" -> waktu dispatch (ms). Bounded agar tidak tumbuh liar.
+     */
+    private final LinkedHashMap<String, Long> mJsAckPending =
+            new LinkedHashMap<String, Long>(64, 0.75f, false) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
+                    return size() > JS_ACK_PENDING_CAPACITY;
+                }
+            };
+
     private long mJsFallbackCount = 0L;
     private long mJsFallbackDeliveredCount = 0L;
+    private long mJsAckReceivedCount = 0L;
+    private long mJsAckDuplicateCount = 0L;
+    private long mJsAckTimeoutCount = 0L;
+    private long mJsAckStaleCount = 0L;
+    private long mJsAckIgnoredCount = 0L;
     private long mJsFallbackDeliveryFailedCount = 0L;
     private long mJsFallbackRetryCount = 0L;
     private long mStaleCount = 0L;
@@ -215,6 +244,7 @@ final class NativeLiveRuntime {
                 mSessionId = sessionId;
             }
             mClaimed.clear();
+            mJsAckPending.clear();
             mCatchUpPending = false;
             mBackgroundEpisode = false;
             mLastClassifiedSequence = 0L;
@@ -227,6 +257,11 @@ final class NativeLiveRuntime {
             mJsFallbackDeliveredCount = 0L;
             mJsFallbackDeliveryFailedCount = 0L;
             mJsFallbackRetryCount = 0L;
+            mJsAckReceivedCount = 0L;
+            mJsAckDuplicateCount = 0L;
+            mJsAckTimeoutCount = 0L;
+            mJsAckStaleCount = 0L;
+            mJsAckIgnoredCount = 0L;
             mStaleCount = 0L;
             mDuplicateCount = 0L;
             mCmdReceivedNativeCount = 0L;
@@ -383,10 +418,12 @@ final class NativeLiveRuntime {
                         "stale-session"
                 );
             } else if (sessionId > mSessionId) {
-                // Sesi LIVE baru: ledger lama tidak relevan.
+                // Sesi LIVE baru: ledger lama dan ACK yang masih menunggu tidak relevan.
+                // ACK dari sesi lama tidak boleh menutup utang sesi baru (lihat confirmJsAck).
                 mSessionGeneration++;
                 mSessionId = sessionId;
                 mClaimed.clear();
+                mJsAckPending.clear();
                 mCatchUpPending = false;
                 mLastClassifiedSequence = 0L;
             }
@@ -583,20 +620,106 @@ final class NativeLiveRuntime {
     }
 
     /**
-     * Konfirmasi bahwa event fallback benar-benar sudah diterima WebView.
-     * Setelah konfirmasi, event tidak pernah dikirim ulang untuk menjalankan TTS/SFX.
+     * Catat bahwa event fallback sudah DISERAHKAN ke WebView (listener JS ada dan emit
+     * tidak melempar) dan kini menunggu ACK eksplisit dari JavaScript.
      *
-     * @return true bila status berubah dari JS_OWED ke JS_OWNED.
+     * Status tetap JS_OWED: pengiriman bukan bukti pemrosesan. Hanya {@link #confirmJsAck}
+     * yang boleh menutup utang.
+     *
+     * @return true bila event memang berutang ke JS.
      */
-    boolean confirmJsDelivery(long sessionId, long sequence) {
+    boolean markJsAckPending(long sessionId, long sequence, long dispatchedAtMs) {
         synchronized (mLock) {
             String key = key(sessionId, sequence);
             if (mClaimed.get(key) != ClaimState.JS_OWED) {
                 return false;
             }
-            mClaimed.put(key, ClaimState.JS_OWNED);
-            mJsFallbackDeliveredCount++;
+            mJsAckPending.put(key, dispatchedAtMs);
             return true;
+        }
+    }
+
+    /** True bila event fallback sudah dikirim dan masih menunggu ACK JS. */
+    boolean isJsAckPending(long sessionId, long sequence) {
+        synchronized (mLock) {
+            return mJsAckPending.containsKey(key(sessionId, sequence));
+        }
+    }
+
+    /**
+     * ACK eksplisit dari JavaScript bahwa batch sudah diterima dan masuk jalur pemrosesan
+     * TikTok connector. Hanya ACK yang cocok session+sequence dan masih JS_OWED yang
+     * mengubah status menjadi JS_OWNED.
+     *
+     * Idempoten: ACK duplikat untuk event yang sudah JS_OWNED tidak mengubah apa pun dan
+     * tidak pernah memicu efek ulang. ACK dari sesi lama diabaikan.
+     *
+     * @return true bila ACK ini benar-benar menutup utang (pertama kali).
+     */
+    boolean confirmJsAck(long sessionId, long sequence) {
+        synchronized (mLock) {
+            if (sequence <= 0L) {
+                mJsAckIgnoredCount++;
+                return false;
+            }
+            if (mSessionId != 0L && sessionId < mSessionId) {
+                mJsAckStaleCount++;
+                return false;
+            }
+            if (sessionId > 0L && sessionId > mSessionId) {
+                // ACK untuk sesi yang belum diadopsi runtime: jangan mengubah ledger sesi lama.
+                mJsAckStaleCount++;
+                return false;
+            }
+            String key = key(sessionId, sequence);
+            ClaimState state = mClaimed.get(key);
+            if (state == ClaimState.JS_OWNED) {
+                mJsAckDuplicateCount++;
+                mJsAckPending.remove(key);
+                return false;
+            }
+            if (state != ClaimState.JS_OWED) {
+                // ACK untuk event yang bukan fallback JS (native-owned/replay/tidak dikenal).
+                mJsAckIgnoredCount++;
+                return false;
+            }
+            mClaimed.put(key, ClaimState.JS_OWNED);
+            mJsAckPending.remove(key);
+            mJsFallbackDeliveredCount++;
+            mJsAckReceivedCount++;
+            return true;
+        }
+    }
+
+    /** Alias lama: kini hanya jalur ACK eksplisit yang boleh menutup utang JS. */
+    boolean confirmJsDelivery(long sessionId, long sequence) {
+        return confirmJsAck(sessionId, sequence);
+    }
+
+    /**
+     * Kedaluwarsakan ACK yang tidak pernah datang. Event TETAP JS_OWED (tidak ditandai
+     * selesai) dan menjadi layak dikirim ulang.
+     *
+     * @return daftar key "sessionId:sequence" yang kedaluwarsa, urut waktu dispatch.
+     */
+    List<String> expireJsAckTimeouts(long nowMs, long timeoutMs) {
+        synchronized (mLock) {
+            List<String> expired = new ArrayList<>();
+            if (mJsAckPending.isEmpty()) {
+                return expired;
+            }
+            long safeTimeout = Math.max(1L, timeoutMs);
+            java.util.Iterator<Map.Entry<String, Long>> iterator = mJsAckPending.entrySet().iterator();
+            while (iterator.hasNext()) {
+                Map.Entry<String, Long> entry = iterator.next();
+                long dispatchedAt = entry.getValue() == null ? 0L : entry.getValue();
+                if (nowMs - dispatchedAt >= safeTimeout) {
+                    expired.add(entry.getKey());
+                    iterator.remove();
+                }
+            }
+            mJsAckTimeoutCount += expired.size();
+            return expired;
         }
     }
 
@@ -609,9 +732,12 @@ final class NativeLiveRuntime {
      */
     boolean recordJsDeliveryFailure(long sessionId, long sequence) {
         synchronized (mLock) {
-            if (mClaimed.get(key(sessionId, sequence)) != ClaimState.JS_OWED) {
+            String key = key(sessionId, sequence);
+            if (mClaimed.get(key) != ClaimState.JS_OWED) {
                 return false;
             }
+            // Pengiriman gagal: hapus penanda menunggu ACK sehingga event segera layak dikirim ulang.
+            mJsAckPending.remove(key);
             mJsFallbackDeliveryFailedCount++;
             return true;
         }
@@ -632,6 +758,36 @@ final class NativeLiveRuntime {
     long getJsFallbackRetryCount() {
         synchronized (mLock) {
             return mJsFallbackRetryCount;
+        }
+    }
+
+    long getJsAckReceivedCount() {
+        synchronized (mLock) {
+            return mJsAckReceivedCount;
+        }
+    }
+
+    long getJsAckDuplicateCount() {
+        synchronized (mLock) {
+            return mJsAckDuplicateCount;
+        }
+    }
+
+    long getJsAckTimeoutCount() {
+        synchronized (mLock) {
+            return mJsAckTimeoutCount;
+        }
+    }
+
+    long getJsAckStaleCount() {
+        synchronized (mLock) {
+            return mJsAckStaleCount;
+        }
+    }
+
+    long getJsAckPendingCount() {
+        synchronized (mLock) {
+            return mJsAckPending.size();
         }
     }
 
@@ -762,6 +918,12 @@ final class NativeLiveRuntime {
                     + ",\"jsFallbackDelivered\":" + mJsFallbackDeliveredCount
                     + ",\"jsFallbackDeliveryFailed\":" + mJsFallbackDeliveryFailedCount
                     + ",\"jsFallbackRetry\":" + mJsFallbackRetryCount
+                    + ",\"jsAckReceived\":" + mJsAckReceivedCount
+                    + ",\"jsAckDuplicate\":" + mJsAckDuplicateCount
+                    + ",\"jsAckTimeout\":" + mJsAckTimeoutCount
+                    + ",\"jsAckStale\":" + mJsAckStaleCount
+                    + ",\"jsAckIgnored\":" + mJsAckIgnoredCount
+                    + ",\"jsAckPending\":" + mJsAckPending.size()
                     + ",\"replayOnly\":" + mReplayOnlyCount
                     + ",\"liveJs\":" + mLiveJsCount
                     + ",\"duplicate\":" + mDuplicateCount

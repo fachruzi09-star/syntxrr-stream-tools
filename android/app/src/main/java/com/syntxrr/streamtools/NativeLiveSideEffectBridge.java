@@ -250,22 +250,55 @@ final class NativeLiveSideEffectBridge {
     }
 
     /**
-     * Menandai bahwa event berstempel "native_fallback_js" benar-benar sudah diterima
-     * WebView. Setelah ini runtime tidak akan pernah mengirim ulang event tersebut untuk
-     * menjalankan TTS/SFX (ledger menjadi JS_OWNED).
+     * Menandai bahwa event fallback sudah DISERAHKAN ke WebView (listener ada dan emit
+     * tidak melempar) dan kini menunggu ACK eksplisit dari JavaScript.
      *
-     * Event native-owned/replay diabaikan: hanya fallback JS yang punya utang efek.
+     * Penting: ini BUKAN konfirmasi. `notifyListeners()` Capacitor mengembalikan void dan
+     * hanya mencatat "No listeners found" di log bila tidak ada listener, sehingga emit
+     * yang tidak melempar sama sekali tidak membuktikan JS menerima/memproses event.
+     * Utang efek tetap JS_OWED sampai {@link #confirmJsAck} dipanggil dengan session dan
+     * sequence yang cocok.
      *
-     * @return true bila status fallback berubah menjadi sudah diterima.
+     * @return true bila event memang berutang ke JS dan kini menunggu ACK.
      */
-    boolean markDeliveredToJs(@Nullable JSONObject stampedEvent) {
+    boolean markDispatchedAwaitingJsAck(@Nullable JSONObject stampedEvent, long dispatchedAtMs) {
         if (!isJsFallbackEvent(stampedEvent)) {
             return false;
         }
-        return mRuntime.confirmJsDelivery(
+        return mRuntime.markJsAckPending(
                 stampedEvent.optLong("nativeSessionId", 0L),
-                stampedEvent.optLong("nativeSequence", 0L)
+                stampedEvent.optLong("nativeSequence", 0L),
+                dispatchedAtMs
         );
+    }
+
+    /**
+     * ACK eksplisit dari JavaScript. Hanya ACK dengan session+sequence yang cocok dan masih
+     * JS_OWED yang menutup utang efek. Idempoten untuk ACK duplikat.
+     */
+    boolean confirmJsAck(long sessionId, long sequence) {
+        return mRuntime.confirmJsAck(sessionId, sequence);
+    }
+
+    /** True bila ledger sudah menandai event ini milik JS (ACK sudah diterima). */
+    boolean isJsOwned(long sessionId, long sequence) {
+        return mRuntime.isJsOwned(sessionId, sequence);
+    }
+
+    /** True bila event fallback sudah dikirim dan masih menunggu ACK JS. */
+    boolean isJsAckPending(long sessionId, long sequence) {
+        return mRuntime.isJsAckPending(sessionId, sequence);
+    }
+
+    /**
+     * Kedaluwarsakan ACK yang tidak datang. Event tetap JS_OWED sehingga tidak pernah
+     * ditandai selesai secara palsu dan layak dikirim ulang.
+     *
+     * @return daftar key "sessionId:sequence" yang kedaluwarsa.
+     */
+    @NonNull
+    java.util.List<String> expireJsAckTimeouts(long nowMs) {
+        return mRuntime.expireJsAckTimeouts(nowMs, NativeLiveRuntime.JS_ACK_TIMEOUT_MS);
     }
 
     /**
@@ -598,6 +631,11 @@ final class NativeLiveSideEffectBridge {
                 + ",\"nativeSfxFailed\":" + mNativeSfxFailedCount
                 + ",\"nativeSuppressed\":" + mNativeSuppressedCount
                 + ",\"nativeFallback\":" + mNativeFallbackCount
+                + ",\"jsAckPending\":" + mRuntime.getJsAckPendingCount()
+                + ",\"jsAckReceived\":" + mRuntime.getJsAckReceivedCount()
+                + ",\"jsAckDuplicate\":" + mRuntime.getJsAckDuplicateCount()
+                + ",\"jsAckTimeout\":" + mRuntime.getJsAckTimeoutCount()
+                + ",\"jsAckStale\":" + mRuntime.getJsAckStaleCount()
                 + ",\"rulesEnabled\":" + getRules().enabled
                 + "}";
     }

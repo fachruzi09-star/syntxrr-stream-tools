@@ -21,6 +21,7 @@ import type {
 import { streamEventBus } from './eventBus';
 import { LiveEventOwnership, readNativeDeliveryStamp } from './liveEventOwnership';
 import {
+  acknowledgeNativeTikTokEvent,
   connectTikTokLiveNative,
   disconnectTikTokLiveNative,
   getTikTokLiveEventsSinceNative,
@@ -97,6 +98,11 @@ export interface TikTokTransportAdapter {
   }) => Promise<NativeTikTokReplaySnapshot | null>;
   onState: (cb: (payload: NativeTikTokStatePayload) => void) => Promise<PluginListenerHandle | null>;
   onEvent: (cb: (payload: NativeTikTokRawEventPayload) => void) => Promise<PluginListenerHandle | null>;
+  /**
+   * ACK eksplisit ke native bahwa event sudah masuk jalur pemrosesan connector.
+   * Opsional: adapter uji/desktop tidak wajib memilikinya.
+   */
+  acknowledgeEvent?: (sessionId: number, sequence: number) => void;
 }
 
 const DEFAULT_NATIVE_ADAPTER: TikTokTransportAdapter = {
@@ -107,6 +113,7 @@ const DEFAULT_NATIVE_ADAPTER: TikTokTransportAdapter = {
   getEventsSince: getTikTokLiveEventsSinceNative,
   onState: onTikTokLiveState,
   onEvent: onTikTokLiveEvent,
+  acknowledgeEvent: acknowledgeNativeTikTokEvent,
 };
 
 function sanitizeUsernameInput(raw: string): string {
@@ -996,6 +1003,26 @@ export class TikTokLiveConnector {
   }
 
   private handleIncomingRawEvent(raw: NativeTikTokRawEventPayload): void {
+    this.processIncomingRawEvent(raw);
+    // ACK eksplisit: event sudah diterima dan masuk jalur pemrosesan connector.
+    // Bila proses di atas melempar, ACK tidak dikirim sehingga native tetap menganggapnya
+    // utang dan akan mengirim ulang (retry terbatas) alih-alih menandainya selesai.
+    this.acknowledgeRawEventToNative(raw);
+  }
+
+  private acknowledgeRawEventToNative(raw: NativeTikTokRawEventPayload): void {
+    const seqMeta = getSequencedMeta(raw);
+    if (!seqMeta) {
+      return;
+    }
+    try {
+      this.adapter.acknowledgeEvent?.(seqMeta.sessionId, seqMeta.sequence);
+    } catch {
+      // Gagal mengirim ACK: native akan mengirim ulang setelah batas waktu ACK.
+    }
+  }
+
+  private processIncomingRawEvent(raw: NativeTikTokRawEventPayload): void {
     this.noteJsCommandReceipt(raw);
     const seqMeta = getSequencedMeta(raw);
 

@@ -34,6 +34,7 @@ public final class NativeLiveRuntimeSelfTest {
         runJsFallbackStopsAfterConfirmedDelivery();
         runSessionChangeDuringPendingExecutionIsDisplayOnly();
         runCommandDispatchTelemetryTests();
+        runJsAckContractTests();
         System.out.println("ALL_NATIVE_LIVE_RUNTIME_TESTS_PASSED assertions=" + sAssertions);
     }
 
@@ -538,6 +539,129 @@ public final class NativeLiveRuntimeSelfTest {
                         && runtime.getCmdQueuedInNativeBatchCount() == 0L
                         && "none".equals(runtime.getLastCmdDispatchStage()),
                 "cmd dispatch: new session resets command dispatch telemetry");
+    }
+
+    /**
+     * Kontrak ACK eksplisit: emit ke WebView BUKAN konfirmasi. Utang efek hanya ditutup
+     * oleh ACK yang cocok session+sequence, duplikat ACK idempoten, ACK yang tidak datang
+     * kedaluwarsa, dan pergantian sesi tidak boleh memakai ACK sesi lama.
+     */
+    private static void runJsAckContractTests() {
+        // 1) Listener tidak tersedia / emit gagal: event TETAP berutang dan bisa dikirim ulang.
+        NativeLiveRuntime runtime = new NativeLiveRuntime();
+        runtime.beginSession(7L);
+        runtime.setInteractive(false);
+        NativeLiveRuntime.Decision claimed = runtime.classifyLive(7L, 90L);
+        runtime.resolveExecution(claimed, NativeLiveRuntime.ExecutionOutcome.NO_EXECUTOR, "executor-unavailable");
+        check(runtime.isJsOwed(7L, 90L), "ack: fallback starts as JS_OWED");
+        check(runtime.recordJsDeliveryFailure(7L, 90L),
+                "ack: listener unavailable is recorded as delivery failure");
+        check(runtime.isJsOwed(7L, 90L) && !runtime.isJsOwned(7L, 90L),
+                "ack: failed dispatch never marks the event finished");
+        NativeLiveRuntime.Decision retryAfterFailure = runtime.classifyLive(7L, 90L);
+        check(retryAfterFailure.sideEffectsAllowedInJs,
+                "ack: failed dispatch stays eligible for a safe JS retry");
+        check(runtime.getJsFallbackDeliveryFailedCount() == 1L,
+                "ack: delivery failure counter incremented");
+
+        // 2) ACK terlambat: pengiriman sukses belum menutup utang; waktu belum habis.
+        check(runtime.markJsAckPending(7L, 90L, 1_000L), "ack: dispatch marks pending ACK");
+        check(runtime.isJsAckPending(7L, 90L), "ack: pending ACK observable");
+        check(runtime.isJsOwed(7L, 90L) && !runtime.isJsOwned(7L, 90L),
+                "ack: successful emit is not treated as confirmation");
+        check(runtime.expireJsAckTimeouts(2_000L, NativeLiveRuntime.JS_ACK_TIMEOUT_MS).isEmpty(),
+                "ack: pending ACK within the timeout is not expired");
+        check(runtime.getJsAckPendingCount() == 1L, "ack: pending ACK retained before timeout");
+
+        // 3) ACK berhasil: hanya ACK eksplisit yang mengubah JS_OWED -> JS_OWNED.
+        check(runtime.confirmJsAck(7L, 90L), "ack: explicit ACK confirms delivery");
+        check(runtime.isJsOwned(7L, 90L) && !runtime.isJsOwed(7L, 90L),
+                "ack: ACK clears the JS obligation");
+        check(runtime.getJsAckReceivedCount() == 1L, "ack: ACK counter incremented");
+        check(runtime.getJsAckPendingCount() == 0L, "ack: ACK clears pending state");
+        NativeLiveRuntime.Decision redelivery = runtime.classifyLive(7L, 90L);
+        check(redelivery.mode == NativeLiveRuntime.DeliveryMode.REPLAY_ONLY,
+                "ack: confirmed event is display-only on redelivery");
+        check(!redelivery.sideEffectsAllowedInJs,
+                "ack: confirmed event never repeats TTS/SFX");
+
+        // 4) ACK duplikat idempoten: tidak mengubah state dan tidak memicu efek ulang.
+        check(!runtime.confirmJsAck(7L, 90L), "ack: duplicate ACK is not counted twice");
+        check(runtime.getJsAckDuplicateCount() == 1L, "ack: duplicate ACK counted as duplicate");
+        check(runtime.getJsAckReceivedCount() == 1L, "ack: received counter unchanged by duplicate");
+        check(runtime.isJsOwned(7L, 90L), "ack: duplicate ACK keeps JS_OWNED");
+        NativeLiveRuntime.Decision afterDuplicate = runtime.classifyLive(7L, 90L);
+        check(!afterDuplicate.sideEffectsAllowedInJs,
+                "ack: duplicate ACK cannot trigger a second effect");
+
+        // 5) Callback gagal setelah dispatch: pending ACK dicabut, event tetap berutang.
+        runtime.setInteractive(false);
+        NativeLiveRuntime.Decision claimedCallback = runtime.classifyLive(7L, 91L);
+        runtime.resolveExecution(claimedCallback, NativeLiveRuntime.ExecutionOutcome.NO_EXECUTOR, "executor-unavailable");
+        check(runtime.markJsAckPending(7L, 91L, 5_000L), "ack: callback failure starts from pending ACK");
+        check(runtime.recordJsDeliveryFailure(7L, 91L),
+                "ack: callback failure is recorded as delivery failure");
+        check(!runtime.isJsAckPending(7L, 91L),
+                "ack: callback failure clears pending ACK so retry is immediate");
+        check(runtime.isJsOwed(7L, 91L) && !runtime.isJsOwned(7L, 91L),
+                "ack: callback failure never marks the event finished");
+        check(runtime.confirmJsAck(7L, 91L), "ack: late ACK after failure still confirms the event");
+        check(runtime.getJsAckReceivedCount() == 2L, "ack: late ACK counted exactly once");
+
+        // 6) Retry: ACK tidak datang -> kedaluwarsa, tetap JS_OWED, layak dikirim ulang.
+        runtime.setInteractive(false);
+        NativeLiveRuntime.Decision claimedRetry = runtime.classifyLive(7L, 92L);
+        runtime.resolveExecution(claimedRetry, NativeLiveRuntime.ExecutionOutcome.NO_EXECUTOR, "executor-unavailable");
+        check(runtime.markJsAckPending(7L, 92L, 10_000L), "ack: retry scenario marks pending ACK");
+        java.util.List<String> expired = runtime.expireJsAckTimeouts(
+                10_000L + NativeLiveRuntime.JS_ACK_TIMEOUT_MS,
+                NativeLiveRuntime.JS_ACK_TIMEOUT_MS
+        );
+        check(expired.size() == 1 && "7:92".equals(expired.get(0)),
+                "ack: missing ACK expires with matching session:sequence key");
+        check(runtime.getJsAckTimeoutCount() == 1L, "ack: timeout counter incremented");
+        check(runtime.isJsOwed(7L, 92L) && !runtime.isJsOwned(7L, 92L),
+                "ack: timed-out ACK never marks the event finished");
+        check(runtime.recordJsDeliveryFailure(7L, 92L), "ack: retry records a fresh delivery failure");
+        long retriesBeforeRedelivery = runtime.getJsFallbackRetryCount();
+        NativeLiveRuntime.Decision retryRedelivery = runtime.classifyLive(7L, 92L);
+        check(retryRedelivery.sideEffectsAllowedInJs,
+                "ack: timed-out event is redelivered for a bounded retry");
+        check(runtime.getJsFallbackRetryCount() == retriesBeforeRedelivery + 1L,
+                "ack: redelivery counted as retry");
+
+        // 7) Pergantian sesi: ACK sesi lama tidak boleh menutup utang sesi baru.
+        runtime.setInteractive(false);
+        NativeLiveRuntime.Decision claimedOld = runtime.classifyLive(7L, 93L);
+        runtime.resolveExecution(claimedOld, NativeLiveRuntime.ExecutionOutcome.NO_EXECUTOR, "executor-unavailable");
+        check(runtime.markJsAckPending(7L, 93L, 20_000L), "ack: old session marks pending ACK");
+        runtime.beginSession(8L);
+        check(runtime.getJsAckPendingCount() == 0L, "ack: session change clears pending ACK");
+        check(!runtime.confirmJsAck(7L, 93L), "ack: ACK from replaced session is rejected");
+        check(runtime.getJsAckStaleCount() == 1L, "ack: stale ACK counter incremented");
+        runtime.setInteractive(false);
+        NativeLiveRuntime.Decision claimedNew = runtime.classifyLive(8L, 1L);
+        runtime.resolveExecution(claimedNew, NativeLiveRuntime.ExecutionOutcome.NO_EXECUTOR, "executor-unavailable");
+        check(runtime.markJsAckPending(8L, 1L, 21_000L), "ack: new session marks its own pending ACK");
+        check(!runtime.confirmJsAck(7L, 1L), "ack: stale session cannot confirm a new session sequence");
+        check(runtime.confirmJsAck(8L, 1L), "ack: new session ACK confirms its own event");
+        check(runtime.getJsAckPendingCount() == 0L, "ack: new session pending ACK cleared");
+
+        // ACK untuk event yang bukan fallback JS tidak boleh mengubah ownership native.
+        check(!runtime.confirmJsAck(8L, 999L), "ack: unknown sequence ACK is ignored");
+        check(runtime.getJsAckReceivedCount() == 1L,
+                "ack: ignored ACK does not increment received counter");
+        // beginSession(8) mereset telemetri ACK; hanya ACK sesi baru yang dihitung.
+        check(runtime.getJsAckDuplicateCount() == 0L && runtime.getJsAckTimeoutCount() == 0L,
+                "ack: new session resets ACK telemetry");
+        check(runtime.getJsAckStaleCount() == 2L, "ack: stale ACK counter survives session change");
+        String stats = runtime.statsJson();
+        check(stats.contains("\"jsAckReceived\":1")
+                        && stats.contains("\"jsAckDuplicate\":0")
+                        && stats.contains("\"jsAckTimeout\":0")
+                        && stats.contains("\"jsAckStale\":2")
+                        && stats.contains("\"jsAckPending\":0"),
+                "ack: statsJson reports honest ACK telemetry");
     }
 
     private static void check(boolean condition, String message) {
