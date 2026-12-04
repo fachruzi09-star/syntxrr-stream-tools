@@ -32,7 +32,6 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Map;
 
 /**
  * FloatingCompanionPlugin
@@ -74,7 +73,8 @@ public class FloatingCompanionPlugin extends Plugin {
     /** Jeda pemeriksaan ACK yang belum datang (harus lebih kecil dari batas retry). */
     private static final long JS_ACK_SWEEP_INTERVAL_MS = 1200L;
     /** Kapasitas event fallback yang ditahan sampai ACK/retry selesai. */
-    private static final int JS_ACK_RETENTION_CAPACITY = 128;
+    /** Kapasitas aktif retensi ACK; harus >= kapasitas antrean batch. */
+    private static final int JS_ACK_RETENTION_CAPACITY = 512;
 
     private static final Object sSharedLock = new Object();
     private static final NativeTikTokEventBuffer sEventBuffer = new NativeTikTokEventBuffer();
@@ -324,6 +324,8 @@ public class FloatingCompanionPlugin extends Plugin {
         if (activePlugin != null) {
             activePlugin.clearPendingTikTokEventBatch();
         }
+        // Service benar-benar berhenti = sesi final: retensi ACK boleh dilepas.
+        clearJsAckRetentionForSessionEnd();
         sEventBuffer.beginSession();
         // Koneksi benar-benar berakhir: ini titik eksplisit untuk memulai sesi runtime baru.
         NativeLiveSideEffectBridge sharedRuntime = sSharedLiveRuntime;
@@ -1350,17 +1352,15 @@ public class FloatingCompanionPlugin extends Plugin {
 
     /**
      * Event fallback yang sudah dikirim (atau dicoba kirim) ke WebView dan masih menunggu
-     * ACK eksplisit dari JS, key "sessionId:sequence". Disimpan agar bisa dikirim ulang
-     * dengan aman ketika listener belum siap, emit gagal, WebView terputus, atau ACK tidak
-     * datang. Bounded supaya tidak tumbuh tanpa batas.
+     * ACK eksplisit dari JS.
+     *
+     * Static agar payload TIDAK hilang ketika WebView/plugin dibuat ulang selama sesi LIVE
+     * native masih berlangsung. Hanya sesi yang benar-benar berakhir (disconnect / service
+     * dihentikan / sesi baru) yang membersihkannya lewat clearJsAckRetentionForSessionEnd().
+     * Tidak ada eviction diam-diam: kapasitas penuh -> backlog yang tetap dipertahankan.
      */
-    private final java.util.LinkedHashMap<String, JSONObject> mJsAckRetention =
-            new java.util.LinkedHashMap<String, JSONObject>(32, 0.75f, false) {
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<String, JSONObject> eldest) {
-                    return size() > JS_ACK_RETENTION_CAPACITY;
-                }
-            };
+    private static final JsAckRetention sJsAckRetention = new JsAckRetention(JS_ACK_RETENTION_CAPACITY);
+    private static final Object sJsAckRetentionLock = new Object();
     private boolean mJsAckSweepScheduled = false;
     private final Runnable mJsAckSweepRunnable = new Runnable() {
         @Override
@@ -1642,17 +1642,64 @@ public class FloatingCompanionPlugin extends Plugin {
         return sessionId + ":" + sequence;
     }
 
-    /** Menahan event fallback sampai ACK diterima atau retry selesai. */
+    /** Menahan event fallback sampai ACK diterima atau retry selesai (tidak pernah dibuang). */
     private void retainJsAckEvent(@NonNull JSONObject evt) {
         long sequence = evt.optLong("nativeSequence", 0L);
         if (sequence <= 0L) {
             return;
         }
         long sessionId = evt.optLong("nativeSessionId", sEventBuffer.getCurrentSessionId());
+        // Event yang sudah JS_OWNED tidak perlu ditahan; hanya utang JS yang diretensi.
+        if (!obtainLiveRuntime().getRuntime().isJsOwed(sessionId, sequence)) {
+            return;
+        }
+        boolean overflowed;
+        synchronized (sJsAckRetentionLock) {
+            overflowed = sJsAckRetention.retain(jsAckKey(sessionId, sequence), evt);
+        }
+        if (overflowed) {
+            android.util.Log.w("FloatingCompanion",
+                    "Retensi ACK penuh; event " + jsAckKey(sessionId, sequence)
+                            + " dipindah ke backlog (tidak dibuang).");
+        }
         synchronized (mBatchLock) {
-            mJsAckRetention.put(jsAckKey(sessionId, sequence), evt);
             scheduleJsAckSweepLocked();
         }
+    }
+
+    /** Menghentikan retensi hanya saat sesi LIVE benar-benar final. */
+    private static void clearJsAckRetentionForSessionEnd() {
+        synchronized (sJsAckRetentionLock) {
+            sJsAckRetention.clear();
+        }
+    }
+
+    /**
+     * Kembalikan satu event fallback ke antrean batch retry bila ada ruang.
+     * Mengembalikan false = antrean penuh; payload TETAP di retensi (backpressure).
+     *
+     * Dipanggil hanya saat memegang mBatchLock.
+     */
+    private boolean requeueFallbackForRetryLocked(@NonNull JSONObject evt) {
+        NativeLiveRuntime runtime = obtainLiveRuntime().getRuntime();
+        long sessionId = evt.optLong("nativeSessionId", sEventBuffer.getCurrentSessionId());
+        long sequence = evt.optLong("nativeSequence", 0L);
+        if (!runtime.isJsOwed(sessionId, sequence)) {
+            return true;
+        }
+        int attempts = evt.optInt(FIELD_JS_DELIVERY_RETRY, 0);
+        if (attempts >= MAX_JS_DELIVERY_RETRIES) {
+            return true;
+        }
+        if (mPendingEventQueue.size() >= EVENT_BATCH_PENDING_CAPACITY) {
+            return false;
+        }
+        try {
+            evt.put(FIELD_JS_DELIVERY_RETRY, attempts + 1);
+        } catch (JSONException ignored) {
+        }
+        mPendingEventQueue.addLast(evt);
+        return true;
     }
 
     private void scheduleJsAckSweepLocked() {
@@ -1675,43 +1722,63 @@ public class FloatingCompanionPlugin extends Plugin {
      */
     private void sweepJsAckRetention() {
         NativeLiveSideEffectBridge bridge = obtainLiveRuntime();
-        List<String> expiredKeys = bridge.expireJsAckTimeouts(System.currentTimeMillis());
-        List<JSONObject> retry = new ArrayList<>();
-        synchronized (mBatchLock) {
-            for (String key : expiredKeys) {
-                JSONObject evt = mJsAckRetention.remove(key);
-                if (evt != null) {
-                    retry.add(evt);
-                }
-            }
-            Iterator<Map.Entry<String, JSONObject>> iterator = mJsAckRetention.entrySet().iterator();
-            while (iterator.hasNext()) {
-                Map.Entry<String, JSONObject> entry = iterator.next();
-                JSONObject evt = entry.getValue();
-                if (jsRetryExhausted(evt)) {
-                    iterator.remove();
+        long now = System.currentTimeMillis();
+        List<String> candidates = new ArrayList<>(bridge.expireJsAckTimeouts(now));
+        synchronized (sJsAckRetentionLock) {
+            for (String key : sJsAckRetention.keys()) {
+                JSONObject evt = sJsAckRetention.peek(key);
+                if (evt == null) {
                     continue;
                 }
+                // Event yang masih menunggu ACK dalam batas waktu tidak boleh diretry
+                // (mencegah TTS/SFX ganda). Event yang dispatch-nya gagal/terputus diretry.
                 boolean stillAwaitingAck = bridge.isJsAckPending(
                         evt.optLong("nativeSessionId", 0L),
                         evt.optLong("nativeSequence", 0L)
                 );
-                if (!stillAwaitingAck) {
-                    iterator.remove();
-                    retry.add(evt);
+                if (!stillAwaitingAck && !candidates.contains(key)) {
+                    candidates.add(key);
                 }
             }
-            for (JSONObject evt : retry) {
+        }
+
+        synchronized (mBatchLock) {
+            boolean requeuedAny = false;
+            for (String key : candidates) {
+                JSONObject evt;
+                synchronized (sJsAckRetentionLock) {
+                    evt = sJsAckRetention.peek(key);
+                }
+                if (evt == null) {
+                    continue;
+                }
                 bridge.markJsDeliveryFailed(evt, "js-ack-timeout");
-            }
-            if (!retry.isEmpty()) {
-                requeueUndeliveredFallbackLocked(retry);
-                if (!mBatchFlushScheduled) {
-                    mBatchFlushScheduled = true;
-                    mMainHandler.postDelayed(mFlushTikTokBatchRunnable, EVENT_BATCH_FLUSH_INTERVAL_MS);
+                if (jsRetryExhausted(evt)) {
+                    // Keputusan eksplisit: batas retry tercapai; log agar tidak diam-diam.
+                    android.util.Log.w("FloatingCompanion",
+                            "Batas retry ACK tercapai untuk event " + key + "; dilepas dari retensi.");
+                    synchronized (sJsAckRetentionLock) {
+                        sJsAckRetention.remove(key);
+                    }
+                    continue;
                 }
+                if (requeueFallbackForRetryLocked(evt)) {
+                    synchronized (sJsAckRetentionLock) {
+                        sJsAckRetention.remove(key);
+                    }
+                    requeuedAny = true;
+                }
+                // Antrean retry penuh: payload TETAP di retensi, sweep berikutnya mencoba lagi.
             }
-            if (!mJsAckRetention.isEmpty()) {
+            if (requeuedAny && !mBatchFlushScheduled) {
+                mBatchFlushScheduled = true;
+                mMainHandler.postDelayed(mFlushTikTokBatchRunnable, EVENT_BATCH_FLUSH_INTERVAL_MS);
+            }
+            boolean hasRetained;
+            synchronized (sJsAckRetentionLock) {
+                hasRetained = sJsAckRetention.totalCount() > 0;
+            }
+            if (hasRetained) {
                 scheduleJsAckSweepLocked();
             }
         }
@@ -1731,11 +1798,11 @@ public class FloatingCompanionPlugin extends Plugin {
             mCoalescedViewerCount = 0;
             mBatchFlushScheduled = false;
             mBatchImmediateFlushScheduled = false;
-            // Sesi/WebView berhenti: ACK tidak mungkin datang lagi untuk event tertahan.
-            // Event tetap JS_OWED di ledger native dan akan didorong ulang saat listener siap.
-            mJsAckRetention.clear();
             mJsAckSweepScheduled = false;
         }
+        // Retensi ACK SENGAJA tidak dibersihkan di sini: pembersihan antrean batch bisa
+        // terjadi karena WebView/plugin dibuat ulang saat sesi LIVE masih berjalan. Payload
+        // owed dibersihkan hanya lewat clearJsAckRetentionForSessionEnd().
         mMainHandler.removeCallbacks(mJsAckSweepRunnable);
         if (!clearedCommands.isEmpty()) {
             NativeLiveRuntime runtime = obtainLiveRuntime().getRuntime();
@@ -1779,10 +1846,15 @@ public class FloatingCompanionPlugin extends Plugin {
                     String key = jsAckKey(sessionId, sequence);
                     if (bridge.confirmJsAck(sessionId, sequence)) {
                         confirmed++;
-                        mJsAckRetention.remove(key);
+                        synchronized (sJsAckRetentionLock) {
+                            sJsAckRetention.remove(key);
+                        }
                     } else if (bridge.isJsOwned(sessionId, sequence)) {
+                        // ACK duplikat: idempoten, tidak memicu efek ulang.
                         duplicates++;
-                        mJsAckRetention.remove(key);
+                        synchronized (sJsAckRetentionLock) {
+                            sJsAckRetention.remove(key);
+                        }
                     } else {
                         ignored++;
                     }
@@ -1833,6 +1905,17 @@ public class FloatingCompanionPlugin extends Plugin {
         } else {
             hud.updateNativeTikTokState(connector.getStateSnapshot());
         }
+        // Pemulihan setelah WebView/plugin dibuat ulang: event owed yang masih di retensi
+        // static dijadwalkan ulang begitu listener native kembali terpasang.
+        synchronized (mBatchLock) {
+            boolean hasRetained;
+            synchronized (sJsAckRetentionLock) {
+                hasRetained = sJsAckRetention.totalCount() > 0;
+            }
+            if (hasRetained) {
+                scheduleJsAckSweepLocked();
+            }
+        }
     }
 
     @NonNull
@@ -1876,6 +1959,7 @@ public class FloatingCompanionPlugin extends Plugin {
                 bgTts.stop();
             }
             clearPendingTikTokEventBatch();
+            clearJsAckRetentionForSessionEnd();
             sEventBuffer.beginSession();
             // Koneksi LIVE baru: sesi runtime dimulai eksplisit SEBELUM connector.connect()
             // agar event pertama sesi baru tidak memakai generation lama atau terhapus.
@@ -1908,6 +1992,7 @@ public class FloatingCompanionPlugin extends Plugin {
             sTikTokListenerAttached = false;
         }
         clearPendingTikTokEventBatch();
+        clearJsAckRetentionForSessionEnd();
         sEventBuffer.beginSession();
         // Disconnect menutup sesi runtime: generation naik dan ledger dedup dibersihkan.
         obtainLiveRuntime().beginSession(sEventBuffer.getCurrentSessionId());

@@ -502,6 +502,8 @@ export interface TikTokCommandPipelineTrace {
 }
 
 const MAX_PENDING_SEQUENCED_EVENTS = 256;
+/** Batas memori jejak ACK logis (bukan bukti pemrosesan, hanya penekan ACK ganda). */
+const MAX_ACKNOWLEDGED_SEQUENCES = 2048;
 const MAX_REPLAY_PAGE_LIMIT = 256;
 const MAX_REPLAY_PAGES = 16;
 const MAX_RECENT_SEQUENCE_CACHE = 512;
@@ -601,6 +603,8 @@ export class TikTokLiveConnector {
   private drainPromise: Promise<void> | null = null;
   private pendingSequencedEvents: SequencedRawEvent[] = [];
   private pendingLegacyEvents: NativeTikTokRawEventPayload[] = [];
+  /** session:sequence yang sudah di-ACK secara logis (idempoten, bounded). */
+  private acknowledgedSequences = new Set<string>();
   private readonly recentSequenceCache = new BoundedEventDeduplicator(MAX_RECENT_SEQUENCE_CACHE);
   private readonly supersededSessionIds = new BoundedEventDeduplicator(MAX_SUPERSEDED_SESSIONS);
   private replayDiagnostics = {
@@ -999,24 +1003,47 @@ export class TikTokLiveConnector {
     this.lastProcessedSequence = 0;
     this.pendingSequencedEvents = [];
     this.recentSequenceCache.clear();
+    this.acknowledgedSequences.clear();
     this.replayNormalizer.reset();
   }
 
   private handleIncomingRawEvent(raw: NativeTikTokRawEventPayload): void {
+    // Connector adalah SATU-SATUNYA pemilik keputusan ACK. ACK tidak dikirim di sini:
+    // hanya setelah tryProcessLiveRawEvent()/drain benar-benar berhasil (atau duplikat
+    // yang terbukti sudah diproses).
     this.processIncomingRawEvent(raw);
-    // ACK eksplisit: event sudah diterima dan masuk jalur pemrosesan connector.
-    // Bila proses di atas melempar, ACK tidak dikirim sehingga native tetap menganggapnya
-    // utang dan akan mengirim ulang (retry terbatas) alih-alih menandainya selesai.
-    this.acknowledgeRawEventToNative(raw);
   }
 
-  private acknowledgeRawEventToNative(raw: NativeTikTokRawEventPayload): void {
-    const seqMeta = getSequencedMeta(raw);
-    if (!seqMeta) {
+  /**
+   * ACK logis tepat satu kali per session+sequence yang berhasil diproses.
+   *
+   * Tidak dipanggil untuk payload invalid, event yang masih menunggu drain, event yang
+   * terbuang karena antrean penuh, replay display-only, atau event sesi yang sudah
+   * digantikan. Bila pengiriman ACK gagal, native akan mengirim ulang setelah batas waktu.
+   */
+  private acknowledgeProcessedEvent(sessionId: number, sequence: number): void {
+    if (
+      typeof sessionId !== 'number' ||
+      !Number.isFinite(sessionId) ||
+      sessionId <= 0 ||
+      typeof sequence !== 'number' ||
+      !Number.isFinite(sequence) ||
+      sequence <= 0
+    ) {
       return;
     }
+    const key = `${sessionId}:${sequence}`;
+    if (this.acknowledgedSequences.has(key)) {
+      return;
+    }
+    this.acknowledgedSequences.add(key);
+    while (this.acknowledgedSequences.size > MAX_ACKNOWLEDGED_SEQUENCES) {
+      const oldest = this.acknowledgedSequences.values().next();
+      if (oldest.done) break;
+      this.acknowledgedSequences.delete(oldest.value);
+    }
     try {
-      this.adapter.acknowledgeEvent?.(seqMeta.sessionId, seqMeta.sequence);
+      this.adapter.acknowledgeEvent?.(sessionId, sequence);
     } catch {
       // Gagal mengirim ACK: native akan mengirim ulang setelah batas waktu ACK.
     }
@@ -1081,6 +1108,9 @@ export class TikTokLiveConnector {
         sfxAllowed: false,
         staleIpcBacklog: false,
       });
+      // Duplikat hanya di-ACK karena sequence ini TERBUKTI sudah diproses sebelumnya
+      // (cursor lastProcessedSequence atau cache recent). ACK idempoten di native.
+      this.acknowledgeProcessedEvent(seqMeta.sessionId, seqMeta.sequence);
       return;
     }
 
@@ -1092,6 +1122,7 @@ export class TikTokLiveConnector {
           if (this.tryProcessLiveRawEvent(raw)) {
             this.lastProcessedSequence = seqMeta.sequence;
             this.recentSequenceCache.markAndCheckDuplicate(`${seqMeta.sessionId}:${seqMeta.sequence}`);
+            this.acknowledgeProcessedEvent(seqMeta.sessionId, seqMeta.sequence);
           }
           return;
         }
@@ -1099,6 +1130,7 @@ export class TikTokLiveConnector {
         if (this.tryProcessLiveRawEvent(raw)) {
           this.lastProcessedSequence = seqMeta.sequence;
           this.recentSequenceCache.markAndCheckDuplicate(`${seqMeta.sessionId}:${seqMeta.sequence}`);
+          this.acknowledgeProcessedEvent(seqMeta.sessionId, seqMeta.sequence);
         }
         return;
       }
@@ -1380,6 +1412,8 @@ export class TikTokLiveConnector {
       if (this.nativeSessionId === headSession && headSequence <= this.lastProcessedSequence) {
         this.pendingSequencedEvents.shift();
         this.replayDiagnostics.duplicateSequenceCount++;
+        // Duplikat terbukti sudah diproses — ACK idempoten agar native berhenti retry.
+        this.acknowledgeProcessedEvent(headSession, headSequence);
         continue;
       }
 
@@ -1397,6 +1431,7 @@ export class TikTokLiveConnector {
         if (this.tryProcessLiveRawEvent(head)) {
           this.lastProcessedSequence = headSequence;
           this.recentSequenceCache.markAndCheckDuplicate(`${headSession}:${headSequence}`);
+          this.acknowledgeProcessedEvent(headSession, headSequence);
         }
         continue;
       }
@@ -1431,6 +1466,7 @@ export class TikTokLiveConnector {
         if (this.tryProcessLiveRawEvent(currentHead)) {
           this.lastProcessedSequence = headSequence;
           this.recentSequenceCache.markAndCheckDuplicate(`${headSession}:${headSequence}`);
+          this.acknowledgeProcessedEvent(headSession, headSequence);
         }
       }
     }

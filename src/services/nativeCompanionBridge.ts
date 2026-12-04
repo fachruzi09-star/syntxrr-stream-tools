@@ -1272,10 +1272,6 @@ export async function onTikTokLiveEvent(
       if (!batch || typeof batch !== 'object' || Array.isArray(batch) || !Array.isArray(batch.events)) {
         return;
       }
-      const batchSessionId =
-        typeof batch.sessionId === 'number' && Number.isFinite(batch.sessionId) && batch.sessionId > 0
-          ? Math.trunc(batch.sessionId)
-          : 0;
       for (const rawEvent of batch.events) {
         if (!isValidNativeTikTokRawEvent(rawEvent)) {
           continue;
@@ -1285,20 +1281,10 @@ export async function onTikTokLiveEvent(
         } catch (err) {
           // Callback gagal: JANGAN ACK. Native akan mengirim ulang setelah batas waktu.
           console.warn('Gagal memproses item dalam tiktokLiveEventBatch:', err);
-          continue;
-        }
-        const eventSessionId =
-          typeof rawEvent.nativeSessionId === 'number' && Number.isFinite(rawEvent.nativeSessionId)
-            ? Math.trunc(rawEvent.nativeSessionId)
-            : batchSessionId;
-        const eventSequence =
-          typeof rawEvent.nativeSequence === 'number' && Number.isFinite(rawEvent.nativeSequence)
-            ? Math.trunc(rawEvent.nativeSequence)
-            : 0;
-        if (eventSessionId > 0 && eventSequence > 0) {
-          acknowledgeNativeTikTokEvent(eventSessionId, eventSequence);
         }
       }
+      // ACK BUKAN di sini: TikTokLiveConnector memutuskan ACK setelah pemrosesan/drain
+      // berhasil, lalu memanggil adapter.acknowledgeEvent (batcher di atas).
     });
   } catch (error: any) {
     console.warn('Gagal mendaftarkan listener tiktokLiveEventBatch:', error);

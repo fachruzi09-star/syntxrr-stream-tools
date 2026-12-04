@@ -35,6 +35,7 @@ public final class NativeLiveRuntimeSelfTest {
         runSessionChangeDuringPendingExecutionIsDisplayOnly();
         runCommandDispatchTelemetryTests();
         runJsAckContractTests();
+        JsAckRetentionSelfTest.run();
         System.out.println("ALL_NATIVE_LIVE_RUNTIME_TESTS_PASSED assertions=" + sAssertions);
     }
 
