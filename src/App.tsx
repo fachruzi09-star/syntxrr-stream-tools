@@ -1376,6 +1376,9 @@ export default function App() {
       'backgroundUri' | 'screensaver' | 'transitionIn' | 'transitionOut'
     >,
   ) => {
+    // Background / screensaver / transisi adalah perubahan struktur scene. Jalur ini
+    // sebelumnya melewati guard Mode B sehingga preset aktif bisa diubah saat RTMP LIVE.
+    if (!(await guardModeBStructuralPresetAction())) return;
     await flushStudioPersistence();
     const updatedPresets = presetsRef.current.map((p) =>
       p.id === presetId ? normalizeStudioPreset({ ...p, ...patch }) : p,

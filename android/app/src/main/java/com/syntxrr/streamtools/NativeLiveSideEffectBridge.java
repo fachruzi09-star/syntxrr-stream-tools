@@ -249,6 +249,69 @@ final class NativeLiveSideEffectBridge {
         return stamped(event, decision, false, null, null);
     }
 
+    /**
+     * Menandai bahwa event berstempel "native_fallback_js" benar-benar sudah diterima
+     * WebView. Setelah ini runtime tidak akan pernah mengirim ulang event tersebut untuk
+     * menjalankan TTS/SFX (ledger menjadi JS_OWNED).
+     *
+     * Event native-owned/replay diabaikan: hanya fallback JS yang punya utang efek.
+     *
+     * @return true bila status fallback berubah menjadi sudah diterima.
+     */
+    boolean markDeliveredToJs(@Nullable JSONObject stampedEvent) {
+        if (!isJsFallbackEvent(stampedEvent)) {
+            return false;
+        }
+        return mRuntime.confirmJsDelivery(
+                stampedEvent.optLong("nativeSessionId", 0L),
+                stampedEvent.optLong("nativeSequence", 0L)
+        );
+    }
+
+    /**
+     * Menandai bahwa pengiriman event berstempel "native_fallback_js" ke WebView GAGAL
+     * (bridge null, emit melempar, batch dibatalkan). Utang efek tetap dipegang JS
+     * sehingga event yang sama masih boleh dikirim ulang, bukan dianggap duplikat.
+     *
+     * @return true bila event memang sedang berutang ke JS.
+     */
+    boolean markJsDeliveryFailed(@Nullable JSONObject stampedEvent, @Nullable String reason) {
+        if (!isJsFallbackEvent(stampedEvent)) {
+            return false;
+        }
+        boolean owed = mRuntime.recordJsDeliveryFailure(
+                stampedEvent.optLong("nativeSessionId", 0L),
+                stampedEvent.optLong("nativeSequence", 0L)
+        );
+        if (owed) {
+            Log.w(TAG, "Pengiriman fallback JS gagal untuk sequence "
+                    + stampedEvent.optLong("nativeSequence", 0L)
+                    + ": " + (reason == null ? "unknown" : reason));
+        }
+        return owed;
+    }
+
+    /**
+     * Event dianggap fallback JS bila stempelnya native_fallback_js ATAU ledger runtime
+     * masih mencatat utang efek untuk event itu. Pemeriksaan ledger dipakai sebagai
+     * jaring pengaman: bila stempel gagal dipasang (copy payload error), event yang
+     * sebenarnya berutang ke JS tetap dikonfirmasi sehingga TTS/SFX tidak diulang.
+     */
+    private boolean isJsFallbackEvent(@Nullable JSONObject stampedEvent) {
+        if (stampedEvent == null) {
+            return false;
+        }
+        long sessionId = stampedEvent.optLong("nativeSessionId", 0L);
+        long sequence = stampedEvent.optLong("nativeSequence", 0L);
+        if (sequence <= 0L) {
+            return false;
+        }
+        if (MODE_NATIVE_FALLBACK_JS.equals(stampedEvent.optString(FIELD_DELIVERY_MODE, ""))) {
+            return true;
+        }
+        return mRuntime.isJsOwed(sessionId, sequence);
+    }
+
     /** Hasil eksekusi native beserta alasan diagnostik. */
     static final class ExecutorOutcome {
         final NativeLiveRuntime.ExecutionOutcome outcome;

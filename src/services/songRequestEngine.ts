@@ -451,7 +451,32 @@ export type SongRequestCommandStage =
   | 'catalog_resolved'
   | 'queued'
   | 'playback_started'
-  | 'info_announced';
+  | 'info_announced'
+  // Tahap halus khusus trace eksekusi Mode A (background).
+  | 'play_handler_started'
+  | 'catalog_search_started'
+  | 'catalog_search_completed'
+  | 'catalog_validated'
+  | 'play_invoked'
+  | 'native_preparing'
+  | 'native_playback_confirmed';
+
+/** Satu tahap yang benar-benar dieksekusi, beserta waktunya. */
+export interface SongRequestCommandStageEvent {
+  stage: SongRequestCommandStage;
+  atMs: number;
+}
+
+/** Kategori perintah saja; teks chat lengkap tidak pernah disimpan di trace. */
+export function normalizeSongRequestCommandCategory(command: string): string {
+  const head = (command || '').trim().toLowerCase().replace(/^!/, '');
+  if (head === 'play' || head === 'sr' || head === 'songrequest') return 'play';
+  if (head === 'skip') return 'skip';
+  if (head === 'next') return 'next';
+  if (head === 'queue') return 'queue';
+  if (head === 'np' || head === 'nowplaying') return 'now_playing';
+  return head || 'unknown';
+}
 
 export type SongRequestCommandBlockReason =
   | 'disabled'
@@ -476,11 +501,15 @@ export interface SongRequestCommandDiagnostic {
   traceId: string;
   receivedAtMs: number;
   completedAtMs?: number;
-  eventId: string;
-  username: string;
-  command: string;
-  query: string;
-  rawText: string;
+  /**
+   * Tidak ada eventId, username, maupun teks perintah di sini: diagnostik hanya butuh
+   * kategori perintah, panjang query, status, dan tahap. Identitas penonton, id pesan,
+   * teks chat, dan query lagu tidak pernah disimpan.
+   */
+  /** Kategori perintah ('play', 'skip', ...), bukan teks chat. */
+  commandCategory: string;
+  /** Panjang query saja (bukan isinya) agar teks chat tidak pernah disimpan. */
+  queryLength: number;
   isSimulation: boolean;
   nativeDeliveryMode?: StreamEvent['nativeDeliveryMode'];
   commandsAllowed?: boolean;
@@ -491,6 +520,12 @@ export interface SongRequestCommandDiagnostic {
   isLiveChatConnected: boolean;
   status: SongRequestCommandStageStatus;
   lastSuccessfulStage: SongRequestCommandStage;
+  /** Tahap halus yang benar-benar dieksekusi, urut sesuai eksekusi. */
+  stageTrace: SongRequestCommandStageEvent[];
+  /** Tahap terakhir yang tercatat ketika perintah gagal. */
+  failedStage?: SongRequestCommandStage;
+  /** Hasil katalog: 'playable' atau kategori kegagalan (not_found/license_rejected/duration_too_short/...). */
+  catalogResultCategory?: string;
   reason?: SongRequestCommandBlockReason;
   detail: string;
   resolvedProvider?: SongRequestProvider;
@@ -1042,6 +1077,7 @@ export class SongRequestEngine {
   private activeLocalObjectUrl: string | null = null;
   private coordinatorUnsubscribe: (() => void) | null = null;
   private commandDiagnostics: SongRequestCommandDiagnostic[] = [];
+  private commandStageCounters: Partial<Record<SongRequestCommandStage, number>> = {};
   private commandTraceCounter = 0;
 
   constructor(
@@ -2525,11 +2561,37 @@ export class SongRequestEngine {
   }
 
   public getCommandDiagnostics(): SongRequestCommandDiagnostic[] {
-    return this.commandDiagnostics.map((entry) => ({ ...entry }));
+    return this.commandDiagnostics.map((entry) => ({
+      ...entry,
+      stageTrace: entry.stageTrace.map((item) => ({ ...item })),
+    }));
+  }
+
+  /**
+   * Penghitung tahap. Setiap tahap hanya naik saat tahap itu benar-benar dieksekusi,
+   * sehingga penghitung tidak bisa dipakai untuk mengklaim tahap yang dilewati.
+   */
+  public getCommandStageCounters(): Partial<Record<SongRequestCommandStage, number>> {
+    return { ...this.commandStageCounters };
   }
 
   public clearCommandDiagnostics(): void {
     this.commandDiagnostics = [];
+    this.commandStageCounters = {};
+  }
+
+  private noteCommandStageCount(stage: SongRequestCommandStage): void {
+    this.commandStageCounters[stage] = (this.commandStageCounters[stage] || 0) + 1;
+  }
+
+  /** Catat satu tahap untuk satu perintah. Satu tahap paling banyak tercatat sekali. */
+  private recordCommandStage(traceId: string | undefined, stage: SongRequestCommandStage): void {
+    if (!traceId) return;
+    const target = this.commandDiagnostics.find((item) => item.traceId === traceId);
+    if (!target) return;
+    if (target.stageTrace.some((item) => item.stage === stage)) return;
+    target.stageTrace.push({ stage, atMs: Date.now() });
+    this.noteCommandStageCount(stage);
   }
 
   private recordCommandDiagnostic(
@@ -2552,15 +2614,19 @@ export class SongRequestEngine {
     const ipcDelayMs =
       nativeReceivedAtMs !== null ? Math.max(0, Date.now() - nativeReceivedAtMs) : null;
 
-    const traceId = `sr_cmd_${++this.commandTraceCounter}_${Date.now()}`;
+    const receivedAtMs = Date.now();
+    const traceId = `sr_cmd_${++this.commandTraceCounter}_${receivedAtMs}`;
+    const stageTrace: SongRequestCommandStageEvent[] = [
+      { stage: 'received_on_bus', atMs: receivedAtMs },
+    ];
+    if (lastSuccessfulStage !== 'received_on_bus') {
+      stageTrace.push({ stage: lastSuccessfulStage, atMs: receivedAtMs });
+    }
     const entry: SongRequestCommandDiagnostic = {
       traceId,
-      receivedAtMs: Date.now(),
-      eventId: event.id,
-      username: event.username || 'Viewer',
-      command,
-      query,
-      rawText,
+      receivedAtMs,
+      commandCategory: normalizeSongRequestCommandCategory(command),
+      queryLength: query.length,
       isSimulation: Boolean(event.isSimulation),
       nativeDeliveryMode: event.nativeDeliveryMode,
       commandsAllowed: event.commandsAllowed,
@@ -2571,10 +2637,15 @@ export class SongRequestEngine {
       isLiveChatConnected: this.state.isLiveChatConnected,
       status,
       lastSuccessfulStage,
+      stageTrace,
       ...(reason ? { reason } : {}),
       detail,
     };
 
+    this.noteCommandStageCount('received_on_bus');
+    if (lastSuccessfulStage !== 'received_on_bus') {
+      this.noteCommandStageCount(lastSuccessfulStage);
+    }
     this.commandDiagnostics.push(entry);
     if (this.commandDiagnostics.length > MAX_COMMAND_DIAGNOSTICS) {
       this.commandDiagnostics.shift();
@@ -2595,13 +2666,21 @@ export class SongRequestEngine {
         | 'resolvedProvider'
         | 'resolvedTrackTitle'
         | 'queuePosition'
+        | 'catalogResultCategory'
       >
     >
   ): void {
     if (!traceId) return;
     const target = this.commandDiagnostics.find((item) => item.traceId === traceId);
     if (!target) return;
+    if (patch.lastSuccessfulStage) {
+      this.recordCommandStage(traceId, patch.lastSuccessfulStage);
+    }
     Object.assign(target, patch, { completedAtMs: patch.completedAtMs ?? Date.now() });
+    if (patch.status === 'failed' && !target.failedStage) {
+      const last = target.stageTrace[target.stageTrace.length - 1];
+      target.failedStage = last ? last.stage : 'received_on_bus';
+    }
   }
 
   // Subscribe to Mode A & Mode B chat events on streamEventBus
@@ -3333,6 +3412,7 @@ export class SongRequestEngine {
   }> {
     const commandSessionGen = this.sessionGeneration;
     const cleanQuery = (query || '').trim();
+    this.recordCommandStage(traceId, 'play_handler_started');
     const policyCheck = this.validatePolicy(cleanQuery, username, isSimulation);
 
     if (!policyCheck.passed) {
@@ -3372,7 +3452,17 @@ export class SongRequestEngine {
       this.updateState({ playbackStatus: 'searching', lastError: null });
     }
 
+    this.recordCommandStage(traceId, 'catalog_search_started');
     const resolution = await this.resolveSongFromProviders(cleanQuery, username);
+    this.recordCommandStage(traceId, 'catalog_search_completed');
+    this.updateCommandDiagnostic(traceId, {
+      catalogResultCategory:
+        Array.isArray(resolution.candidates) && resolution.candidates.length > 0
+          ? 'candidates'
+          : resolution.item
+          ? 'single_candidate'
+          : resolution.failureCategory || 'not_found',
+    });
     if (commandSessionGen !== this.sessionGeneration) {
       const cancelMsg = 'Permintaan lagu dibatalkan karena sesi LIVE telah berakhir atau berpindah.';
       this.updateCommandDiagnostic(traceId, {
@@ -3411,6 +3501,7 @@ export class SongRequestEngine {
         status: 'failed',
         reason: failureCategory,
         detail: errMsg,
+        catalogResultCategory: failureCategory,
       });
       this.announce(`❌ [${isSimulation ? 'SIMULASI' : 'LIVE'}] @${username}: ${errMsg}`);
       return { success: false, failureCategory, error: errMsg };
@@ -3466,11 +3557,14 @@ export class SongRequestEngine {
               : 'Playback otomatis tidak tersedia untuk item metadata katalog.',
         }),
       });
+      // Tahap 12: kandidat ada tetapi ditolak validasi lisensi/durasi/stream.
+      this.recordCommandStage(traceId, 'catalog_validated');
       this.updateCommandDiagnostic(traceId, {
         status: 'failed',
         lastSuccessfulStage: 'policy_validated',
         reason: failureCategory,
         detail: errMsg,
+        catalogResultCategory: failureCategory,
         resolvedProvider: metadataRefItem.provider,
         resolvedTrackTitle: metadataRefItem.title,
       });
@@ -3478,8 +3572,10 @@ export class SongRequestEngine {
       return { success: false, item: metadataRefItem, failureCategory, error: errMsg };
     }
 
+    this.recordCommandStage(traceId, 'catalog_validated');
     this.updateCommandDiagnostic(traceId, {
       lastSuccessfulStage: 'catalog_resolved',
+      catalogResultCategory: 'playable',
       resolvedProvider: playableCandidates[0]?.provider,
       resolvedTrackTitle: playableCandidates[0]?.title,
     });
@@ -3518,7 +3614,7 @@ export class SongRequestEngine {
           continue;
         }
 
-        const started = await this.playItem(candidate);
+        const started = await this.playItem(candidate, { traceId });
         if (commandSessionGen !== this.sessionGeneration) {
           this.updateCommandDiagnostic(traceId, {
             status: 'failed',
@@ -3765,8 +3861,9 @@ export class SongRequestEngine {
 
   public async playItem(
     item: SongRequestItem,
-    internalOptions?: { failureRecoveryToken?: number }
+    internalOptions?: { failureRecoveryToken?: number; traceId?: string }
   ): Promise<boolean> {
+    const traceId = internalOptions?.traceId;
     const recoveryToken = internalOptions?.failureRecoveryToken;
     const hasRecoveryToken =
       typeof recoveryToken === 'number' && recoveryToken > 0;
@@ -3934,6 +4031,7 @@ export class SongRequestEngine {
         status?: string;
         message?: string;
       };
+      this.recordCommandStage(traceId, 'play_invoked');
       try {
         res = await this.nativeBridge.playMusicTrack({
           trackId: activeItem.id,
@@ -3993,6 +4091,9 @@ export class SongRequestEngine {
         return false;
       }
 
+      // Tahap 14: perintah sudah diterima native dan player masuk tahap menyiapkan stream.
+      this.recordCommandStage(traceId, 'native_preparing');
+
       if (res.status === 'playing' && this.pendingNativeWaiter) {
         const snap = await this.nativeBridge.getMusicStatus().catch(() => null);
         this.resolvePendingNativeWaiter(activeItem.id, {
@@ -4046,6 +4147,8 @@ export class SongRequestEngine {
           }
         : activeItem;
 
+      // Tahap 15 hanya tercatat setelah NativeMusicPlayer benar-benar melaporkan playing.
+      this.recordCommandStage(traceId, 'native_playback_confirmed');
       if (this.activePlaybackSessionId === sessionId) {
         this.recordSessionHistory(confirmedTrack, 'playing', undefined, sessionId);
       }

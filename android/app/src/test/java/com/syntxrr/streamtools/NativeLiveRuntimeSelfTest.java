@@ -30,6 +30,8 @@ public final class NativeLiveRuntimeSelfTest {
         runRendererRecreationPreservesLedger();
         runDelayedCatchUpKeepsNativeEpisode();
         runExecutionFailureTransfersOwnershipOnce();
+        runJsFallbackRedeliversWhenDispatchFails();
+        runJsFallbackStopsAfterConfirmedDelivery();
         runSessionChangeDuringPendingExecutionIsDisplayOnly();
         runCommandDispatchTelemetryTests();
         System.out.println("ALL_NATIVE_LIVE_RUNTIME_TESTS_PASSED assertions=" + sAssertions);
@@ -331,9 +333,17 @@ public final class NativeLiveRuntimeSelfTest {
                 "failure: no executor hands ownership to JS");
         check(fallback.sideEffectsAllowedInJs, "failure: JS must run the effect");
 
-        NativeLiveRuntime.Decision retry = runtime.classifyLive(7L, 50L);
-        check(!retry.sideEffectsAllowedInJs, "failure: retried event must not run twice");
-        check("duplicate".equals(retry.reason), "failure: retry reported as duplicate");
+        // Sebelum JS mengonfirmasi penerimaan, event yang sama masih boleh dikirim ulang:
+        // emit ke WebView bisa gagal dan event tidak boleh hilang.
+        NativeLiveRuntime.Decision retryBeforeConfirm = runtime.classifyLive(7L, 50L);
+        check(retryBeforeConfirm.sideEffectsAllowedInJs,
+                "failure: unconfirmed fallback is redelivered instead of dropped");
+        check("js-owed-retry".equals(retryBeforeConfirm.reason), "failure: redelivery reason reported");
+
+        check(runtime.confirmJsDelivery(7L, 50L), "failure: JS confirms receipt of fallback");
+        NativeLiveRuntime.Decision retryAfterConfirm = runtime.classifyLive(7L, 50L);
+        check(!retryAfterConfirm.sideEffectsAllowedInJs, "failure: retried event must not run twice");
+        check("duplicate".equals(retryAfterConfirm.reason), "failure: retry reported as duplicate");
 
         NativeLiveRuntime.Decision failedClaim = runtime.classifyLive(7L, 51L);
         NativeLiveRuntime.Decision failed = runtime.resolveExecution(
@@ -365,6 +375,109 @@ public final class NativeLiveRuntimeSelfTest {
     }
 
     /**
+     * REGRESI: kegagalan pengiriman fallback ke WebView tidak boleh menghilangkan event.
+     *
+     * Skenario nyata: native tidak punya executor saat aplikasi di background, sehingga
+     * event diserahkan ke JS (native_fallback_js). Emit ke WebView kemudian gagal (bridge
+     * null / renderer mati). Sebelum perbaikan, ledger menganggap event sudah dimiliki JS
+     * dan pengiriman ulang menjadi display-only -> TTS/SFX hilang permanen.
+     */
+    private static void runJsFallbackRedeliversWhenDispatchFails() {
+        NativeLiveRuntime runtime = new NativeLiveRuntime();
+        runtime.beginSession(7L);
+        runtime.setInteractive(false);
+
+        NativeLiveRuntime.Decision claimed = runtime.classifyLive(7L, 70L);
+        check(claimed.awaitingNativeExecution, "js-owed: background event awaits native execution");
+        NativeLiveRuntime.Decision fallback = runtime.resolveExecution(
+                claimed,
+                NativeLiveRuntime.ExecutionOutcome.NO_EXECUTOR,
+                "executor-unavailable"
+        );
+        check(fallback.mode == NativeLiveRuntime.DeliveryMode.NATIVE_FALLBACK_JS,
+                "js-owed: missing executor hands ownership to JS");
+        check(runtime.isJsOwed(7L, 70L), "js-owed: event marked owed before delivery is confirmed");
+
+        check(runtime.recordJsDeliveryFailure(7L, 70L), "js-owed: dispatch failure recorded");
+        check(runtime.isJsOwed(7L, 70L), "js-owed: failed dispatch keeps the JS obligation open");
+        check(runtime.getJsFallbackDeliveryFailedCount() == 1L,
+                "js-owed: failed dispatch counter incremented");
+        check(!runtime.isJsOwned(7L, 70L),
+                "js-owed: failed dispatch is not treated as received by JS");
+
+        NativeLiveRuntime.Decision retry = runtime.classifyLive(7L, 70L);
+        check(retry.mode == NativeLiveRuntime.DeliveryMode.NATIVE_FALLBACK_JS,
+                "js-owed: undelivered fallback is redelivered, not dropped");
+        check(retry.sideEffectsAllowedInJs, "js-owed: redelivery still lets JS run TTS/SFX");
+        check("js-owed-retry".equals(retry.reason), "js-owed: redelivery reason reported");
+        check(runtime.getJsFallbackRetryCount() == 1L, "js-owed: redelivery counter incremented");
+
+        // FAILED (executor melempar) mengikuti kontrak yang sama.
+        NativeLiveRuntime.Decision failedClaim = runtime.classifyLive(7L, 71L);
+        runtime.resolveExecution(
+                failedClaim,
+                NativeLiveRuntime.ExecutionOutcome.FAILED,
+                "executor-error"
+        );
+        runtime.recordJsDeliveryFailure(7L, 71L);
+        NativeLiveRuntime.Decision failedRetry = runtime.classifyLive(7L, 71L);
+        check(failedRetry.sideEffectsAllowedInJs,
+                "js-owed: executor error fallback also survives failed dispatch");
+
+        check(runtime.statsJson().contains("\"jsFallbackDeliveryFailed\":2"),
+                "js-owed: statsJson reports failed fallback dispatches");
+        check(runtime.statsJson().contains("\"jsFallbackRetry\":2"),
+                "js-owed: statsJson reports fallback redeliveries");
+    }
+
+    /**
+     * REGRESI: setelah JS benar-benar menerima event fallback, pengiriman ulang TIDAK
+     * boleh menjalankan TTS/SFX lagi (tidak ada efek ganda setelah konfirmasi).
+     */
+    private static void runJsFallbackStopsAfterConfirmedDelivery() {
+        NativeLiveRuntime runtime = new NativeLiveRuntime();
+        runtime.beginSession(7L);
+        runtime.setInteractive(false);
+
+        NativeLiveRuntime.Decision claimed = runtime.classifyLive(7L, 80L);
+        NativeLiveRuntime.Decision fallback = runtime.resolveExecution(
+                claimed,
+                NativeLiveRuntime.ExecutionOutcome.NO_EXECUTOR,
+                "executor-unavailable"
+        );
+        check(fallback.sideEffectsAllowedInJs, "js-owned: fallback allows JS effects before delivery");
+
+        check(runtime.confirmJsDelivery(7L, 80L), "js-owned: delivery confirmation accepted");
+        check(!runtime.isJsOwed(7L, 80L), "js-owned: obligation cleared after confirmation");
+        check(runtime.isJsOwned(7L, 80L),
+                "js-owned: ledger records confirmed receipt");
+        check(runtime.getJsFallbackDeliveredCount() == 1L,
+                "js-owned: delivered counter incremented");
+
+        NativeLiveRuntime.Decision retry = runtime.classifyLive(7L, 80L);
+        check(retry.mode == NativeLiveRuntime.DeliveryMode.REPLAY_ONLY,
+                "js-owned: confirmed fallback is display-only on redelivery");
+        check(!retry.sideEffectsAllowedInJs,
+                "js-owned: confirmed fallback never repeats TTS/SFX");
+        check("duplicate".equals(retry.reason), "js-owned: redelivery reported as duplicate");
+        check(!runtime.confirmJsDelivery(7L, 80L), "js-owned: confirmation is not counted twice");
+        check(runtime.getJsFallbackRetryCount() == 0L,
+                "js-owned: confirmed fallback is never counted as a redelivery");
+
+        // Event yang tidak pernah menjadi fallback tidak boleh bisa "dikonfirmasi".
+        runtime.setInteractive(true);
+        NativeLiveRuntime.Decision live = runtime.classifyLive(7L, 81L);
+        check(live.sideEffectsAllowedInJs, "js-owned: foreground live event owned by JS");
+        check(!runtime.confirmJsDelivery(7L, 81L),
+                "js-owned: non-fallback event cannot be confirmed as fallback delivery");
+        check(!runtime.recordJsDeliveryFailure(7L, 81L),
+                "js-owned: non-fallback event cannot record fallback failure");
+
+        check(runtime.statsJson().contains("\"jsFallbackDelivered\":1"),
+                "js-owned: statsJson reports confirmed fallback deliveries");
+    }
+
+    /**
      * Diagnostik dispatch command native ke JS harus jujur memisahkan:
      * - dispatched_to_js_batch (JS WebView menerima batch)
      * - buffered_native_webview_inactive (Activity/WebView hancur)
@@ -374,6 +487,23 @@ public final class NativeLiveRuntimeSelfTest {
     private static void runCommandDispatchTelemetryTests() {
         NativeLiveRuntime runtime = new NativeLiveRuntime();
         runtime.beginSession(15L);
+
+        // Tahap 1-2 harus terpisah dari tahap dispatch: penerimaan & antrean native bukan
+        // bukti perintah sampai ke JS, apalagi diproses SongRequestEngine.
+        runtime.recordCommandReceivedNative(15L, 4L);
+        check(runtime.getCmdReceivedNativeCount() == 1L, "cmd trace: received native counter incremented");
+        check("received_native".equals(runtime.getLastCmdDispatchStage()),
+                "cmd trace: stage records received_native");
+        check(runtime.getCmdDispatchedToJsCount() == 0L,
+                "cmd trace: receipt alone never counts as dispatch to JS");
+
+        runtime.recordCommandQueuedInNativeBatch(15L, 4L);
+        check(runtime.getCmdQueuedInNativeBatchCount() == 1L,
+                "cmd trace: queued in native batch counter incremented");
+        check("queued_native_batch".equals(runtime.getLastCmdDispatchStage()),
+                "cmd trace: stage records queued_native_batch");
+        check(runtime.getCmdDispatchedToJsCount() == 0L,
+                "cmd trace: queued batch never counts as dispatch to JS");
 
         runtime.recordCommandDispatchedToJs(15L, 1L, "js-batch-emitted");
         check(runtime.getCmdDispatchedToJsCount() == 1L, "cmd dispatch: dispatched counter incremented");
@@ -395,13 +525,17 @@ public final class NativeLiveRuntimeSelfTest {
                 "cmd dispatch: native never claims SongRequest command execution");
         check(json.contains("\"cmdDispatchedToJs\":1")
                         && json.contains("\"cmdBufferedNativeOnly\":1")
-                        && json.contains("\"cmdDispatchFailed\":1"),
+                        && json.contains("\"cmdDispatchFailed\":1")
+                        && json.contains("\"cmdReceivedNative\":1")
+                        && json.contains("\"cmdQueuedInNativeBatch\":1"),
                 "cmd dispatch: statsJson reports exact dispatch counters");
 
         runtime.beginSession(16L);
         check(runtime.getCmdDispatchedToJsCount() == 0L
                         && runtime.getCmdBufferedNativeOnlyCount() == 0L
                         && runtime.getCmdDispatchFailedCount() == 0L
+                        && runtime.getCmdReceivedNativeCount() == 0L
+                        && runtime.getCmdQueuedInNativeBatchCount() == 0L
                         && "none".equals(runtime.getLastCmdDispatchStage()),
                 "cmd dispatch: new session resets command dispatch telemetry");
     }

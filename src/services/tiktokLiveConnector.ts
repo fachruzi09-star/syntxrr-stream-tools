@@ -424,13 +424,59 @@ export type TikTokCommandDispatchStage =
   | 'dropped_before_bus'
   | 'dispatched_to_bus';
 
+export type TikTokCommandCategory =
+  | 'play'
+  | 'skip'
+  | 'next'
+  | 'queue'
+  | 'now_playing'
+  | 'other';
+
+/**
+ * Kategori perintah saja (bukan teks chat). Dipakai diagnostik agar pesan penuh,
+ * query lagu, dan identitas penonton tidak pernah disimpan untuk keperluan trace.
+ */
+export function classifyCommandCategory(text: string): TikTokCommandCategory {
+  const head = (text || '').trim().split(/\s+/)[0].toLowerCase();
+  switch (head) {
+    case '!play':
+    case '!sr':
+    case '!songrequest':
+      return 'play';
+    case '!skip':
+      return 'skip';
+    case '!next':
+      return 'next';
+    case '!queue':
+      return 'queue';
+    case '!np':
+    case '!nowplaying':
+      return 'now_playing';
+    default:
+      return head.startsWith('!') ? 'other' : 'other';
+  }
+}
+
+export interface TikTokCommandTraceCounters {
+  /** Event chat '!' yang benar-benar sampai ke callback JavaScript. */
+  jsReceived: number;
+  /** Perintah yang benar-benar dipublikasikan ke streamEventBus. */
+  dispatchedToBus: number;
+  /** Perintah yang dihentikan di sisi JS sebelum bus. */
+  droppedBeforeBus: number;
+}
+
 export interface TikTokCommandPipelineTrace {
   traceId: string;
   recordedAtMs: number;
   method: string;
-  msgId?: string;
-  username: string;
-  commandText: string;
+  /**
+   * Tidak ada msgId, username, maupun eventId di sini: diagnostik hanya butuh urutan
+   * native (sessionId + sequence) untuk menghubungkan tahap, bukan identitas penonton
+   * atau id pesan mentah.
+   */
+  /** Kategori perintah (mis. 'play'), bukan teks chat penuh. */
+  command: TikTokCommandCategory;
   nativeSessionId: number | null;
   nativeSequence: number | null;
   nativeDeliveryMode: StreamEvent['nativeDeliveryMode'] | 'unknown';
@@ -443,7 +489,6 @@ export interface TikTokCommandPipelineTrace {
   displayOnly: boolean;
   ttsAllowed: boolean;
   sfxAllowed: boolean;
-  eventId?: string;
   outcome: TikTokCommandTraceOutcome;
   lastSuccessfulStage: TikTokCommandDispatchStage;
   dispatchedToBusOnly: boolean;
@@ -560,6 +605,11 @@ export class TikTokLiveConnector {
   };
   private commandDiagnostics: TikTokCommandPipelineTrace[] = [];
   private commandTraceCounter = 0;
+  private commandTraceCounters: TikTokCommandTraceCounters = {
+    jsReceived: 0,
+    dispatchedToBus: 0,
+    droppedBeforeBus: 0,
+  };
 
   constructor(
     adapter: TikTokTransportAdapter = DEFAULT_NATIVE_ADAPTER,
@@ -599,8 +649,14 @@ export class TikTokLiveConnector {
     return this.commandDiagnostics.map((entry) => ({ ...entry }));
   }
 
+  /** Penghitung tahap JS: penerimaan nyata di callback, publikasi bus, dan drop pra-bus. */
+  getCommandTraceCounters(): TikTokCommandTraceCounters {
+    return { ...this.commandTraceCounters };
+  }
+
   clearCommandDiagnostics(): void {
     this.commandDiagnostics = [];
+    this.commandTraceCounters = { jsReceived: 0, dispatchedToBus: 0, droppedBeforeBus: 0 };
   }
 
   async waitForReplayIdle(): Promise<void> {
@@ -901,6 +957,30 @@ export class TikTokLiveConnector {
     this.replayNormalizer.reset();
   }
 
+  /**
+   * Tahap 4: JavaScript benar-benar menerima event chat '!' dari bridge native.
+   * Penghitung ini hanya naik di callback JS, bukan dari penghitung native.
+   */
+  private noteJsCommandReceipt(raw: NativeTikTokRawEventPayload): void {
+    if (!raw || typeof raw !== 'object') return;
+    const method = typeof raw.method === 'string' ? raw.method.trim() : '';
+    if (
+      method !== 'WebcastChatMessage' &&
+      method !== 'WebcastEmoteChatMessage' &&
+      method !== 'chat'
+    ) {
+      return;
+    }
+    const record = raw as unknown as Record<string, unknown>;
+    const text = (
+      (typeof raw.content === 'string' ? raw.content : '') ||
+      (typeof record.comment === 'string' ? record.comment : '') ||
+      (typeof record.text === 'string' ? record.text : '')
+    ).trim();
+    if (!text.startsWith('!')) return;
+    this.commandTraceCounters.jsReceived++;
+  }
+
   private switchToNewNativeSession(newSessionId: number | null): void {
     if (this.nativeSessionId !== null && this.nativeSessionId !== newSessionId) {
       this.supersededSessionIds.markAndCheckDuplicate(String(this.nativeSessionId));
@@ -916,6 +996,7 @@ export class TikTokLiveConnector {
   }
 
   private handleIncomingRawEvent(raw: NativeTikTokRawEventPayload): void {
+    this.noteJsCommandReceipt(raw);
     const seqMeta = getSequencedMeta(raw);
 
     // Jalur legacy untuk event tanpa nativeSequence/nativeSessionId
@@ -1553,6 +1634,8 @@ export class TikTokLiveConnector {
           nativeDeliveryMode: ownership.mode,
           ...(nativeReceivedAtMs !== null ? { nativeReceivedAtMs } : {}),
         };
+        // Publikasikan dulu, baru catat tahap bus: stage hanya naik bila publikasi nyata terjadi.
+        this.emitToBus(emittedEvent);
         this.recordRawCommandTrace(raw, {
           outcome: 'dispatched_to_bus',
           ownershipReason: ownership.reason,
@@ -1565,11 +1648,8 @@ export class TikTokLiveConnector {
           staleIpcBacklog,
           ipcDelayMs,
           nativeReceivedAtMs,
-          eventId: emittedEvent.id,
-          username: emittedEvent.username,
           commandText: emittedEvent.detail,
         });
-        this.emitToBus(emittedEvent);
       }
       if (outcome.giftComboUpdate) {
         this.updateToBus(outcome.giftComboUpdate);
@@ -1606,8 +1686,6 @@ export class TikTokLiveConnector {
           ttsAllowed: false,
           sfxAllowed: false,
           staleIpcBacklog: false,
-          eventId: outcome.event.id,
-          username: outcome.event.username,
           commandText: outcome.event.detail,
         });
         this.replayToBus({
@@ -1645,8 +1723,7 @@ export class TikTokLiveConnector {
       staleIpcBacklog: boolean;
       ipcDelayMs?: number | null;
       nativeReceivedAtMs?: number | null;
-      eventId?: string;
-      username?: string;
+      /** Hanya dibaca untuk mengklasifikasikan kategori; tidak pernah disimpan. */
       commandText?: string;
     }
   ): void {
@@ -1687,13 +1764,7 @@ export class TikTokLiveConnector {
       traceId: `tt_cmd_${++this.commandTraceCounter}_${Date.now()}`,
       recordedAtMs: Date.now(),
       method: method || 'unknown',
-      msgId: typeof raw.msgId === 'string' ? raw.msgId : undefined,
-      username:
-        meta.username ||
-        (typeof raw.username === 'string' ? raw.username : '') ||
-        (typeof raw.nickname === 'string' ? raw.nickname : '') ||
-        'Viewer',
-      commandText: rawText,
+      command: classifyCommandCategory(rawText),
       nativeSessionId: seqMeta ? seqMeta.sessionId : null,
       nativeSequence: seqMeta ? seqMeta.sequence : null,
       nativeDeliveryMode: meta.nativeDeliveryMode,
@@ -1706,13 +1777,18 @@ export class TikTokLiveConnector {
       displayOnly: meta.displayOnly,
       ttsAllowed: meta.ttsAllowed,
       sfxAllowed: meta.sfxAllowed,
-      eventId: meta.eventId,
       outcome: meta.outcome,
       lastSuccessfulStage:
         meta.outcome === 'dispatched_to_bus' ? 'dispatched_to_bus' : 'dropped_before_bus',
       dispatchedToBusOnly: meta.outcome === 'dispatched_to_bus',
     };
 
+    // Tahap 6 hanya dihitung saat perintah benar-benar dipublikasikan ke bus.
+    if (trace.outcome === 'dispatched_to_bus') {
+      this.commandTraceCounters.dispatchedToBus++;
+    } else {
+      this.commandTraceCounters.droppedBeforeBus++;
+    }
     this.commandDiagnostics.push(trace);
     if (this.commandDiagnostics.length > MAX_COMMAND_DIAGNOSTICS) {
       this.commandDiagnostics.shift();

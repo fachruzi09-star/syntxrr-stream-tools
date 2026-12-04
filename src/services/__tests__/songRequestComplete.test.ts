@@ -4497,7 +4497,7 @@ async function runTests(): Promise<void> {
       assert(
         ttDiagnostics.some(
           (d) =>
-            d.msgId === 'bg_sr_2' &&
+            d.nativeSequence === 2 &&
             d.staleIpcBacklog === true &&
             d.commandsAllowed === true &&
             d.lastSuccessfulStage === 'dispatched_to_bus' &&
@@ -4508,7 +4508,7 @@ async function runTests(): Promise<void> {
       assert(
         ttDiagnostics.some(
           (d) =>
-            d.msgId === 'host_next_5' &&
+            d.nativeSequence === 5 &&
             d.outcome === 'dropped_duplicate_sequence' &&
             d.lastSuccessfulStage === 'dropped_before_bus' &&
             d.dispatchedToBusOnly === false
@@ -4518,7 +4518,7 @@ async function runTests(): Promise<void> {
       assert(
         srDiagnostics.some(
           (d) =>
-            d.command === '!sr' &&
+            d.commandCategory === 'play' &&
             d.status === 'queued' &&
             d.lastSuccessfulStage === 'queued' &&
             d.resolvedProvider === 'audius'
@@ -4528,7 +4528,7 @@ async function runTests(): Promise<void> {
       assert(
         srDiagnostics.some(
           (d) =>
-            d.command === '!next' &&
+            d.commandCategory === 'next' &&
             d.status === 'blocked' &&
             d.reason === 'unauthorized_host' &&
             d.lastSuccessfulStage === 'command_parsed'
@@ -4538,7 +4538,7 @@ async function runTests(): Promise<void> {
       assert(
         srDiagnostics.some(
           (d) =>
-            d.command === '!next' &&
+            d.commandCategory === 'next' &&
             d.status === 'completed' &&
             d.lastSuccessfulStage === 'playback_started' &&
             d.resolvedTrackTitle === 'Background Song Beta'
@@ -4585,7 +4585,7 @@ async function runTests(): Promise<void> {
       assertEqual(
         bgEngine.getCommandDiagnostics().some(
           (d) =>
-            d.eventId === 'dead_webview_replay_7_bus' &&
+            d.commandCategory === 'play' &&
             d.status === 'blocked' &&
             d.reason === 'replay' &&
             d.lastSuccessfulStage === 'received_on_bus'
@@ -4617,7 +4617,8 @@ async function runTests(): Promise<void> {
       assertEqual(
         bgEngine.getCommandDiagnostics().some(
           (d) =>
-            d.query === 'Lagu Tidak Ada XYZ 9999' &&
+            d.commandCategory === 'play' &&
+            d.queryLength > 0 &&
             d.status === 'failed' &&
             d.reason === 'not_found' &&
             d.lastSuccessfulStage === 'policy_validated'

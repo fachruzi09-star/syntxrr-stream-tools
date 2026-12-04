@@ -64,6 +64,12 @@ public class FloatingCompanionPlugin extends Plugin {
     private static final long EVENT_BATCH_FLUSH_INTERVAL_MS = 90L;
     private static final int EVENT_BATCH_EARLY_FLUSH_SIZE = 64;
     private static final int EVENT_BATCH_PENDING_CAPACITY = 256;
+    /** Jeda sebelum fallback JS yang gagal terkirim dicoba ulang (hindari loop panas). */
+    private static final long EVENT_BATCH_JS_RETRY_DELAY_MS = 1500L;
+    /** Batas percobaan kirim ulang satu event fallback JS. */
+    private static final int MAX_JS_DELIVERY_RETRIES = 3;
+    /** Field internal (tidak dibaca JS) untuk menghitung percobaan kirim ulang. */
+    private static final String FIELD_JS_DELIVERY_RETRY = "nativeJsDeliveryRetry";
 
     private static final Object sSharedLock = new Object();
     private static final NativeTikTokEventBuffer sEventBuffer = new NativeTikTokEventBuffer();
@@ -1323,6 +1329,15 @@ public class FloatingCompanionPlugin extends Plugin {
     private void enqueueTikTokEventForBatch(@NonNull JSONObject sequencedEvent) {
         final boolean shouldScheduleDelayed;
         final boolean shouldPostImmediate;
+        final boolean isCommandEvent = isChatCommandEvent(sequencedEvent);
+        final long commandSessionId =
+                sequencedEvent.optLong("nativeSessionId", sEventBuffer.getCurrentSessionId());
+        final long commandSequence = sequencedEvent.optLong("nativeSequence", 0L);
+        if (isCommandEvent) {
+            // Tahap 1: perintah benar-benar diterima runtime native. Bukan bukti JS memprosesnya.
+            obtainLiveRuntime().getRuntime()
+                    .recordCommandReceivedNative(commandSessionId, commandSequence);
+        }
         synchronized (mBatchLock) {
             if (mPendingEventQueue.size() >= EVENT_BATCH_PENDING_CAPACITY) {
                 applyPendingBackpressureLocked(sequencedEvent);
@@ -1342,6 +1357,11 @@ public class FloatingCompanionPlugin extends Plugin {
                 shouldPostImmediate = false;
                 shouldScheduleDelayed = false;
             }
+        }
+        if (isCommandEvent) {
+            // Tahap 2: perintah kini berada di antrean batch native (bisa dieviksi sebelum flush).
+            obtainLiveRuntime().getRuntime()
+                    .recordCommandQueuedInNativeBatch(commandSessionId, commandSequence);
         }
         if (shouldPostImmediate) {
             mMainHandler.removeCallbacks(mFlushTikTokBatchRunnable);
@@ -1464,14 +1484,64 @@ public class FloatingCompanionPlugin extends Plugin {
             }
         });
         recordDrainedCommandDispatchOutcome(drained, sessionId, executed, hadBridge[0], emitted[0], false);
+        boolean requeuedForRetry = false;
         if (executed && !emitted[0]) {
             synchronized (mBatchLock) {
                 if (mBatchSessionEpoch == batchEpoch) {
                     mDroppedPendingCount += dropped;
                     mCoalescedViewerCount += coalesced;
+                    // Event fallback JS yang belum diterima WebView WAJIB dikembalikan ke
+                    // antrean: tanpa ini emit yang gagal menghapus TTS/SFX secara permanen.
+                    requeuedForRetry = requeueUndeliveredFallbackLocked(drained);
                 }
             }
         }
+        if (requeuedForRetry) {
+            synchronized (mBatchLock) {
+                if (!mBatchFlushScheduled) {
+                    mBatchFlushScheduled = true;
+                    mMainHandler.postDelayed(mFlushTikTokBatchRunnable, EVENT_BATCH_JS_RETRY_DELAY_MS);
+                }
+            }
+        }
+    }
+
+    /**
+     * Mengembalikan event fallback JS yang emit-nya GAGAL ke antrean batch agar tidak
+     * hilang. Hanya event yang masih berutang efek di ledger (JS belum menerima) yang
+     * diulang, dan percobaannya dibatasi agar WebView yang benar-benar mati tidak
+     * memicu loop pengiriman tanpa akhir.
+     *
+     * Dipanggil hanya saat memegang mBatchLock.
+     *
+     * @return true bila minimal satu event dikembalikan ke antrean.
+     */
+    private boolean requeueUndeliveredFallbackLocked(@NonNull List<JSONObject> drained) {
+        NativeLiveRuntime runtime = obtainLiveRuntime().getRuntime();
+        long fallbackSession = sEventBuffer.getCurrentSessionId();
+        boolean requeued = false;
+        for (JSONObject evt : drained) {
+            long sessionId = evt.optLong("nativeSessionId", fallbackSession);
+            long sequence = evt.optLong("nativeSequence", 0L);
+            if (!runtime.isJsOwed(sessionId, sequence)) {
+                continue;
+            }
+            int attempts = evt.optInt(FIELD_JS_DELIVERY_RETRY, 0);
+            if (attempts >= MAX_JS_DELIVERY_RETRIES) {
+                continue;
+            }
+            try {
+                evt.put(FIELD_JS_DELIVERY_RETRY, attempts + 1);
+            } catch (JSONException ignored) {
+            }
+            if (mPendingEventQueue.size() >= EVENT_BATCH_PENDING_CAPACITY) {
+                // Antrean penuh: retry TIDAK boleh mendorong keluar event baru yang lebih penting.
+                break;
+            }
+            mPendingEventQueue.addLast(evt);
+            requeued = true;
+        }
+        return requeued;
     }
 
     private static void recordDrainedCommandDispatchOutcome(
@@ -1482,8 +1552,21 @@ public class FloatingCompanionPlugin extends Plugin {
             boolean emitted,
             boolean supersededBeforeGate
     ) {
-        NativeLiveRuntime runtime = obtainLiveRuntime().getRuntime();
+        NativeLiveSideEffectBridge bridge = obtainLiveRuntime();
+        NativeLiveRuntime runtime = bridge.getRuntime();
+        String fallbackFailureReason = (supersededBeforeGate || !executed)
+                ? "batch-epoch-superseded"
+                : (hadBridge ? "js-batch-emit-failed" : "webview-bridge-null");
         for (JSONObject evt : drained) {
+            // Utang efek fallback JS hanya lunas bila batch benar-benar sampai ke WebView.
+            // Bila emit gagal/dibatalkan, event TETAP berstatus JS_OWED di ledger sehingga
+            // pengiriman berikutnya men-dispatch ulang (tidak hilang) dan tetap tidak
+            // menjalankan efek dua kali setelah WebView mengonfirmasi penerimaan.
+            if (emitted) {
+                bridge.markDeliveredToJs(evt);
+            } else {
+                bridge.markJsDeliveryFailed(evt, fallbackFailureReason);
+            }
             if (!isChatCommandEvent(evt)) {
                 continue;
             }

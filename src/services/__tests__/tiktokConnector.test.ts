@@ -2416,7 +2416,7 @@ async function runBatch3bReplayAndIsolationTests(): Promise<void> {
       assert(
         cmdTraces.some(
           (t) =>
-            t.msgId === 'stale_chat_5' &&
+            t.nativeSequence === 5 &&
             t.staleIpcBacklog === true &&
             t.commandsAllowed === true &&
             t.ttsAllowed === false &&
@@ -2426,6 +2426,16 @@ async function runBatch3bReplayAndIsolationTests(): Promise<void> {
         ),
         'Case 17: getCommandDiagnostics() records staleIpcBacklog + commandsAllowed=true + bus dispatch stage trace'
       );
+      const staleTrace = cmdTraces.find((t) => t.nativeSequence === 5) as
+        | Record<string, unknown>
+        | undefined;
+      assert(Boolean(staleTrace), 'Case 17b: trace found for privacy check');
+      for (const forbidden of ['msgId', 'username', 'eventId']) {
+        assert(
+          !(forbidden in (staleTrace || {})),
+          `Case 17b: trace must not store ${forbidden}`
+        );
+      }
     } finally {
       unsubNormal();
       unsubReplay();

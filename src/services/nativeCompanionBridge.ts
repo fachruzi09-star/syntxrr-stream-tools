@@ -1008,6 +1008,10 @@ export interface BackgroundRuntimeConfigResult {
 }
 
 export interface NativeCommandDispatchTelemetry {
+  /** Native hanya menerima event chat '!' (bukan bukti JS memproses). */
+  cmdReceivedNative: number;
+  /** Perintah masuk antrean batch native (belum tentu terkirim). */
+  cmdQueuedInNativeBatch: number;
   cmdDispatchedToJs: number;
   cmdBufferedNativeOnly: number;
   cmdDispatchFailed: number;
@@ -1100,6 +1104,8 @@ export async function getBackgroundRuntimeStats(): Promise<BackgroundRuntimeStat
           : 0,
       stats,
       commandDispatch: {
+        cmdReceivedNative: readFiniteCounter(stats, 'cmdReceivedNative'),
+        cmdQueuedInNativeBatch: readFiniteCounter(stats, 'cmdQueuedInNativeBatch'),
         cmdDispatchedToJs: readFiniteCounter(stats, 'cmdDispatchedToJs'),
         cmdBufferedNativeOnly: readFiniteCounter(stats, 'cmdBufferedNativeOnly'),
         cmdDispatchFailed: readFiniteCounter(stats, 'cmdDispatchFailed'),

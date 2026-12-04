@@ -2119,8 +2119,15 @@ export class AudiusCatalogAdapter implements MusicCatalogAdapter {
     if (!cleanQuery) return [];
 
     const hosts = await this.resolveDiscoveryHosts();
-    if (hosts.length === 0) return [];
+    if (hosts.length === 0) {
+      // Discovery gagal total: ini kegagalan provider, bukan katalog kosong.
+      throw new Error(
+        'Discovery Audius tidak tersedia (api.audius.co gagal atau tidak mengembalikan host).',
+      );
+    }
 
+    let lastError: Error | null = null;
+    let sawSuccessfulResponse = false;
     for (const host of hosts.slice(0, 2)) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), SEARCH_TIMEOUT_MS);
@@ -2130,7 +2137,11 @@ export class AudiusCatalogAdapter implements MusicCatalogAdapter {
         searchUrl.searchParams.set('app_name', AUDIUS_APP_NAME);
 
         const res = await fetch(searchUrl.toString(), { signal: controller.signal });
-        if (!res.ok) continue;
+        if (!res.ok) {
+          lastError = new Error(`Host discovery Audius membalas HTTP ${res.status}.`);
+          continue;
+        }
+        sawSuccessfulResponse = true;
         const payload = (await res.json()) as { data?: AudiusTrackResult[] };
         const items = Array.isArray(payload?.data) ? payload.data : [];
 
@@ -2141,14 +2152,22 @@ export class AudiusCatalogAdapter implements MusicCatalogAdapter {
           if (scoreTrackRelevance(candidate, cleanQuery) <= 0) continue;
           results.push(candidate);
         }
-        return results;
-      } catch {
-        // try next discovery host
+        if (results.length > 0) return results;
+        // HTTP 200 tetapi nol track relevan bukan bukti katalog kosong: host discovery
+        // berikutnya bisa memakai katalog berbeda, jadi fallback harus tetap berjalan.
+        continue;
+      } catch (error) {
+        // Simpan kegagalan agar bisa dilaporkan bila semua host gagal dihubungi.
+        lastError = error instanceof Error ? error : new Error('Permintaan katalog Audius gagal.');
       } finally {
         clearTimeout(timer);
       }
     }
 
+    if (!sawSuccessfulResponse && lastError) {
+      // Tidak ada host yang menjawab sukses: jangan samarkan sebagai hasil kosong.
+      throw lastError;
+    }
     return [];
   }
 
@@ -2580,10 +2599,25 @@ export class YouTubeDiscoveryAdapter implements MusicCatalogAdapter {
       }));
     }
 
-    if (!ytm.success && !ytm.isKeyMissing) return [];
+    // Kegagalan API YouTube Music yang nyata (kuota/403/jaringan) tidak boleh disamarkan
+    // menjadi hasil kosong, tetapi juga tidak boleh memicu panggilan YouTube kedua yang
+    // membakar kuota (kebijakan yang diuji di youtubeMusicSongRequest.test.ts).
+    // Jadi: laporkan sebagai kegagalan provider, orchestrator yang menampilkannya.
+    if (!ytm.success && !ytm.isKeyMissing) {
+      throw new Error('Discovery YouTube gagal: YouTube Music merespons tanpa sukses.');
+    }
 
     const yt = await YouTubeService.searchCatalog(query.trim(), apiKey);
-    if (!yt.success || yt.results.length === 0) return [];
+    if (!yt.success) {
+      const ytError =
+        typeof (yt as { error?: unknown }).error === 'string'
+          ? ((yt as { error?: string }).error as string)
+          : '';
+      throw new Error(
+        `Discovery YouTube gagal${ytError ? `: ${ytError}` : ' (respons API tidak sukses)'}.`,
+      );
+    }
+    if (yt.results.length === 0) return [];
     return yt.results.map((item) => {
       const artist = extractYouTubeMusicArtist(item.channelTitle);
       return {
@@ -2672,7 +2706,11 @@ export class SpotifyDiscoveryAdapter implements MusicCatalogAdapter {
     const token = context.spotifyAccessToken?.trim();
     if (!token || !query.trim()) return [];
     const sp = await SpotifyService.searchCatalog(query.trim(), token);
-    if (!sp.success || sp.results.length === 0) return [];
+    if (!sp.success) {
+      // Token kedaluwarsa / 401 / jaringan tidak boleh terlihat seperti katalog kosong.
+      throw new Error('Discovery Spotify gagal: respons API tidak sukses.');
+    }
+    if (sp.results.length === 0) return [];
 
     return sp.results.map((item) => ({
       trackId: `sp_${item.id}`,
@@ -2743,6 +2781,11 @@ export interface CatalogRejectionSummary {
   metadataOnlyCount: number;
 }
 
+export interface CatalogProviderFailure {
+  provider: string;
+  reason: string;
+}
+
 export interface CatalogSearchSummary {
   bestTrack: NormalizedTrack | null;
   bestPlayable: NormalizedTrack | null;
@@ -2752,6 +2795,30 @@ export interface CatalogSearchSummary {
   failureCategory?: CatalogFailureCategory;
   rejectionSummary?: CatalogRejectionSummary;
   errorMessage?: string;
+  /** Provider yang gagal dihubungi (bukan hasil kosong). Reason sudah disanitasi. */
+  providerFailures?: CatalogProviderFailure[];
+}
+
+/**
+ * Pesan error provider tidak boleh membawa URL stream, token, atau API key ke UI.
+ */
+function sanitizeProviderFailureReason(error: unknown): string {
+  const raw =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+      ? error
+      : '';
+  const cleaned = raw
+    .replace(/\bhttps?:\/\/\S+/gi, '[url]')
+    .replace(
+      /\b(api[_-]?key|access_token|refresh_token|token|secret|authorization|signature|sig)\b\s*[:=]\s*\S+/gi,
+      '$1=[redacted]',
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return 'Provider gagal tanpa pesan error.';
+  return cleaned.length > 120 ? `${cleaned.slice(0, 120)}...` : cleaned;
 }
 
 function classifyTrackRejectionCategory(track: NormalizedTrack): TrackRejectionCategory {
@@ -2836,29 +2903,30 @@ export class MusicCatalogOrchestrator {
       this.spotifyAdapter,
     ];
 
+    // Kegagalan provider dicatat terpisah dari hasil kosong. Sebelumnya semua error
+    // disamarkan menjadi `[]` sehingga UI melaporkan "lagu tidak ditemukan" padahal
+    // provider tidak pernah menjawab.
+    const providerFailures: CatalogProviderFailure[] = [];
+    const runAdapter = async (
+      adapter: MusicCatalogAdapter,
+      query: string,
+    ): Promise<NormalizedTrack[]> => {
+      const st = adapter.getProviderStatus(context);
+      if (!st.enabled) return [];
+      try {
+        return await adapter.search(query, context);
+      } catch (error) {
+        providerFailures.push({
+          provider: adapter.id,
+          reason: sanitizeProviderFailureReason(error),
+        });
+        return [];
+      }
+    };
+
     const [playableGroups, discoveryGroups] = await Promise.all([
-      Promise.all(
-        playableAdapters.map(async (adapter) => {
-          const st = adapter.getProviderStatus(context);
-          if (!st.enabled) return [] as NormalizedTrack[];
-          try {
-            return await adapter.search(cleanQuery, context);
-          } catch {
-            return [] as NormalizedTrack[];
-          }
-        })
-      ),
-      Promise.all(
-        discoveryAdapters.map(async (adapter) => {
-          const st = adapter.getProviderStatus(context);
-          if (!st.enabled) return [] as NormalizedTrack[];
-          try {
-            return await adapter.search(cleanQuery, context);
-          } catch {
-            return [] as NormalizedTrack[];
-          }
-        })
-      ),
+      Promise.all(playableAdapters.map((adapter) => runAdapter(adapter, cleanQuery))),
+      Promise.all(discoveryAdapters.map((adapter) => runAdapter(adapter, cleanQuery))),
     ]);
 
     const allCandidates: NormalizedTrack[] = [
@@ -2877,24 +2945,18 @@ export class MusicCatalogOrchestrator {
         const crossResults = (
           await Promise.all(
             playableAdapters.map(async (adapter) => {
-              const st = adapter.getProviderStatus(context);
-              if (!st.enabled) return [] as NormalizedTrack[];
-              try {
-                const found = await adapter.search(canonicalQuery, context);
-                return found.filter((cand) => {
-                  const candTitle = normalizeCatalogText(cand.title);
-                  const discTitle = normalizeCatalogText(topDiscovery.title);
-                  const candArtist = normalizeCatalogText(cand.artist);
-                  const discArtist = normalizeCatalogText(topDiscovery.artist);
-                  const titleSimilar =
-                    candTitle === discTitle || candTitle.includes(discTitle) || discTitle.includes(candTitle);
-                  const artistSimilar =
-                    candArtist === discArtist || candArtist.includes(discArtist) || discArtist.includes(candArtist);
-                  return titleSimilar && artistSimilar;
-                });
-              } catch {
-                return [] as NormalizedTrack[];
-              }
+              const found = await runAdapter(adapter, canonicalQuery);
+              return found.filter((cand) => {
+                const candTitle = normalizeCatalogText(cand.title);
+                const discTitle = normalizeCatalogText(topDiscovery.title);
+                const candArtist = normalizeCatalogText(cand.artist);
+                const discArtist = normalizeCatalogText(topDiscovery.artist);
+                const titleSimilar =
+                  candTitle === discTitle || candTitle.includes(discTitle) || discTitle.includes(candTitle);
+                const artistSimilar =
+                  candArtist === discArtist || candArtist.includes(discArtist) || discArtist.includes(candArtist);
+                return titleSimilar && artistSimilar;
+              });
             })
           )
         ).flat();
@@ -2919,14 +2981,34 @@ export class MusicCatalogOrchestrator {
       const anyPlayableEnabled = providerStatuses.some(
         (s) => s.supportsPlayableAudio && s.enabled
       );
+      const enabledStatuses = providerStatuses.filter((s) => s.enabled);
+      const failedProviderNames = [
+        ...new Set(
+          providerFailures.map((failure) => {
+            const status = providerStatuses.find((s) => s.id === failure.provider);
+            return status?.name || failure.provider;
+          }),
+        ),
+      ];
+      const failedProviderIds = new Set(providerFailures.map((failure) => failure.provider));
+      const allEnabledFailed =
+        enabledStatuses.length > 0 && failedProviderIds.size >= enabledStatuses.length;
+
       if (!anyDiscoveryConfigured && !anyPlayableEnabled) {
         errorMessage =
           'Semua provider musik sedang nonaktif. Aktifkan katalog audio full-length (Audio Lokal / Backend / Jamendo / Audius Open CC / Wikimedia CC / Open CC).';
+      } else if (allEnabledFailed) {
+        errorMessage = `Provider katalog aktif gagal dihubungi (${failedProviderNames.join(
+          ', ',
+        )}). Ini bukan berarti lagu tidak tersedia — periksa koneksi lalu coba lagi.`;
       } else {
-        errorMessage = `Lagu "${cleanQuery}" tidak ditemukan di provider katalog aktif (${providerStatuses
-          .filter((s) => s.enabled)
+        const baseMessage = `Lagu "${cleanQuery}" tidak ditemukan di provider katalog aktif (${enabledStatuses
           .map((s) => s.name)
           .join(', ')}).`;
+        errorMessage =
+          failedProviderNames.length > 0
+            ? `${baseMessage} Provider yang gagal dihubungi: ${failedProviderNames.join(', ')}.`
+            : baseMessage;
       }
     } else if (!bestPlayable) {
       const counts: CatalogRejectionSummary = {
@@ -2965,6 +3047,16 @@ export class MusicCatalogOrchestrator {
       }
     }
 
+    const uniqueProviderFailures: CatalogProviderFailure[] = [];
+    const seenFailureKeys = new Set<string>();
+    for (const failure of providerFailures) {
+      const key = `${failure.provider}::${failure.reason}`;
+      if (seenFailureKeys.has(key)) continue;
+      seenFailureKeys.add(key);
+      uniqueProviderFailures.push(failure);
+      if (uniqueProviderFailures.length >= 8) break;
+    }
+
     return {
       bestTrack,
       bestPlayable,
@@ -2974,6 +3066,7 @@ export class MusicCatalogOrchestrator {
       ...(failureCategory ? { failureCategory } : {}),
       ...(rejectionSummary ? { rejectionSummary } : {}),
       errorMessage,
+      ...(uniqueProviderFailures.length > 0 ? { providerFailures: uniqueProviderFailures } : {}),
     };
   }
 
