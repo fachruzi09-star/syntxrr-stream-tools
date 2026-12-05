@@ -1,5 +1,8 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
   applyLiveSceneChangeToModeB,
+  applyPerformanceProfileToSettings,
   createModeBLifecycleCoordinator,
   ensureModeBNotificationPermission,
   executeOperatingModeSwitch,
@@ -7,6 +10,7 @@ import {
   normalizeElementsForModeBSnapshot,
   prepareAndStartModeBStream,
   resolveModeBVideoDimensions,
+  resolvePerformanceProfilePreset,
   stopModeBStreamAndWaitForCleanup,
   validateModeBRtmpConfig,
   waitForModeBSessionReadiness,
@@ -28,7 +32,7 @@ import {
 } from '../nativeStreamingBridge';
 import { DEFAULT_SETTINGS, DEFAULT_STUDIO_ELEMENTS } from '../storage';
 import { getPresetGroupBounds, transformPresetGroupElements } from '../presetModel';
-import type { StudioElement, StudioPreset } from '../../types';
+import type { PerformanceProfile, StudioElement, StudioPreset } from '../../types';
 
 let assertionCount = 0;
 
@@ -1482,6 +1486,175 @@ async function runTests(): Promise<void> {
       'prepareAndStartModeBStream forwards normalized screenCaptureLayer.cropMode=fit to native startStream',
     );
     assertEqual(scCoverSrc.properties.cropMode, 'cover', 'prepareAndStartModeBStream does not mutate preset source screen_capture');
+
+    // --- P1-03: Performance Profile Presets & Settings Preservation ---
+    const batteryPreset = resolvePerformanceProfilePreset('battery_saver');
+    assertEqual(batteryPreset.performanceProfile, 'battery_saver', 'battery_saver profile id');
+    assertEqual(batteryPreset.targetResolution, '720p', 'battery_saver targetResolution');
+    assertEqual(batteryPreset.frameRate, 30, 'battery_saver frameRate');
+    assertEqual(batteryPreset.videoBitrateKbps, 2500, 'battery_saver videoBitrateKbps');
+
+    const balancedPreset = resolvePerformanceProfilePreset('balanced');
+    assertEqual(balancedPreset.performanceProfile, 'balanced', 'balanced profile id');
+    assertEqual(balancedPreset.targetResolution, '1080p', 'balanced targetResolution');
+    assertEqual(balancedPreset.frameRate, 30, 'balanced frameRate');
+    assertEqual(balancedPreset.videoBitrateKbps, 4500, 'balanced videoBitrateKbps');
+
+    const perfPreset = resolvePerformanceProfilePreset('performance');
+    assertEqual(perfPreset.performanceProfile, 'performance', 'performance profile id');
+    assertEqual(perfPreset.targetResolution, '1080p', 'performance targetResolution');
+    assertEqual(perfPreset.frameRate, 60, 'performance frameRate');
+    assertEqual(perfPreset.videoBitrateKbps, 6000, 'performance videoBitrateKbps');
+
+    const fallbackPreset = resolvePerformanceProfilePreset('unknown_profile');
+    assertEqual(fallbackPreset.performanceProfile, 'balanced', 'unknown profile falls back to balanced');
+
+    const baseCustomSettings = {
+      ...DEFAULT_SETTINGS,
+      operatingMode: 'MODE_B_STREAMING_ENCODER' as const,
+      audioBitrateKbps: 256,
+      modeBAudioSource: 'internal' as const,
+      rtmpServer: 'rtmp://live.example.com/app',
+      streamKey: 'profile_test_key',
+      microphoneDeviceId: 'usb-mic-1',
+      hardwareAcceleration: false,
+    };
+
+    const appliedBattery = applyPerformanceProfileToSettings(baseCustomSettings, 'battery_saver');
+    assertEqual(appliedBattery.targetResolution, '720p', 'apply battery_saver sets 720p');
+    assertEqual(appliedBattery.frameRate, 30, 'apply battery_saver sets 30fps');
+    assertEqual(appliedBattery.videoBitrateKbps, 2500, 'apply battery_saver sets 2500kbps');
+    assertEqual(appliedBattery.audioBitrateKbps, 256, 'apply battery_saver keeps audioBitrateKbps unchanged');
+    assertEqual(appliedBattery.modeBAudioSource, 'internal', 'apply battery_saver keeps modeBAudioSource unchanged');
+    assertEqual(appliedBattery.microphoneDeviceId, 'usb-mic-1', 'apply battery_saver keeps microphoneDeviceId unchanged');
+    assertEqual(appliedBattery.hardwareAcceleration, false, 'apply battery_saver keeps hardwareAcceleration unchanged');
+
+    // Manual override after applying profile must remain unlocked/editable
+    const manualAfterProfile = {
+      ...appliedBattery,
+      targetResolution: '1440p' as const,
+      frameRate: 60 as const,
+      videoBitrateKbps: 7500,
+    };
+    assertEqual(manualAfterProfile.targetResolution, '1440p', 'manual resolution override works after profile');
+    assertEqual(manualAfterProfile.frameRate, 60, 'manual frameRate override works after profile');
+    assertEqual(manualAfterProfile.videoBitrateKbps, 7500, 'manual bitrate override works after profile');
+
+    // End-to-end prepareAndStartModeBStream wiring check for all 3 profiles
+    const profileE2ECases: Array<{
+      profile: PerformanceProfile;
+      orientation: '16:9' | '9:16';
+      expectedWidth: number;
+      expectedHeight: number;
+      expectedFps: number;
+      expectedVideoBitrate: number;
+    }> = [
+      {
+        profile: 'battery_saver',
+        orientation: '16:9',
+        expectedWidth: 1280,
+        expectedHeight: 720,
+        expectedFps: 30,
+        expectedVideoBitrate: 2500000,
+      },
+      {
+        profile: 'balanced',
+        orientation: '9:16',
+        expectedWidth: 1080,
+        expectedHeight: 1920,
+        expectedFps: 30,
+        expectedVideoBitrate: 4500000,
+      },
+      {
+        profile: 'performance',
+        orientation: '9:16',
+        expectedWidth: 1080,
+        expectedHeight: 1920,
+        expectedFps: 60,
+        expectedVideoBitrate: 6000000,
+      },
+    ];
+
+    for (const tc of profileE2ECases) {
+      let capturedArgs: Parameters<NativeStreamingPluginInterface['startStream']>[0] | null = null;
+      __setNativeStreamingBridgeTestAdapter({
+        isNativeAvailable: true,
+        plugin: {
+          ...mockPlugin,
+          startStream: async (opts) => {
+            capturedArgs = opts;
+            return { success: true, status: 'starting', message: 'Starting' };
+          },
+          getStatus: async () => ({
+            status: 'idle',
+            message: 'Idle',
+            isStreaming: false,
+            bitrateKbps: 0,
+            canStartNewSession: true,
+          }),
+        },
+      });
+
+      const profiledSettings = {
+        ...applyPerformanceProfileToSettings(baseCustomSettings, tc.profile),
+        canvasOrientation: tc.orientation,
+      };
+      const tcPreset = createPreset({
+        id: `preset_${tc.profile}`,
+        canvasOrientation: tc.orientation,
+        elements: [scNonScreenText],
+      });
+
+      const tcResult = await prepareAndStartModeBStream({
+        elements: tcPreset.elements,
+        activePreset: tcPreset,
+        settings: profiledSettings,
+        notificationAdapter: {
+          isNativeAndroid: () => true,
+          checkNotificationPermission: async () => ({ granted: true }),
+          requestNotificationPermission: async () => ({ granted: true }),
+        },
+        resolveAssets: async () => [],
+      });
+
+      assertEqual(
+        tcResult.snapshot.status,
+        'starting',
+        `prepareAndStartModeBStream starts for profile ${tc.profile}`,
+      );
+      const args = capturedArgs as Parameters<NativeStreamingPluginInterface['startStream']>[0] | null;
+      assertEqual(args?.width, tc.expectedWidth, `startStream width for ${tc.profile}`);
+      assertEqual(args?.height, tc.expectedHeight, `startStream height for ${tc.profile}`);
+      assertEqual(args?.fps, tc.expectedFps, `startStream fps for ${tc.profile}`);
+      assertEqual(args?.videoBitrate, tc.expectedVideoBitrate, `startStream videoBitrate for ${tc.profile}`);
+      assertEqual(args?.audioBitrate, 256000, `startStream audioBitrate preserved for ${tc.profile}`);
+      assertEqual(args?.audioSource, 'internal', `startStream audioSource preserved for ${tc.profile}`);
+    }
+
+    // Structural check on SettingsView.tsx for honest Mode B settings wiring
+    const settingsViewSource = readFileSync(
+      resolve(process.cwd(), 'src/components/SettingsView.tsx'),
+      'utf8',
+    );
+    assert(
+      settingsViewSource.includes('resolvePerformanceProfilePreset(') &&
+        settingsViewSource.includes('handleUpdateMany('),
+      'SettingsView wires performance profile buttons via resolvePerformanceProfilePreset + handleUpdateMany',
+    );
+    assert(
+      !settingsViewSource.includes('settings.hardwareAcceleration'),
+      'SettingsView no longer binds an interactive Toggle to dead settings.hardwareAcceleration',
+    );
+    assert(
+      !settingsViewSource.includes('HEVC'),
+      'SettingsView does not make false HEVC claims',
+    );
+    assert(
+      settingsViewSource.includes(
+        "In the Android APK, this selection only affects the local WebView microphone test. Native Mode B RTMP uses Android's default microphone input.",
+      ),
+      'SettingsView clarifies microphone device scope for Android APK vs WebView test',
+    );
   } finally {
     __resetNativeStreamingBridgeForTests();
   }

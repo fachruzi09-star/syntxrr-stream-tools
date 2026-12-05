@@ -9,7 +9,10 @@ import {
   ModeBAudioSource,
 } from '../types';
 import { isHapticSupported, vibrateNow } from '../services/haptics';
-import { validateModeBRtmpConfig } from '../services/modeBController';
+import {
+  resolvePerformanceProfilePreset,
+  validateModeBRtmpConfig,
+} from '../services/modeBController';
 import {
   Monitor,
   Cpu,
@@ -1563,6 +1566,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </label>
                       <StatusBadge status="functional" />
                     </div>
+                    <p className="text-[10px] text-[var(--app-text-muted)] leading-snug">
+                      {isEnglish
+                        ? "In the Android APK, this selection only affects the local WebView microphone test. Native Mode B RTMP uses Android's default microphone input."
+                        : 'Di APK Android, pilihan ini hanya memengaruhi uji mikrofon WebView lokal. RTMP Mode B native menggunakan input mikrofon default Android.'}
+                    </p>
                     <div className="flex items-center gap-1.5">
                       <select
                         value={settings.microphoneDeviceId ?? ''}
@@ -1635,7 +1643,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                   {nativeAndroid && (
                     <p className="text-[10px] text-[var(--app-text-muted)] leading-snug">
-                      Di APK Android, opsi DSP ini hanya memengaruhi pengujian mikrofon WebView dan tidak mengatur pipeline encoder RTMP native.
+                      {isEnglish
+                        ? 'In the Android APK, these DSP options only affect the WebView microphone test and do not configure the native RTMP encoder pipeline.'
+                        : 'Di APK Android, opsi DSP ini hanya memengaruhi pengujian mikrofon WebView dan tidak mengatur pipeline encoder RTMP native.'}
                     </p>
                   )}
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -2192,10 +2202,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   )}
                 </div>
 
-                {/* Performance Profile & Hardware GPU */}
-                <div className="py-2.5 space-y-2">
-                  <div className="text-xs font-bold text-[var(--app-text)]">
-                    {t('settings.profile.title', 'Profil Performa & Hardware')}
+                {/* Performance Profile & Automatic Codec Selection Status */}
+                <div className="py-2.5 space-y-2.5">
+                  <div>
+                    <div className="text-xs font-bold text-[var(--app-text)]">
+                      {t('settings.profile.title', 'Profil Performa & Hardware')}
+                    </div>
+                    <p className="text-[11px] text-[var(--app-text-muted)] mt-0.5 leading-snug">
+                      {isEnglish
+                        ? 'Selecting a profile applies preset resolution, FPS, and video bitrate (audio bitrate stays unchanged). Manual controls above remain editable.'
+                        : 'Memilih profil langsung menerapkan preset resolusi, FPS, dan bitrate video (bitrate audio tetap). Kontrol manual di atas tetap bebas disesuaikan.'}
+                    </p>
                   </div>
                   <div className="grid grid-cols-3 gap-1.5">
                     {(
@@ -2203,19 +2220,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         {
                           id: 'battery_saver',
                           name: t('settings.profile.battery', 'Hemat'),
-                          desc: isEnglish ? 'Stable temp' : 'Suhu stabil',
+                          desc: '720p · 30fps · 2500k',
                           icon: Battery,
                         },
                         {
                           id: 'balanced',
                           name: t('settings.profile.balanced', 'Seimbang'),
-                          desc: isEnglish ? 'Long 1080p' : '1080p stabil',
+                          desc: '1080p · 30fps · 4500k',
                           icon: Cpu,
                         },
                         {
                           id: 'performance',
                           name: t('settings.profile.performance', 'Maksimal'),
-                          desc: isEnglish ? 'Low latency' : 'Latensi rendah',
+                          desc: '1080p · 60fps · 6000k',
                           icon: Flame,
                         },
                       ] as const
@@ -2226,9 +2243,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         <button
                           key={profile.id}
                           type="button"
-                          onClick={() =>
-                            handleUpdate('performanceProfile', profile.id as PerformanceProfile)
-                          }
+                          onClick={() => {
+                            const preset = resolvePerformanceProfilePreset(
+                              profile.id as PerformanceProfile
+                            );
+                            void handleUpdateMany({
+                              performanceProfile: preset.performanceProfile,
+                              targetResolution: preset.targetResolution,
+                              frameRate: preset.frameRate,
+                              videoBitrateKbps: preset.videoBitrateKbps,
+                            });
+                          }}
                           aria-pressed={isSelected}
                           className={`btn-press min-h-[50px] p-2 rounded-lg text-left border ${
                             isSelected
@@ -2252,7 +2277,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               {profile.name}
                             </span>
                           </div>
-                          <p className="text-[10px] text-[var(--app-text-muted)] truncate mt-0.5">
+                          <p className="text-[10px] font-mono-num text-[var(--app-text-muted)] truncate mt-0.5">
                             {profile.desc}
                           </p>
                         </button>
@@ -2260,18 +2285,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     })}
                   </div>
 
-                  <FieldRow
-                    title={t('settings.gpuAccel.title', 'Akselerasi Hardware GPU')}
-                    hint={t(
-                      'settings.gpuAccel.desc',
-                      'Gunakan MediaCodec H.264 / HEVC hardware jika tersedia'
-                    )}
-                    control={
-                      <Toggle
-                        label={t('settings.gpuAccel.title', 'Akselerasi Hardware GPU')}
-                        checked={!!settings.hardwareAcceleration}
-                        onChange={(value) => handleUpdate('hardwareAcceleration', value)}
-                      />
+                  <DenseRow
+                    title={isEnglish ? 'Encoder Selection (Automatic)' : 'Seleksi Encoder (Otomatis)'}
+                    description={
+                      isEnglish
+                        ? 'Managed automatically by the Android / RootEncoder MediaCodec pipeline (FIRST_COMPATIBLE_FOUND: prioritizes compatible hardware H.264 video with fallback, plus AAC audio). Manual hardware/software switching is not exposed.'
+                        : 'Dikelola otomatis oleh pipeline Android / RootEncoder MediaCodec (prioritas encoder hardware H.264 yang kompatibel dengan fallback, serta audio AAC). Peralihan manual hardware/software tidak tersedia.'
+                    }
+                    action={
+                      <span className="shrink-0 inline-flex items-center px-2 py-0.5 rounded-md border text-[10px] font-mono-num font-semibold whitespace-nowrap bg-[var(--app-surface-muted)] border-[var(--app-border-strong)] text-[var(--app-text-secondary)]">
+                        {nativeAndroid ? 'Auto · MediaCodec' : 'Android APK Only'}
+                      </span>
                     }
                   />
                 </div>

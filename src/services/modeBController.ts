@@ -1,8 +1,10 @@
 import type {
   AppSettings,
   CanvasOrientation,
+  FrameRate,
   ModeASessionMode,
   ModeBAudioSource,
+  PerformanceProfile,
   ResolutionTarget,
   StudioElement,
   StudioPreset,
@@ -119,6 +121,62 @@ export function resolveModeBVideoDimensions(
     return { width: shortSide, height: shortSide };
   }
   return { width: shortSide, height: longSide };
+}
+
+export interface ModeBPerformanceProfileConfig {
+  performanceProfile: PerformanceProfile;
+  targetResolution: ResolutionTarget;
+  frameRate: FrameRate;
+  videoBitrateKbps: number;
+}
+
+export const MODE_B_PERFORMANCE_PROFILE_PRESETS: Record<
+  PerformanceProfile,
+  Omit<ModeBPerformanceProfileConfig, 'performanceProfile'>
+> = {
+  battery_saver: {
+    targetResolution: '720p',
+    frameRate: 30,
+    videoBitrateKbps: 2500,
+  },
+  balanced: {
+    targetResolution: '1080p',
+    frameRate: 30,
+    videoBitrateKbps: 4500,
+  },
+  performance: {
+    targetResolution: '1080p',
+    frameRate: 60,
+    videoBitrateKbps: 6000,
+  },
+};
+
+export function resolvePerformanceProfilePreset(
+  profile: PerformanceProfile | string | undefined | null,
+): ModeBPerformanceProfileConfig {
+  const normalizedProfile: PerformanceProfile =
+    profile === 'battery_saver' || profile === 'performance' ? profile : 'balanced';
+  const preset = MODE_B_PERFORMANCE_PROFILE_PRESETS[normalizedProfile];
+  return {
+    performanceProfile: normalizedProfile,
+    targetResolution: preset.targetResolution,
+    frameRate: preset.frameRate,
+    videoBitrateKbps: preset.videoBitrateKbps,
+  };
+}
+
+export function applyPerformanceProfileToSettings(
+  settings: AppSettings,
+  profile: PerformanceProfile,
+): AppSettings {
+  const preset = resolvePerformanceProfilePreset(profile);
+  return {
+    ...settings,
+    performanceProfile: preset.performanceProfile,
+    targetResolution: preset.targetResolution,
+    frameRate: preset.frameRate,
+    videoBitrateKbps: preset.videoBitrateKbps,
+  };
 }
 
 export function isModeBSessionActive(
