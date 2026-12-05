@@ -1489,7 +1489,7 @@ async function runTests(): Promise<void> {
   console.log(`modeBController.test.ts PASSED (${assertionCount} assertions)`);
 }
 
-runTests().catch((error) => {
+await runTests().catch((error) => {
   console.error(error);
   process.exit(1);
 });

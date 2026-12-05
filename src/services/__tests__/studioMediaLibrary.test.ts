@@ -305,7 +305,7 @@ async function runStudioMediaLibraryTests(): Promise<void> {
   console.log(`studioMediaLibrary: all assertions passed (${assertionCount} assertions)`);
 }
 
-runStudioMediaLibraryTests().catch((error) => {
+await runStudioMediaLibraryTests().catch((error) => {
   console.error(error);
   throw error;
 });

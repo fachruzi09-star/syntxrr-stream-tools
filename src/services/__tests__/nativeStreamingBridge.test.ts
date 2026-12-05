@@ -972,7 +972,7 @@ async function runTests(): Promise<void> {
   console.log(`Native streaming bridge tests passed: ${assertionCount} assertions.`);
 }
 
-void runTests().catch((err) => {
+await runTests().catch((err) => {
   console.error(err);
   process.exit(1);
 });

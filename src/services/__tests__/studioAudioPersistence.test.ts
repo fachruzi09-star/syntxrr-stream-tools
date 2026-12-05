@@ -899,7 +899,7 @@ async function runStudioAudioPersistenceTests(): Promise<void> {
   }
 }
 
-runStudioAudioPersistenceTests().catch((err) => {
+await runStudioAudioPersistenceTests().catch((err) => {
   console.error(err);
   process.exit(1);
 });

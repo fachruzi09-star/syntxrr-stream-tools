@@ -14,6 +14,7 @@ import {
   streamDeckService,
   DEFAULT_DECK_PAGES,
   DEFAULT_DECK_BUTTONS,
+  isDeckCommandSupportedOnHost,
 } from '../services/streamDeckService';
 import { showInAppNotice } from '../services/uiNotice';
 import {
@@ -63,6 +64,13 @@ interface StreamDeckViewProps {
   onPlaySound?: (soundId: string) => void;
   onToggleMusic?: () => void;
   onSkipMusic?: () => void;
+  onPrevMusic?: () => void;
+  isStreaming?: boolean;
+  liveBitrateKbps?: number;
+  viewerCount?: number;
+  musicMuted?: boolean;
+  musicNowPlaying?: string;
+  musicIsPlaying?: boolean;
 }
 
 export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
@@ -75,24 +83,31 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
   onPlaySound,
   onToggleMusic,
   onSkipMusic,
+  onPrevMusic,
+  isStreaming = false,
+  liveBitrateKbps,
+  viewerCount = 0,
+  musicMuted = false,
+  musicNowPlaying,
+  musicIsPlaying = false,
 }) => {
   const [role, setRole] = useState<'host' | 'remote'>('host');
   const [pairingData, setPairingData] = useState<DeckPairingData | null>(null);
   const [connectedDevices, setConnectedDevices] = useState<ConnectedRemoteDevice[]>([]);
   const [telemetry, setTelemetry] = useState<DeckTelemetry>({
-    isStreaming: false,
+    isStreaming,
     streamDurationSec: 0,
     fps: settings.frameRate,
-    bitrateKbps: settings.videoBitrateKbps,
-    cpuPercent: 28,
-    batteryPercent: 86,
-    deviceTempC: 37.2,
-    activePresetName: activePreset?.name || 'Studio Layout',
+    bitrateKbps: liveBitrateKbps ?? settings.videoBitrateKbps,
+    cpuPercent: null,
+    batteryPercent: null,
+    deviceTempC: null,
+    activePresetName: activePreset?.name || 'Belum dipilih',
     micMuted: false,
-    audioMuted: false,
-    musicNowPlaying: 'Belum memutar musik',
-    musicIsPlaying: false,
-    viewerCount: 0,
+    audioMuted: musicMuted,
+    musicNowPlaying: musicNowPlaying || 'Belum memutar musik',
+    musicIsPlaying,
+    viewerCount,
   });
 
   const [pages] = useState<DeckPage[]>(DEFAULT_DECK_PAGES);
@@ -115,6 +130,36 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
   const [mobileSheet, setMobileSheet] = useState<'pairing' | 'logs' | null>(null);
 
   useEffect(() => {
+    if (role !== 'host') return;
+    const synced: Partial<DeckTelemetry> = {
+      isStreaming,
+      fps: settings.frameRate,
+      bitrateKbps: liveBitrateKbps ?? settings.videoBitrateKbps,
+      cpuPercent: null,
+      batteryPercent: null,
+      deviceTempC: null,
+      activePresetName: activePreset?.name || 'Belum dipilih',
+      audioMuted: musicMuted,
+      musicNowPlaying: musicNowPlaying || 'Belum memutar musik',
+      musicIsPlaying,
+      viewerCount,
+    };
+    setTelemetry((prev) => ({ ...prev, ...synced }));
+    streamDeckService.updateTelemetry(synced);
+  }, [
+    role,
+    isStreaming,
+    liveBitrateKbps,
+    settings.frameRate,
+    settings.videoBitrateKbps,
+    activePreset?.name,
+    musicMuted,
+    musicNowPlaying,
+    musicIsPlaying,
+    viewerCount,
+  ]);
+
+  useEffect(() => {
     if (role === 'host') {
       const data = streamDeckService.startHost('Android Streaming Master');
       setPairingData(data);
@@ -123,52 +168,39 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
         setConnectedDevices(devices);
       });
 
-      streamDeckService.updateTelemetry({
-        activePresetName: activePreset?.name || 'Studio Layout',
-        bitrateKbps: settings.videoBitrateKbps,
-        fps: settings.frameRate,
-      });
-
       const unsubCommand = streamDeckService.onCommand((packet, reply) => {
         const timeStr = new Date().toLocaleTimeString('id-ID');
         let success = true;
         let logMessage = `Eksekusi '${packet.command}'`;
 
+        if (!isDeckCommandSupportedOnHost(packet.command)) {
+          const unsupportedMsg = `Perintah '${packet.command}' belum didukung melalui Stream Deck.`;
+          reply({
+            messageId: packet.messageId,
+            status: 'FAILED',
+            timestamp: Date.now(),
+            error: unsupportedMsg,
+          });
+          setHostLogs((prev) => [
+            { id: packet.messageId, time: timeStr, text: unsupportedMsg, success: false },
+            ...prev.slice(0, 19),
+          ]);
+          return;
+        }
+
         try {
           switch (packet.command) {
-            case 'toggle_live':
-            case 'start_live':
-            case 'stop_live':
-              logMessage = 'Toggle Siaran Langsung';
-              break;
-            case 'mute_mic':
-              logMessage = 'Toggle Mute Mikrofon';
-              setTelemetry((prev) => {
-                const updated = { ...prev, micMuted: !prev.micMuted };
-                streamDeckService.updateTelemetry(updated);
-                return updated;
-              });
-              break;
-            case 'mute_audio':
-              logMessage = 'Toggle Mute Master Audio';
-              setTelemetry((prev) => {
-                const updated = { ...prev, audioMuted: !prev.audioMuted };
-                streamDeckService.updateTelemetry(updated);
-                return updated;
-              });
-              break;
             case 'music_play_pause':
               logMessage = 'Musik Play/Pause';
               if (onToggleMusic) onToggleMusic();
-              setTelemetry((prev) => {
-                const updated = { ...prev, musicIsPlaying: !prev.musicIsPlaying };
-                streamDeckService.updateTelemetry(updated);
-                return updated;
-              });
               break;
             case 'music_skip':
               logMessage = 'Skip Lagu Musik';
               if (onSkipMusic) onSkipMusic();
+              break;
+            case 'music_prev':
+              logMessage = 'Lagu Sebelumnya';
+              if (onPrevMusic) onPrevMusic();
               break;
             case 'switch_scene':
               if (packet.payload?.presetId) {
@@ -199,9 +231,6 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
                   packet.payload.amount
                 );
               }
-              break;
-            case 'emergency_blank':
-              logMessage = 'BLACKOUT DARURAT DIAKTIFKAN';
               break;
             default:
               logMessage = `Perintah: ${packet.command}`;
@@ -247,10 +276,9 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
     }
   }, [
     role,
-    activePreset,
     operatingMode,
-    settings,
     onPlaySound,
+    onPrevMusic,
     onSelectMode,
     onSelectPreset,
     onSkipMusic,
@@ -270,29 +298,30 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
           setLastActionStatus({ id: btn.id, status: 'error', label: ack.error || 'Ditolak' });
         }
       } else {
-        if (btn.command === 'mute_mic') {
-          setTelemetry((prev) => {
-            const updated = { ...prev, micMuted: !prev.micMuted };
-            streamDeckService.updateTelemetry(updated);
-            return updated;
+        if (!isDeckCommandSupportedOnHost(btn.command)) {
+          const unsupportedMsg = `Perintah "${btn.label}" belum dihubungkan ke kontrol live/native dari Stream Deck.`;
+          setHostLogs((prev) => [
+            {
+              id: `local_err_${Date.now()}`,
+              time: new Date().toLocaleTimeString('id-ID'),
+              text: unsupportedMsg,
+              success: false,
+            },
+            ...prev.slice(0, 19),
+          ]);
+          setLastActionStatus({ id: btn.id, status: 'error', label: 'Belum didukung' });
+          showInAppNotice({
+            tone: 'warn',
+            title: 'Tombol Belum Didukung',
+            message: unsupportedMsg,
           });
-        }
-        if (btn.command === 'mute_audio') {
-          setTelemetry((prev) => {
-            const updated = { ...prev, audioMuted: !prev.audioMuted };
-            streamDeckService.updateTelemetry(updated);
-            return updated;
-          });
+          return;
         }
         if (btn.command === 'music_play_pause') {
           if (onToggleMusic) onToggleMusic();
-          setTelemetry((prev) => {
-            const updated = { ...prev, musicIsPlaying: !prev.musicIsPlaying };
-            streamDeckService.updateTelemetry(updated);
-            return updated;
-          });
         }
         if (btn.command === 'music_skip' && onSkipMusic) onSkipMusic();
+        if (btn.command === 'music_prev' && onPrevMusic) onPrevMusic();
         if (btn.command === 'switch_scene' && btn.payload?.presetId)
           onSelectPreset(btn.payload.presetId);
         if (btn.command === 'switch_mode') {
@@ -322,11 +351,11 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Gagal mengirim';
       setLastActionStatus({ id: btn.id, status: 'error', label: message });
+    } finally {
+      window.setTimeout(() => {
+        setLastActionStatus(null);
+      }, 1200);
     }
-
-    window.setTimeout(() => {
-      setLastActionStatus(null);
-    }, 1000);
   };
 
   const handleConnectRemoteDirect = () => {
@@ -466,9 +495,9 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
 
       <div className="divide-y divide-[var(--app-border)] rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs">
         <div className="flex items-center justify-between gap-2 px-3 py-2.5">
-          <span className="text-[var(--app-text-muted)]">Alamat Host</span>
-          <span className="font-mono-num font-bold text-[var(--app-accent-text)]">
-            {pairingData?.hostIp || '192.168.1.105'}:{pairingData?.port || 8080}
+          <span className="text-[var(--app-text-muted)]">Saluran Host</span>
+          <span className="font-mono-num font-bold text-[var(--app-accent-text)] truncate max-w-[190px]">
+            {pairingData?.hostIp || 'BroadcastChannel lokal'}
           </span>
         </div>
 
@@ -743,11 +772,11 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
           </span>
           <span className="hidden sm:inline-flex items-center gap-1 text-[var(--app-text-muted)]">
             <Battery className="w-3 h-3 text-[var(--app-accent-text)]" />
-            {telemetry.batteryPercent}%
+            {telemetry.batteryPercent != null ? `${telemetry.batteryPercent}%` : 'N/A'}
           </span>
           <span className="hidden sm:inline-flex items-center gap-1 text-[var(--app-text-muted)]">
             <Flame className="w-3 h-3 text-amber-400" />
-            {telemetry.deviceTempC}°C
+            {telemetry.deviceTempC != null ? `${telemetry.deviceTempC}°C` : 'N/A'}
           </span>
         </div>
       </div>
@@ -784,10 +813,10 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
               <div>
                 <h2 className="font-display text-sm font-bold text-[var(--app-text)] flex items-center gap-2">
                   <QrCode className="w-4 h-4 text-[var(--app-accent-text)]" />
-                  <span>Pairing Remote Kontrol</span>
+                  <span>Sinkronisasi Tab Lokal</span>
                 </h2>
                 <p className="text-[11px] text-[var(--app-text-muted)] mt-0.5">
-                  Pindai QR atau masukkan PIN di jaringan LAN
+                  BroadcastChannel pada browser yang sama (bukan server LAN lintas perangkat)
                 </p>
               </div>
               <span

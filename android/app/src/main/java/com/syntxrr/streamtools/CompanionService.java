@@ -959,6 +959,10 @@ public class CompanionService extends Service {
         } catch (Exception ignored) {
         }
         try {
+            NativeSongRequestManager.getInstance(getApplicationContext()).clearSession();
+        } catch (Exception ignored) {
+        }
+        try {
             FloatingCompanionPlugin.onNativeCompanionStopped(getApplicationContext());
         } catch (Exception ignored) {
         }

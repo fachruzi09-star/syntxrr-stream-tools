@@ -405,6 +405,7 @@ export interface TikTokConnectorStatus {
   roomStatus?: TikTokRoomStatus;
   username: string;
   roomId: string;
+  roomOwnerUserId?: string;
   viewerCount: number;
   totalLikeCount: number;
   message: string;
@@ -456,6 +457,8 @@ export interface StreamEvent {
   sfxAllowed?: boolean;
   /** Keputusan terpisah untuk chat command (mis. Song Request): tetap true untuk event LIVE aktif meski TTS/SFX sudah dieksekusi native. */
   commandsAllowed?: boolean;
+  /** True bila command chat sudah dijalankan langsung oleh NativeSongRequestManager saat WebView tidak aktif. */
+  nativeSongRequestHandled?: boolean;
   /** Timestamp (ms) saat event diterima lapisan native Android untuk diagnostik latensi IPC. */
   nativeReceivedAtMs?: number;
 }
@@ -825,9 +828,9 @@ export interface DeckTelemetry {
   streamDurationSec: number;
   fps: number;
   bitrateKbps: number;
-  cpuPercent: number;
-  batteryPercent: number;
-  deviceTempC: number;
+  cpuPercent: number | null;
+  batteryPercent: number | null;
+  deviceTempC: number | null;
   activePresetName: string;
   micMuted: boolean;
   audioMuted: boolean;

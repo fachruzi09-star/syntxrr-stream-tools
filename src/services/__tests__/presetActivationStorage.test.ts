@@ -611,7 +611,7 @@ async function runPresetActivationStorageTests(): Promise<void> {
   }
 }
 
-runPresetActivationStorageTests().catch((error) => {
+await runPresetActivationStorageTests().catch((error) => {
   console.error(error);
   throw error;
 });

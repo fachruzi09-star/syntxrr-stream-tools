@@ -24,11 +24,18 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 
+import android.util.Base64;
+
+import androidx.core.content.FileProvider;
+
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.File;
+import java.io.FileOutputStream;
 import java.lang.ref.WeakReference;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -257,13 +264,47 @@ public class FloatingCompanionPlugin extends Plugin {
                     // 3. Klasifikasikan ownership SEKALI di native bahkan ketika MainActivity
                     //    sedang dihancurkan, agar TTS/SFX background berjalan dan replay JS
                     //    tidak mengulang side effect ketika WebView kembali aktif.
-                    JSONObject ownedEvent = obtainLiveRuntime().stampLiveEvent(sequencedEvent);
+                    NativeLiveSideEffectBridge liveBridge = obtainLiveRuntime();
+                    JSONObject ownedEvent = liveBridge.stampLiveEvent(sequencedEvent);
                     FloatingCompanionPlugin plugin = getActivePlugin();
+                    boolean jsInteractive = liveBridge.isInteractive() && plugin != null;
+                    boolean isCommand = isChatCommandEvent(sequencedEvent);
+                    long cmdSessionId = sequencedEvent.optLong("nativeSessionId", sEventBuffer.getCurrentSessionId());
+                    long cmdSequence = sequencedEvent.optLong("nativeSequence", 0L);
+
+                    Context appCtx = sSharedAppContext;
+                    if (appCtx == null && plugin != null) {
+                        appCtx = plugin.getContext().getApplicationContext();
+                        sSharedAppContext = appCtx;
+                    }
+                    if (!jsInteractive && isCommand && appCtx != null) {
+                        NativeSongRequestManager.CommandDecision srDecision =
+                                NativeSongRequestManager.getInstance(appCtx).handleChatEventInBackground(
+                                        sequencedEvent,
+                                        TikTokLiveConnector.getInstance(appCtx),
+                                        hud
+                                );
+                        if (srDecision.handled) {
+                            try {
+                                ownedEvent.put("nativeSongRequestHandled", true);
+                                ownedEvent.put("nativeSongRequestStage", srDecision.stage);
+                                ownedEvent.put("nativeSongRequestReason", srDecision.reason);
+                            } catch (JSONException ignored) {
+                            }
+                            liveBridge.getRuntime().recordCommandProcessedByNative(
+                                    cmdSessionId,
+                                    cmdSequence,
+                                    srDecision.stage,
+                                    srDecision.reason
+                            );
+                        }
+                    }
+
                     if (plugin == null) {
-                        if (isChatCommandEvent(sequencedEvent)) {
-                            obtainLiveRuntime().getRuntime().recordCommandBufferedNativeOnly(
-                                    sequencedEvent.optLong("nativeSessionId", sEventBuffer.getCurrentSessionId()),
-                                    sequencedEvent.optLong("nativeSequence", 0L),
+                        if (isCommand && !ownedEvent.optBoolean("nativeSongRequestHandled", false)) {
+                            liveBridge.getRuntime().recordCommandBufferedNativeOnly(
+                                    cmdSessionId,
+                                    cmdSequence,
                                     "webview-plugin-detached"
                             );
                         }
@@ -327,6 +368,10 @@ public class FloatingCompanionPlugin extends Plugin {
         }
         // Service benar-benar berhenti = sesi final: retensi ACK boleh dilepas.
         clearJsAckRetentionForSessionEnd();
+        try {
+            NativeSongRequestManager.getInstance(safeContext).clearSession();
+        } catch (Exception ignored) {
+        }
         sEventBuffer.beginSession();
         // Koneksi benar-benar berakhir: ini titik eksplisit untuk memulai sesi runtime baru.
         NativeLiveSideEffectBridge sharedRuntime = sSharedLiveRuntime;
@@ -795,24 +840,37 @@ public class FloatingCompanionPlugin extends Plugin {
             public void onHudCommand(@NonNull String action, @Nullable String id, int value) {
                 FloatingCompanionPlugin plugin = getActivePlugin();
                 FloatingHudManager currentHud = getSharedHudManagerIfCreated();
+                boolean handledByNative = false;
 
                 if ("soundboard.play".equals(action)) {
                     String soundId = (id != null && !id.isEmpty()) ? id : "horn";
-                    getSharedSoundPoolManager(appContext).playSynthSound(soundId, 1.0f);
+                    handledByNative = getSharedSoundPoolManager(appContext).playLoadedOrSynth(soundId, 1.0f);
                 } else if ("music.toggle".equals(action)) {
                     applyNativeMusicCommand(currentHud, "music.toggle", value);
                 } else if ("music.next".equals(action)) {
-                    // Antrean lagu dimiliki JS; HUD hanya boleh menampilkan status menunggu,
-                    // tidak pernah mengklaim pemutaran sebelum konfirmasi native/JS.
-                    if (currentHud != null) {
+                    NativeLiveSideEffectBridge liveBridge = obtainLiveRuntime();
+                    boolean jsInteractive = liveBridge.isInteractive() && plugin != null;
+                    NativeSongRequestManager srMgr = NativeSongRequestManager.getInstance(appContext);
+                    if (!jsInteractive || srMgr.hasActiveOrQueuedTracks()) {
+                        handledByNative = srMgr.skipNextFromHostControl();
+                    }
+                    if (!handledByNative && currentHud != null) {
                         currentHud.advanceMusicQueue();
                     }
                 } else if ("music.mute".equals(action)) {
                     applyNativeMusicCommand(currentHud, "music.mute", value);
-                } else if ("music.volume".equals(action)) {
+                } else if ("music.volume".equals(action) || "mixer.music".equals(action)) {
                     applyNativeMusicCommand(currentHud, "music.volume", value);
-                } else if ("mixer.sfx".equals(action)) {
-                    getSharedSoundPoolManager(appContext).setMasterVolume(value / 100.0f);
+                    handledByNative = true;
+                } else if ("mixer.sfx".equals(action) || "soundboard.volume".equals(action)) {
+                    getSharedSoundPoolManager(appContext).setMasterVolume(Math.max(0, Math.min(100, value)) / 100.0f);
+                    handledByNative = true;
+                } else if ("mixer.tts".equals(action) || "tts.volume".equals(action)) {
+                    NativeTtsManager bgTts = sSharedBackgroundTts;
+                    if (bgTts != null) {
+                        bgTts.setVolume(Math.max(0, Math.min(100, value)) / 100.0f);
+                    }
+                    handledByNative = true;
                 } else if ("chat.tab".equals(action)) {
                     if (currentHud == null || !currentHud.selectChatTab(id)) {
                         return;
@@ -830,6 +888,7 @@ public class FloatingCompanionPlugin extends Plugin {
                         data.put("id", id);
                     }
                     data.put("value", value);
+                    data.put("handledByNative", handledByNative);
                     plugin.emitToJs("hudCommand", data);
                 }
             }
@@ -1073,6 +1132,26 @@ public class FloatingCompanionPlugin extends Plugin {
         }
     }
 
+    @Nullable
+    private static List<String> readEnabledPanelsOption(@NonNull PluginCall call) {
+        JSObject data = call.getData();
+        if (data == null || !data.has("enabledPanels") || data.isNull("enabledPanels")) {
+            return null;
+        }
+        JSArray arr = call.getArray("enabledPanels");
+        if (arr == null) {
+            return null;
+        }
+        List<String> list = new ArrayList<>();
+        for (int i = 0; i < arr.length(); i++) {
+            String item = arr.optString(i, "").trim();
+            if (!item.isEmpty()) {
+                list.add(item);
+            }
+        }
+        return list;
+    }
+
     @PluginMethod
     public void showFloatingHud(PluginCall call) {
         Context context = getContext();
@@ -1084,6 +1163,7 @@ public class FloatingCompanionPlugin extends Plugin {
         final int sizeDp = sizeDpOpt != null ? sizeDpOpt : 56;
         final int opacity = opacityOpt != null ? opacityOpt : 100;
         final boolean alignLeft = "left".equalsIgnoreCase(positionOpt);
+        final List<String> enabledPanels = readEnabledPanelsOption(call);
 
         // 1. Verifikasi izin overlay terlebih dahulu
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
@@ -1113,7 +1193,11 @@ public class FloatingCompanionPlugin extends Plugin {
             @Override
             public void run() {
                 try {
-                    boolean shown = getHudManager().showHud(sizeDp, opacity, alignLeft);
+                    FloatingHudManager hudMgr = getHudManager();
+                    if (enabledPanels != null) {
+                        hudMgr.setEnabledPanels(enabledPanels);
+                    }
+                    boolean shown = hudMgr.showHud(sizeDp, opacity, alignLeft);
                     JSObject ret = new JSObject();
                     ret.put("success", shown);
                     ret.put("isVisible", shown);
@@ -1140,8 +1224,12 @@ public class FloatingCompanionPlugin extends Plugin {
         final int sizeDp = sizeDpOpt != null ? sizeDpOpt : 56;
         final int opacity = opacityOpt != null ? opacityOpt : 100;
         final boolean alignLeft = "left".equalsIgnoreCase(positionOpt);
+        final List<String> enabledPanels = readEnabledPanelsOption(call);
 
         FloatingHudManager existingHud = getSharedHudManagerIfCreated();
+        if (existingHud != null && enabledPanels != null) {
+            runOnUi(() -> existingHud.setEnabledPanels(enabledPanels));
+        }
         // Belum tampil: tidak perlu membuat overlay baru, nilai akan dipakai saat showHud.
         if (existingHud == null || !existingHud.isHudVisible()) {
             JSObject ret = new JSObject();
@@ -1157,7 +1245,11 @@ public class FloatingCompanionPlugin extends Plugin {
             @Override
             public void run() {
                 try {
-                    boolean updated = getHudManager().updateHudAppearance(sizeDp, opacity, alignLeft);
+                    FloatingHudManager hudMgr = getHudManager();
+                    if (enabledPanels != null) {
+                        hudMgr.setEnabledPanels(enabledPanels);
+                    }
+                    boolean updated = hudMgr.updateHudAppearance(sizeDp, opacity, alignLeft);
                     JSObject ret = new JSObject();
                     ret.put("success", true);
                     ret.put("isVisible", true);
@@ -1959,6 +2051,7 @@ public class FloatingCompanionPlugin extends Plugin {
             if (bgTts != null) {
                 bgTts.stop();
             }
+            NativeSongRequestManager.getInstance(getContext().getApplicationContext()).clearSession();
             clearPendingTikTokEventBatch();
             clearJsAckRetentionForSessionEnd();
             sEventBuffer.beginSession();
@@ -1986,6 +2079,7 @@ public class FloatingCompanionPlugin extends Plugin {
         if (bgTts != null) {
             bgTts.stop();
         }
+        NativeSongRequestManager.getInstance(getContext().getApplicationContext()).clearSession();
         TikTokLiveConnector connector = getTikTokConnector();
         connector.disconnect("Diputuskan oleh pengguna.");
         connector.setListener(null);
@@ -2090,6 +2184,131 @@ public class FloatingCompanionPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    @PluginMethod
+    public void syncSongRequestState(PluginCall call) {
+        Context appCtx = getContext().getApplicationContext();
+        NativeSongRequestManager manager = NativeSongRequestManager.getInstance(appCtx);
+        manager.attachHudManager(getSharedHudManagerIfCreated());
+        JSObject data = call.getData();
+        if (data != null) {
+            manager.syncFromJs(data);
+        }
+        JSObject ret = new JSObject();
+        ret.put("synced", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getNativeSongRequestState(PluginCall call) {
+        Context appCtx = getContext().getApplicationContext();
+        NativeSongRequestManager manager = NativeSongRequestManager.getInstance(appCtx);
+        call.resolve(toJsObject(manager.exportAndResetDirtyState()));
+    }
+
+    @PluginMethod
+    public void syncHudCustomSounds(PluginCall call) {
+        Context appCtx = getContext().getApplicationContext();
+        NativeSoundPoolManager pool = getSharedSoundPoolManager(appCtx);
+        File dir = new File(appCtx.getCacheDir(), "hud_sounds");
+        if (!dir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+        }
+        int loadedCount = 0;
+        JSArray removeIds = call.getArray("removeIds");
+        if (removeIds != null) {
+            for (int i = 0; i < removeIds.length(); i++) {
+                String rmId = removeIds.optString(i, "").trim();
+                if (!rmId.isEmpty()) {
+                    pool.unregisterSound(rmId);
+                }
+            }
+        }
+        JSArray sounds = call.getArray("sounds");
+        if (sounds != null) {
+            for (int i = 0; i < sounds.length() && i < 32; i++) {
+                JSONObject item = sounds.optJSONObject(i);
+                if (item == null) continue;
+                String id = item.optString("id", "").trim();
+                String b64 = item.optString("dataBase64", "").trim();
+                String mime = item.optString("mimeType", "audio/mpeg").trim();
+                if (id.isEmpty() || b64.isEmpty()) continue;
+                try {
+                    byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
+                    if (bytes == null || bytes.length == 0 || bytes.length > 5 * 1024 * 1024) {
+                        continue;
+                    }
+                    String safeId = id.replaceAll("[^a-zA-Z0-9._-]", "_");
+                    String ext = mime.contains("wav") ? "wav"
+                            : mime.contains("ogg") ? "ogg"
+                            : mime.contains("m4a") || mime.contains("mp4") ? "m4a" : "mp3";
+                    File outFile = new File(dir, safeId + "." + ext);
+                    try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                        fos.write(bytes);
+                        fos.flush();
+                    }
+                    if (pool.loadSoundFile(id, outFile.getAbsolutePath())) {
+                        loadedCount++;
+                    }
+                } catch (Exception err) {
+                    Log.w(RUNTIME_TAG, "Gagal sync suara HUD " + id + ": " + err.getMessage());
+                }
+            }
+        }
+        JSObject ret = new JSObject();
+        ret.put("loaded", loadedCount);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void exportJsonFile(PluginCall call) {
+        String rawFilename = call.getString("filename", "syntxrr-export.json");
+        String content = call.getString("content", "");
+        if (content == null || content.isEmpty()) {
+            call.reject("Konten file JSON kosong.");
+            return;
+        }
+        String sanitized = (rawFilename == null ? "syntxrr-export.json" : rawFilename)
+                .replaceAll("[^a-zA-Z0-9._-]", "_");
+        if (!sanitized.toLowerCase(java.util.Locale.ROOT).endsWith(".json")) {
+            sanitized = sanitized + ".json";
+        }
+        try {
+            Context ctx = getContext();
+            File exportDir = new File(ctx.getCacheDir(), "exports");
+            if (!exportDir.exists() && !exportDir.mkdirs()) {
+                call.reject("Gagal membuat direktori cache ekspor.");
+                return;
+            }
+            File outFile = new File(exportDir, sanitized);
+            try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                fos.write(content.getBytes(StandardCharsets.UTF_8));
+                fos.flush();
+            }
+            Uri uri = FileProvider.getUriForFile(
+                    ctx,
+                    ctx.getPackageName() + ".fileprovider",
+                    outFile
+            );
+            Intent sendIntent = new Intent(Intent.ACTION_SEND);
+            sendIntent.setType("application/json");
+            sendIntent.putExtra(Intent.EXTRA_STREAM, uri);
+            sendIntent.putExtra(Intent.EXTRA_SUBJECT, sanitized);
+            sendIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+
+            Intent chooser = Intent.createChooser(sendIntent, "Bagikan / Simpan File JSON");
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(chooser);
+
+            JSObject ret = new JSObject();
+            ret.put("success", true);
+            ret.put("filename", sanitized);
+            call.resolve(ret);
+        } catch (Exception err) {
+            call.reject("Gagal mengekspor file JSON melalui Android share sheet: " + err.getMessage());
+        }
+    }
+
     /**
      * runtimeStatsJson() mengembalikan String agar runtime bebas dependensi JSON;
      * plugin mengubahnya menjadi objek sebelum dikirim ke JS.
@@ -2126,6 +2345,7 @@ public class FloatingCompanionPlugin extends Plugin {
             NativeLiveSideEffectBridge runtime = obtainLiveRuntime();
             runtime.beginSession(sEventBuffer.getCurrentSessionId());
             runtime.detachExecutors();
+            NativeSongRequestManager.getInstance(getContext().getApplicationContext()).clearSession();
 
             final FloatingHudManager hudToDestroy;
             final NativeTtsManager ttsToShutdown;

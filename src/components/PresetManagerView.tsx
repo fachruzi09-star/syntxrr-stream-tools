@@ -27,6 +27,7 @@ import {
 interface PresetManagerViewProps {
   presets: StudioPreset[];
   activePresetId: string;
+  isModeBMutationLocked?: boolean;
   onSelectPreset: (presetId: string) => void;
   onCreatePreset: (
     preset: Omit<StudioPreset, 'id' | 'createdAt'>
@@ -72,6 +73,7 @@ const AspectWireframe: React.FC<{ orientation: CanvasOrientation; active: boolea
 export const PresetManagerView: React.FC<PresetManagerViewProps> = ({
   presets,
   activePresetId,
+  isModeBMutationLocked = false,
   onSelectPreset,
   onCreatePreset,
   onCanImportPreset,
@@ -108,12 +110,29 @@ export const PresetManagerView: React.FC<PresetManagerViewProps> = ({
     return p.category === activeCategory;
   });
 
+  const notifyLockedModeB = () => {
+    setTransferNotice({
+      message:
+        'Perubahan struktur preset (buat, impor, ubah nama, duplikasi, hapus, atau ganti preset) diblokir saat siaran Mode B aktif. Hentikan siaran terlebih dahulu.',
+      tone: 'error',
+    });
+  };
+
   const handleStartRename = (preset: StudioPreset) => {
+    if (isModeBMutationLocked) {
+      notifyLockedModeB();
+      return;
+    }
     setEditingPresetId(preset.id);
     setEditingName(preset.name);
   };
 
   const handleSaveRename = (presetId: string) => {
+    if (isModeBMutationLocked) {
+      setEditingPresetId(null);
+      notifyLockedModeB();
+      return;
+    }
     if (editingName.trim()) {
       onRenamePreset(presetId, editingName.trim());
     }
@@ -156,6 +175,10 @@ export const PresetManagerView: React.FC<PresetManagerViewProps> = ({
     const file = event.target.files?.[0];
     event.target.value = '';
     if (!file || isTransferringRef.current) return;
+    if (isModeBMutationLocked) {
+      notifyLockedModeB();
+      return;
+    }
     isTransferringRef.current = true;
     setIsTransferringPreset(true);
     setTransferNotice(null);
@@ -219,6 +242,12 @@ export const PresetManagerView: React.FC<PresetManagerViewProps> = ({
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newPresetName.trim() || isTransferringRef.current) return;
+    if (isModeBMutationLocked) {
+      setCreateModalError(
+        'Pembuatan preset baru diblokir saat siaran Mode B aktif. Hentikan siaran terlebih dahulu.'
+      );
+      return;
+    }
 
     let elements: StudioElement[] = [];
 
@@ -412,8 +441,14 @@ export const PresetManagerView: React.FC<PresetManagerViewProps> = ({
             />
             <button
               type="button"
-              disabled={isTransferringPreset}
-              onClick={() => presetImportInputRef.current?.click()}
+              disabled={isTransferringPreset || isModeBMutationLocked}
+              onClick={() => {
+                if (isModeBMutationLocked) {
+                  notifyLockedModeB();
+                  return;
+                }
+                presetImportInputRef.current?.click();
+              }}
               className="btn-press min-h-[44px] px-3 rounded-xl bg-[var(--app-surface-muted)] hover:bg-[var(--app-surface-hover)] border border-[var(--app-border)] text-[var(--app-text)] font-semibold text-xs inline-flex items-center gap-1.5 disabled:opacity-50 whitespace-nowrap"
             >
               <Upload className="w-4 h-4 text-[var(--app-accent-text)]" />
@@ -421,11 +456,16 @@ export const PresetManagerView: React.FC<PresetManagerViewProps> = ({
             </button>
             <button
               type="button"
+              disabled={isModeBMutationLocked}
               onClick={() => {
+                if (isModeBMutationLocked) {
+                  notifyLockedModeB();
+                  return;
+                }
                 setCreateModalError(null);
                 setIsCreateModalOpen(true);
               }}
-              className="btn-press min-h-[44px] px-3.5 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] text-[var(--app-accent-ink)] font-bold text-xs inline-flex items-center gap-1.5 whitespace-nowrap"
+              className="btn-press min-h-[44px] px-3.5 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] disabled:opacity-50 text-[var(--app-accent-ink)] font-bold text-xs inline-flex items-center gap-1.5 whitespace-nowrap"
             >
               <Plus className="w-4 h-4" />
               <span>Buat Preset</span>
@@ -551,8 +591,9 @@ export const PresetManagerView: React.FC<PresetManagerViewProps> = ({
                           </h2>
                           <button
                             type="button"
+                            disabled={isModeBMutationLocked}
                             onClick={() => handleStartRename(preset)}
-                            className="min-w-[44px] min-h-[44px] -my-2 rounded-xl text-[var(--app-text-muted)] hover:text-[var(--app-text)] flex items-center justify-center shrink-0"
+                            className="min-w-[44px] min-h-[44px] -my-2 rounded-xl text-[var(--app-text-muted)] hover:text-[var(--app-text)] disabled:opacity-40 flex items-center justify-center shrink-0"
                             aria-label={`Ubah nama ${preset.name}`}
                           >
                             <Edit2 className="w-3.5 h-3.5" />
@@ -585,8 +626,15 @@ export const PresetManagerView: React.FC<PresetManagerViewProps> = ({
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => onDuplicatePreset(preset.id)}
-                    className="btn-press min-w-[44px] min-h-[44px] rounded-xl bg-[var(--app-surface)] hover:bg-[var(--app-surface-hover)] border border-[var(--app-border)] text-[var(--app-text-secondary)] hover:text-[var(--app-text)] flex items-center justify-center"
+                    disabled={isModeBMutationLocked}
+                    onClick={() => {
+                      if (isModeBMutationLocked) {
+                        notifyLockedModeB();
+                        return;
+                      }
+                      onDuplicatePreset(preset.id);
+                    }}
+                    className="btn-press min-w-[44px] min-h-[44px] rounded-xl bg-[var(--app-surface)] hover:bg-[var(--app-surface-hover)] border border-[var(--app-border)] text-[var(--app-text-secondary)] hover:text-[var(--app-text)] disabled:opacity-40 flex items-center justify-center"
                     aria-label={`Duplikasi ${preset.name}`}
                     title="Duplikasi Preset"
                   >
@@ -606,8 +654,15 @@ export const PresetManagerView: React.FC<PresetManagerViewProps> = ({
                   {presets.length > 1 && (
                     <button
                       type="button"
-                      onClick={() => onDeletePreset(preset.id)}
-                      className="btn-press min-w-[44px] min-h-[44px] rounded-xl bg-[var(--app-surface)] hover:bg-rose-950/60 border border-[var(--app-border)] hover:border-rose-700/60 text-[var(--app-text-muted)] hover:text-rose-300 flex items-center justify-center"
+                      disabled={isModeBMutationLocked}
+                      onClick={() => {
+                        if (isModeBMutationLocked) {
+                          notifyLockedModeB();
+                          return;
+                        }
+                        onDeletePreset(preset.id);
+                      }}
+                      className="btn-press min-w-[44px] min-h-[44px] rounded-xl bg-[var(--app-surface)] hover:bg-rose-950/60 border border-[var(--app-border)] hover:border-rose-700/60 text-[var(--app-text-muted)] hover:text-rose-300 disabled:opacity-40 flex items-center justify-center"
                       aria-label={`Hapus ${preset.name}`}
                       title="Hapus Preset"
                     >
@@ -628,8 +683,15 @@ export const PresetManagerView: React.FC<PresetManagerViewProps> = ({
                 ) : (
                   <button
                     type="button"
-                    onClick={() => onSelectPreset(preset.id)}
-                    className="btn-press min-h-[44px] px-4 rounded-xl bg-[var(--app-surface)] hover:bg-[var(--app-accent)] border border-[var(--app-border-strong)] hover:border-[var(--app-accent)] text-[var(--app-text)] hover:text-[var(--app-accent-ink)] font-bold text-xs whitespace-nowrap"
+                    disabled={isModeBMutationLocked}
+                    onClick={() => {
+                      if (isModeBMutationLocked) {
+                        notifyLockedModeB();
+                        return;
+                      }
+                      onSelectPreset(preset.id);
+                    }}
+                    className="btn-press min-h-[44px] px-4 rounded-xl bg-[var(--app-surface)] hover:bg-[var(--app-accent)] border border-[var(--app-border-strong)] hover:border-[var(--app-accent)] text-[var(--app-text)] hover:text-[var(--app-accent-ink)] disabled:opacity-40 font-bold text-xs whitespace-nowrap"
                   >
                     Gunakan Preset
                   </button>

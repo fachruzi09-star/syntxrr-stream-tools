@@ -524,7 +524,7 @@ async function runStudioPresetIntegrityTests(): Promise<void> {
   }
 }
 
-runStudioPresetIntegrityTests().catch((error) => {
+await runStudioPresetIntegrityTests().catch((error) => {
   console.error(error);
   throw error;
 });

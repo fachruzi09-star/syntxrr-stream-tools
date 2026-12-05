@@ -54,6 +54,7 @@ import {
   showFloatingHud,
   updateFloatingHud,
   hideFloatingHud,
+  type HudPanelId,
 } from '../services/nativeCompanionBridge';
 import { useTranslation } from '../i18n/I18nContext';
 import { collectSongRequestCommandTraceReport } from '../services/songRequestCommandTrace';
@@ -540,18 +541,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [commandTraceBusy, setCommandTraceBusy] = useState(false);
   const [hudMessage, setHudMessage] = useState<string | null>(null);
 
+  const resolvedHudPanels = useMemo<HudPanelId[]>(() => {
+    const panels: HudPanelId[] = [];
+    if (settings.hudPanelChat !== false) panels.push('chat');
+    if (settings.hudPanelSoundboard !== false) panels.push('soundboard');
+    if (settings.hudPanelMusic !== false) panels.push('music');
+    if (settings.hudPanelMixer !== false) panels.push('mixer');
+    return panels;
+  }, [
+    settings.hudPanelChat,
+    settings.hudPanelSoundboard,
+    settings.hudPanelMusic,
+    settings.hudPanelMixer,
+  ]);
+
   const hudAppearanceSignatureRef = useRef<string>('');
   useEffect(() => {
     const sizeDp = settings.hudButtonSize ?? 48;
     const opacity = settings.hudOpacity ?? 92;
     const position = (settings.hudPosition ?? 'right') as 'left' | 'right';
-    const signature = `${sizeDp}|${opacity}|${position}`;
+    const signature = `${sizeDp}|${opacity}|${position}|${resolvedHudPanels.join(',')}`;
     if (hudAppearanceSignatureRef.current === signature) return;
     const isBaseline = hudAppearanceSignatureRef.current === '';
     hudAppearanceSignatureRef.current = signature;
     if (isBaseline) return;
-    void updateFloatingHud({ sizeDp, opacity, position }).catch(() => {});
-  }, [settings.hudButtonSize, settings.hudOpacity, settings.hudPosition]);
+    void updateFloatingHud({
+      sizeDp,
+      opacity,
+      position,
+      enabledPanels: resolvedHudPanels,
+    }).catch(() => {});
+  }, [settings.hudButtonSize, settings.hudOpacity, settings.hudPosition, resolvedHudPanels]);
 
   const nativeAndroid = useMemo(() => isNativeAndroid(), []);
 
@@ -1115,7 +1135,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       detail: isEnglish
         ? 'Chat, gifts, likes & follows.'
         : 'Chat, gift, like & follow.',
-      status: 'not_connected',
+      status: nativeAndroid ? (settings.hudPanelChat !== false ? 'functional' : 'not_connected') : 'not_supported',
     },
     {
       id: 'soundboard',
@@ -1123,7 +1143,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       detail: isEnglish
         ? 'Studio sounds & TTS volume.'
         : 'Suara Studio & volume TTS.',
-      status: 'pending',
+      status: nativeAndroid
+        ? settings.hudPanelSoundboard !== false
+          ? 'functional'
+          : 'not_connected'
+        : 'not_supported',
     },
     {
       id: 'music',
@@ -1131,15 +1155,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       detail: isEnglish
         ? 'Playback, volume & queue.'
         : 'Pemutar, volume & antrean.',
-      status: 'pending',
+      status: nativeAndroid ? (settings.hudPanelMusic !== false ? 'functional' : 'not_connected') : 'not_supported',
     },
     {
       id: 'mixer',
       name: '4. Audio Mixer',
       detail: isEnglish
-        ? 'Mic mute & input level.'
-        : 'Mute mic & level input.',
-      status: 'pending',
+        ? 'Mic mute & music/SFX/TTS levels.'
+        : 'Mute mic & slider musik/SFX/TTS.',
+      status: nativeAndroid ? (settings.hudPanelMixer !== false ? 'functional' : 'not_connected') : 'not_supported',
     },
   ];
 
@@ -1572,10 +1596,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <div className="min-w-0">
                     <div className="flex items-center justify-between gap-2 mb-0.5">
                       <span className="text-xs font-semibold text-[var(--app-text)] truncate">
-                        {t('settings.micGain.title', 'Sensitivitas / Gain Input')}
+                        {isEnglish ? 'Local Test Meter Gain' : 'Gain Meter Uji Lokal'}
                       </span>
                       <StatusBadge status="stored" />
                     </div>
+                    <p className="text-[10px] text-[var(--app-text-muted)] mb-1 leading-snug">
+                      {isEnglish
+                        ? 'Scales only the mic test bar above; does not modify OS, TikTok, or RTMP broadcast gain.'
+                        : 'Hanya mengatur skala meter uji di atas; tidak mengubah gain mikrofon OS, TikTok, atau siaran RTMP.'}
+                    </p>
                     <SliderRow
                       label={isEnglish ? 'Test meter gain' : 'Gain meter tes'}
                       value={settings.micGain ?? 100}
@@ -1592,10 +1621,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div className="py-2.5 last:pb-0 space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-[var(--app-text)]">
-                      {t('settings.advancedMic.title', 'Pengaturan Mikrofon Lanjutan')}
+                      {t('settings.advancedMic.title', 'Pengaturan Mikrofon Lanjutan (WebView)')}
                     </span>
                     <StatusBadge
                       status={
+                        !nativeAndroid &&
                         typeof navigator !== 'undefined' &&
                         navigator.mediaDevices?.getSupportedConstraints?.().noiseSuppression
                           ? 'functional'
@@ -1603,6 +1633,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       }
                     />
                   </div>
+                  {nativeAndroid && (
+                    <p className="text-[10px] text-[var(--app-text-muted)] leading-snug">
+                      Di APK Android, opsi DSP ini hanya memengaruhi pengujian mikrofon WebView dan tidak mengatur pipeline encoder RTMP native.
+                    </p>
+                  )}
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                     <div className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-lg bg-[var(--app-surface-muted)] border border-[var(--app-border)] min-w-0">
                       <div className="min-w-0">
@@ -1722,6 +1757,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               sizeDp: settings.hudButtonSize ?? 48,
                               opacity: settings.hudOpacity ?? 92,
                               position: (settings.hudPosition ?? 'right') as 'left' | 'right',
+                              enabledPanels: resolvedHudPanels,
                             });
                             setHudMessage(
                               result.message ??

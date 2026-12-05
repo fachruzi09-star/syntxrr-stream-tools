@@ -849,7 +849,7 @@ async function runSongRequestTests(): Promise<void> {
   }
 }
 
-void runSongRequestTests()
+await runSongRequestTests()
   .then(() => {
     console.log('ALL_SONG_REQUEST_TESTS_PASSED');
   })

@@ -2471,7 +2471,7 @@ async function main(): Promise<void> {
   console.log('ALL_TIKTOK_CONNECTOR_TESTS_PASSED');
 }
 
-void main().catch((err) => {
+await main().catch((err) => {
   console.error(err);
   process.exit(1);
 });

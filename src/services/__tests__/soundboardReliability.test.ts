@@ -806,7 +806,7 @@ async function runSoundboardReliabilityTests(): Promise<void> {
   console.log(`soundboardReliability.test.ts: PASS (${assertionCount} assertions)`);
 }
 
-runSoundboardReliabilityTests().catch((err) => {
+await runSoundboardReliabilityTests().catch((err) => {
   console.error(err);
   process.exit(1);
 });

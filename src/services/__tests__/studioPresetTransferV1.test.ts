@@ -93,7 +93,7 @@ async function runLegacyV1Tests(): Promise<void> {
   assert(localAssetRejected, '3a: referensi aset lokal tanpa media tetap ditolak');
 }
 
-runLegacyV1Tests()
+await runLegacyV1Tests()
   .then(() => {
     console.log('studioPresetTransferV1: all assertions passed');
   })

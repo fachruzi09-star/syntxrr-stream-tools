@@ -146,16 +146,19 @@ public class NativeSoundPoolManager {
     public synchronized boolean loadSoundFile(@NonNull String soundId, @NonNull String filePath) {
         if (mSoundPool == null) return false;
 
-        // If already cached, check if ready
-        if (mSoundIdToSampleId.containsKey(soundId)) {
-            int existingSampleId = mSoundIdToSampleId.get(soundId);
-            return mLoadedSampleIds.contains(existingSampleId);
-        }
-
         File file = new File(filePath);
         if (!file.exists() || !file.canRead()) {
             Log.w(TAG, "Audio file does not exist or cannot be read: " + filePath);
             return false;
+        }
+
+        Integer existingSampleId = mSoundIdToSampleId.remove(soundId);
+        if (existingSampleId != null) {
+            mLoadedSampleIds.remove(existingSampleId);
+            try {
+                mSoundPool.unload(existingSampleId);
+            } catch (Exception ignored) {
+            }
         }
 
         try {
@@ -168,6 +171,19 @@ public class NativeSoundPoolManager {
             Log.e(TAG, "Error loading audio file: " + filePath, e);
         }
         return false;
+    }
+
+    public synchronized void unregisterSound(@NonNull String soundId) {
+        Integer sampleId = mSoundIdToSampleId.remove(soundId);
+        if (sampleId != null) {
+            mLoadedSampleIds.remove(sampleId);
+            if (mSoundPool != null) {
+                try {
+                    mSoundPool.unload(sampleId);
+                } catch (Exception ignored) {
+                }
+            }
+        }
     }
 
     /**
@@ -306,6 +322,49 @@ public class NativeSoundPoolManager {
         }
     }
 
+    public static boolean isKnownSynthType(@NonNull String type) {
+        String lower = type.toLowerCase().trim();
+        return "horn".equals(lower)
+                || "level_up".equals(lower)
+                || "cheer".equals(lower)
+                || "tada".equals(lower)
+                || "bell".equals(lower)
+                || "game_over".equals(lower);
+    }
+
+    /**
+     * Play a registered custom audio file first; otherwise synthesize a known preset SFX.
+     * Unknown IDs do NOT fall back silently to a hardcoded sound effect.
+     */
+    public boolean playLoadedOrSynth(@NonNull final String soundId, final float volumeMultiplier) {
+        if (isSoundLoaded(soundId)) {
+            int streamId = playSound(soundId, volumeMultiplier, 1.0f, false);
+            if (streamId > 0) {
+                final OnSoundPlaybackListener listener = mPlaybackListener;
+                if (listener != null) {
+                    try {
+                        listener.onSoundStarted(soundId);
+                    } catch (Exception ignored) {}
+                    try {
+                        mSynthExecutor.execute(() -> {
+                            SystemClock.sleep(600L);
+                            try {
+                                listener.onSoundCompleted(soundId);
+                            } catch (Exception ignored) {}
+                        });
+                    } catch (Exception ignored) {}
+                }
+                return true;
+            }
+        }
+        String resolved = resolveSynthType(soundId);
+        if (!isKnownSynthType(resolved)) {
+            Log.w(TAG, "Suara soundboard kustom belum terpasang atau tidak dikenal di native: " + soundId);
+            return false;
+        }
+        return playSynthSound(soundId, volumeMultiplier);
+    }
+
     public synchronized boolean isSoundPlaying() {
         return !mActiveStreamIds.isEmpty() || mActiveSynthCount.get() > 0;
     }
@@ -315,12 +374,16 @@ public class NativeSoundPoolManager {
      * Guaranteed to work even when WebView is paused/suspended by Android cached app freezer.
      */
     public boolean playSynthSound(@NonNull final String soundId, final float volumeMultiplier) {
+        final String resolvedType = resolveSynthType(soundId);
+        if (!isKnownSynthType(resolvedType)) {
+            Log.w(TAG, "Mengabaikan synth SFX tidak dikenal (tidak ada fallback diam-diam): " + soundId);
+            return false;
+        }
         if (mSynthExecutor.isShutdown()) {
             Log.w(TAG, "Cannot play synth sound; executor is shut down: " + soundId);
             return false;
         }
 
-        final String resolvedType = resolveSynthType(soundId);
         final float effectiveVol = Math.max(0.0f, Math.min(1.0f, mMasterVolume * volumeMultiplier));
         final CountDownLatch startLatch = new CountDownLatch(1);
         final AtomicBoolean playbackStartedFlag = new AtomicBoolean(false);
@@ -461,9 +524,10 @@ public class NativeSoundPoolManager {
                 durationSec = 0.5f;
                 break;
             case "cheer":
-            default:
                 durationSec = 0.5f;
                 break;
+            default:
+                return new short[0];
         }
 
         int totalSamples = (int) (sampleRate * durationSec);

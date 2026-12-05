@@ -740,7 +740,7 @@ async function runTests(): Promise<void> {
   }
 }
 
-void runTests().catch((err) => {
+await runTests().catch((err) => {
   console.error(err);
   process.exit(1);
 });

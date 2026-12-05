@@ -228,6 +228,20 @@ export const DECK_COMMAND_ALLOWLIST: Set<DeckCommandType> = new Set([
   'emergency_blank',
 ]);
 
+export const SUPPORTED_HOST_DECK_COMMANDS: Set<DeckCommandType> = new Set([
+  'switch_scene',
+  'music_play_pause',
+  'music_skip',
+  'music_prev',
+  'play_soundboard',
+  'trigger_event',
+  'switch_mode',
+]);
+
+export function isDeckCommandSupportedOnHost(command: DeckCommandType): boolean {
+  return SUPPORTED_HOST_DECK_COMMANDS.has(command);
+}
+
 class StreamDeckService {
   private channel: BroadcastChannel | null = null;
   private pairingData: DeckPairingData | null = null;
@@ -242,17 +256,17 @@ class StreamDeckService {
   private currentTelemetry: DeckTelemetry = {
     isStreaming: false,
     streamDurationSec: 0,
-    fps: 60,
-    bitrateKbps: 4500,
-    cpuPercent: 24,
-    batteryPercent: 88,
-    deviceTempC: 36.4,
-    activePresetName: 'TikTok Gaming Pro',
+    fps: 0,
+    bitrateKbps: 0,
+    cpuPercent: null,
+    batteryPercent: null,
+    deviceTempC: null,
+    activePresetName: 'Belum dipilih',
     micMuted: false,
     audioMuted: false,
-    musicNowPlaying: 'Lofi Chill Beat - Syntxrr',
+    musicNowPlaying: 'Belum memutar musik',
     musicIsPlaying: false,
-    viewerCount: 1420,
+    viewerCount: 0,
   };
 
   constructor() {
@@ -301,14 +315,14 @@ class StreamDeckService {
     const token = `tok_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
     const sessionId = `ses_${Date.now()}`;
 
-    // Host LAN address simulated or window.location.hostname
-    const hostIp = typeof window !== 'undefined' && window.location.hostname !== 'localhost'
-      ? window.location.hostname
-      : '192.168.1.105';
+    const hostIp =
+      typeof window !== 'undefined' && window.location.hostname
+        ? `${window.location.hostname} (tab lokal)`
+        : 'browser-local-channel';
 
     this.pairingData = {
       hostIp,
-      port: 8080,
+      port: 0,
       pairingPin,
       pairingToken: token,
       sessionId,

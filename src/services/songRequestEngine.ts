@@ -5290,6 +5290,218 @@ export class SongRequestEngine {
     };
   }
 
+  public async playPreviousFromHistory(): Promise<boolean> {
+    if (!this.state.policy.enabled && this.state.history.length === 0) {
+      return false;
+    }
+    const currentTrackId = this.state.currentTrack?.id;
+    const candidates = this.state.history.filter(
+      (entry) =>
+        (entry.status === 'completed' || entry.status === 'skipped') &&
+        isPlayableSongRequestItem(entry.trackSnapshot)
+    );
+    const chosen =
+      candidates.find((entry) => entry.trackId !== currentTrackId) || candidates[0];
+    if (!chosen) {
+      return false;
+    }
+    const snapshot = sanitizeHistoryTrackSnapshot(chosen.trackSnapshot);
+    if (!isPlayableSongRequestItem(snapshot)) {
+      return false;
+    }
+    const prevItem: SongRequestItem = {
+      ...snapshot,
+      id: `sr_prev_${Date.now()}_${++this.requeueCounter}`,
+      requestedAt: Date.now(),
+    };
+    const started = await this.playItem(prevItem);
+    if (started) {
+      this.announce(`⏮️ Memutar ulang lagu sebelumnya: "${prevItem.title}"`);
+    }
+    return started;
+  }
+
+  public reconcileFromNativeBackgroundState(snapshot: {
+    dirty?: boolean;
+    lastStatus?: string;
+    currentTrack?: {
+      id: string;
+      title: string;
+      artist: string;
+      provider: string;
+      providerTrackId?: string;
+      url: string;
+      mimeType?: string;
+      durationSec?: number;
+      requester?: string;
+      licenseType?: string;
+      attribution?: string;
+      externalUrl?: string;
+      requestedAt?: number;
+    } | null;
+    queue?: Array<{
+      id: string;
+      title: string;
+      artist: string;
+      provider: string;
+      providerTrackId?: string;
+      url: string;
+      mimeType?: string;
+      durationSec?: number;
+      requester?: string;
+      licenseType?: string;
+      attribution?: string;
+      externalUrl?: string;
+      requestedAt?: number;
+    }>;
+    notices?: Array<{ message: string; timestamp?: number }>;
+    player?: {
+      trackId?: string;
+      title?: string;
+      artist?: string;
+      status?: string;
+      isPlaying?: boolean;
+      positionMs?: number;
+      durationMs?: number;
+    };
+  }): boolean {
+    if (!snapshot || typeof snapshot !== 'object') return false;
+
+    const mapNativeEntry = (entry: NonNullable<typeof snapshot.currentTrack>): SongRequestItem | null => {
+      if (!entry || !entry.id || !entry.title || !isPlayableAudioStreamUrl(entry.url, entry.mimeType)) {
+        return null;
+      }
+      const provider = normalizeSongRequestProvider(entry.provider, 'remote_url');
+      const durSec =
+        typeof entry.durationSec === 'number' && Number.isFinite(entry.durationSec)
+          ? Math.max(0, Math.round(entry.durationSec))
+          : 0;
+      const platform: SongRequestItem['platform'] =
+        provider === 'backend_catalog'
+          ? 'Backend'
+          : provider === 'jamendo'
+          ? 'Jamendo'
+          : provider === 'internet_archive'
+          ? 'Archive'
+          : provider === 'wikimedia_commons'
+          ? 'Wikimedia'
+          : provider === 'audius'
+          ? 'Audius'
+          : 'Stream';
+      return {
+        id: entry.id,
+        title: entry.title,
+        artist: entry.artist || 'Unknown Artist',
+        requester: entry.requester || 'Viewer',
+        durationSec: durSec,
+        durationSource: durSec >= MIN_FULL_LENGTH_DURATION_SEC ? 'provider_metadata' : 'media_player_prepared',
+        requestedAt: entry.requestedAt || Date.now(),
+        sourceType: 'remote_url',
+        provider,
+        ...(entry.providerTrackId ? { providerTrackId: entry.providerTrackId } : {}),
+        playable: durSec >= MIN_FULL_LENGTH_DURATION_SEC,
+        audioUrl: entry.url,
+        ...(entry.externalUrl ? { externalUrl: entry.externalUrl, sourcePageUrl: entry.externalUrl } : {}),
+        ...(entry.mimeType ? { mimeType: entry.mimeType } : {}),
+        platform,
+        ...(entry.licenseType ? { licenseType: entry.licenseType } : {}),
+        ...(entry.attribution ? { attribution: entry.attribution } : {}),
+        canonicalStatus: 'playable',
+        commercialCleared: true,
+      };
+    };
+
+    const player = snapshot.player;
+    const nativeTrackDiffers = Boolean(
+      player?.trackId &&
+        (player.isPlaying || player.status === 'preparing' || player.status === 'buffering' || player.status === 'paused') &&
+        player.trackId !== this.state.currentTrack?.id
+    );
+
+    if (!snapshot.dirty && !nativeTrackDiffers && (!snapshot.notices || snapshot.notices.length === 0)) {
+      return false;
+    }
+
+    const mappedCurrent = snapshot.currentTrack ? mapNativeEntry(snapshot.currentTrack) : null;
+    const mappedQueue = Array.isArray(snapshot.queue)
+      ? snapshot.queue
+          .map((q) => mapNativeEntry(q))
+          .filter((item): item is SongRequestItem => Boolean(item && isPlayableSongRequestItem(item)))
+      : this.state.queue;
+
+    const noticeMsgs = Array.isArray(snapshot.notices)
+      ? snapshot.notices
+          .map((n) => (typeof n?.message === 'string' ? n.message.trim() : ''))
+          .filter(Boolean)
+      : [];
+    const mergedAnnouncements =
+      noticeMsgs.length > 0
+        ? Array.from(new Set([...noticeMsgs.reverse(), ...this.state.recentAnnouncements])).slice(0, 10)
+        : this.state.recentAnnouncements;
+
+    const playerStatus = player?.status;
+    const isNativeActive = Boolean(
+      mappedCurrent &&
+        (player?.isPlaying ||
+          playerStatus === 'playing' ||
+          playerStatus === 'preparing' ||
+          playerStatus === 'buffering' ||
+          playerStatus === 'paused')
+    );
+
+    let nextPlaybackStatus: SongPlaybackStatus = this.state.playbackStatus;
+    if (isNativeActive) {
+      nextPlaybackStatus =
+        playerStatus === 'paused'
+          ? 'paused'
+          : playerStatus === 'preparing'
+          ? 'preparing'
+          : playerStatus === 'buffering'
+          ? 'buffering'
+          : 'playing';
+    } else if (snapshot.dirty && !mappedCurrent) {
+      nextPlaybackStatus = playerStatus === 'error' ? 'error' : 'completed';
+    }
+
+    const nextDurSec =
+      player?.durationMs && player.durationMs > 0
+        ? Math.round(player.durationMs / 1000)
+        : mappedCurrent?.durationSec || 0;
+    const nextPosSec =
+      player?.positionMs && player.positionMs > 0 ? Math.floor(player.positionMs / 1000) : 0;
+
+    if (snapshot.dirty) {
+      if (mappedCurrent && (!this.activePlaybackSessionId || this.state.currentTrack?.id !== mappedCurrent.id)) {
+        this.activePlaybackSessionId = `native_bg_${Date.now()}`;
+      }
+      if (mappedCurrent && this.activePlaybackSessionId && (nextPlaybackStatus === 'playing' || player?.isPlaying)) {
+        this.recordSessionHistory(mappedCurrent, 'playing', undefined, this.activePlaybackSessionId);
+      }
+      this.updateState({
+        currentTrack: mappedCurrent,
+        queue: mappedQueue,
+        isPlaying: Boolean(isNativeActive && (player?.isPlaying || playerStatus === 'playing')),
+        playbackStatus: nextPlaybackStatus,
+        currentTimeSec: nextPosSec,
+        durationSec: nextDurSec,
+        audioPlaybackMode: isNativeActive ? 'native_android_media' : 'idle',
+        audioSourceResolved: Boolean(mappedCurrent),
+        audioRoutedToStream: Boolean(isNativeActive),
+        recentAnnouncements: mergedAnnouncements,
+      });
+    } else if (noticeMsgs.length > 0) {
+      this.updateState({ recentAnnouncements: mergedAnnouncements });
+    }
+
+    if (
+      mappedCurrent &&
+      (nextPlaybackStatus === 'playing' || nextPlaybackStatus === 'preparing' || nextPlaybackStatus === 'buffering')
+    ) {
+      this.startNativePositionPoll();
+    }
+    return true;
+  }
+
   public setVolume(vol: number) {
     const clampedPct = Math.max(0, Math.min(100, Math.round(Number.isFinite(vol) ? vol : 85)));
     this.updateState({ volume: clampedPct });

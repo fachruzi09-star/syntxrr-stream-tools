@@ -35,6 +35,7 @@ public class NativeTtsManager implements TextToSpeech.OnInitListener {
 
     private float mSpeechRate = 1.0f;
     private float mPitch = 1.0f;
+    private float mVolume = 1.0f;
     private Locale mCurrentLocale = new Locale("id", "ID");
 
     public interface OnTtsEventListener {
@@ -197,6 +198,15 @@ public class NativeTtsManager implements TextToSpeech.OnInitListener {
         return mCurrentLocale != null ? mCurrentLocale.toLanguageTag() : "id-ID";
     }
 
+    public synchronized void setVolume(float volume) {
+        if (Float.isNaN(volume) || Float.isInfinite(volume)) return;
+        mVolume = Math.max(0.0f, Math.min(1.0f, volume));
+    }
+
+    public synchronized float getVolume() {
+        return mVolume;
+    }
+
     /**
      * Speak given text. If engine is still initializing, queues request safely.
      * @return true if queued or spoken, false if completely failed.
@@ -268,7 +278,7 @@ public class NativeTtsManager implements TextToSpeech.OnInitListener {
             int result;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 Bundle params = new Bundle();
-                params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f);
+                params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, mVolume);
                 result = mTextToSpeech.speak(text, queueMode, params, utteranceId);
             } else {
                 result = mTextToSpeech.speak(text, queueMode, null);

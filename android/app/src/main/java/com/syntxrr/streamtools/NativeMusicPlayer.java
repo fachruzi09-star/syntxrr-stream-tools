@@ -93,6 +93,8 @@ public class NativeMusicPlayer {
     @Nullable
     private OnMusicEventListener mListener;
     @Nullable
+    private OnMusicEventListener mBackgroundListener;
+    @Nullable
     private File mTempAudioFile;
 
     private String mTrackId = "";
@@ -146,6 +148,12 @@ public class NativeMusicPlayer {
     public void setEventListener(@Nullable OnMusicEventListener listener) {
         synchronized (mLock) {
             mListener = listener;
+        }
+    }
+
+    public void setBackgroundEventListener(@Nullable OnMusicEventListener listener) {
+        synchronized (mLock) {
+            mBackgroundListener = listener;
         }
     }
 
@@ -529,6 +537,12 @@ public class NativeMusicPlayer {
         }
     }
 
+    public float getVolume() {
+        synchronized (mLock) {
+            return mMuted ? 0f : mVolume;
+        }
+    }
+
     public MusicSnapshot getStatus() {
         synchronized (mLock) {
             boolean playing = false;
@@ -588,6 +602,7 @@ public class NativeMusicPlayer {
             mArtist = "";
             mLastError = null;
             mListener = null;
+            mBackgroundListener = null;
         }
     }
 
@@ -687,7 +702,8 @@ public class NativeMusicPlayer {
 
     private void emitStateLocked() {
         OnMusicEventListener listener = mListener;
-        if (listener == null) return;
+        OnMusicEventListener bgListener = mBackgroundListener;
+        if (listener == null && bgListener == null) return;
         boolean playing = false;
         if (mMediaPlayer != null && mPrepared) {
             try {
@@ -709,23 +725,41 @@ public class NativeMusicPlayer {
         final long pos = getSafePositionLocked();
         final long dur = mDurationMs;
         final String err = mLastError;
-        try {
-            listener.onMusicState(trackId, status, isPlayingFinal, pos, dur, err);
-        } catch (Exception e) {
-            Log.w(TAG, "Gagal emit musicState: " + e.getMessage());
+        if (listener != null) {
+            try {
+                listener.onMusicState(trackId, status, isPlayingFinal, pos, dur, err);
+            } catch (Exception e) {
+                Log.w(TAG, "Gagal emit musicState: " + e.getMessage());
+            }
+        }
+        if (bgListener != null && bgListener != listener) {
+            try {
+                bgListener.onMusicState(trackId, status, isPlayingFinal, pos, dur, err);
+            } catch (Exception e) {
+                Log.w(TAG, "Gagal emit background musicState: " + e.getMessage());
+            }
         }
     }
 
     private void emitTransport(@NonNull String command) {
         final OnMusicEventListener listener;
+        final OnMusicEventListener bgListener;
         synchronized (mLock) {
             listener = mListener;
+            bgListener = mBackgroundListener;
         }
         if (listener != null) {
             try {
                 listener.onTransportCommand(command);
             } catch (Exception e) {
                 Log.w(TAG, "Gagal emit transport command: " + e.getMessage());
+            }
+        }
+        if (bgListener != null && bgListener != listener) {
+            try {
+                bgListener.onTransportCommand(command);
+            } catch (Exception e) {
+                Log.w(TAG, "Gagal emit background transport command: " + e.getMessage());
             }
         }
     }

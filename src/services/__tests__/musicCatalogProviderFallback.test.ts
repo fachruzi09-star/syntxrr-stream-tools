@@ -218,7 +218,7 @@ async function runProviderFallbackTests(): Promise<void> {
   }
 }
 
-runProviderFallbackTests()
+await runProviderFallbackTests()
   .then(() => {
     console.log('musicCatalogProviderFallback: all assertions passed');
   })

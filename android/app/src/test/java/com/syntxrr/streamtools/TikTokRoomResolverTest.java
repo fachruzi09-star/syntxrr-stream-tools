@@ -558,6 +558,28 @@ public class TikTokRoomResolverTest {
         assertEquals(0L, TikTokLiveConnector.resolveEffectiveLastRttMs(-5L, -10L));
     }
 
+    @Test
+    public void extractsOwnerUserIdFromApiJsonAndHtmlFallbackPayloads() {
+        Map<String, String> cookies = new LinkedHashMap<>();
+        String apiJson = "{"
+                + "\"statusCode\":0,"
+                + "\"data\":{\"user\":{\"id\":\"6891234567890\"},\"liveRoom\":{\"roomId\":\"74999888777\",\"status\":2,\"ownerUserId\":\"6891234567890\"}}"
+                + "}";
+        TikTokRoomResolver.Result apiRes = TikTokRoomResolver.evaluateApiJsonResponse(
+                ".jejeangela", apiJson, 200, cookies, (u, c) -> null);
+        assertEquals(TikTokRoomResolver.Status.RESOLVED_LIVE, apiRes.status);
+        assertEquals("6891234567890", apiRes.ownerUserId);
+
+        String sigiHtml = "<html><head><script id=\"SIGI_STATE\" type=\"application/json\">"
+                + "{\"LiveRoom\":{\"liveRoomUserInfo\":{\"user\":{\"id\":\"9988776655\",\"roomId\":\"74111111111\"},"
+                + "\"liveRoom\":{\"roomId\":\"74111111111\",\"status\":2,\"title\":\"Owner Test\",\"ownerUserId\":\"9988776655\"}}}}"
+                + "</script></head></html>";
+        TikTokRoomResolver.Result htmlRes = TikTokRoomResolver.parseLiveHtmlResponse(
+                ".jejeangela", sigiHtml, 200, cookies);
+        assertNotNull(htmlRes);
+        assertEquals("9988776655", htmlRes.ownerUserId);
+    }
+
     private static Map<String, String> parseQuery(String rawQuery) throws Exception {
         Map<String, String> result = new HashMap<>();
         for (String pair : rawQuery.split("&")) {

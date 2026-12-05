@@ -135,6 +135,7 @@ export interface HudCommandPayload {
   action: string;
   id?: string;
   value?: number;
+  handledByNative?: boolean;
 }
 
 export interface HudPanelChangedPayload {
@@ -155,6 +156,7 @@ export interface NativeTikTokStatePayload {
   roomStatus?: TikTokRoomStatus;
   username: string;
   roomId: string;
+  roomOwnerUserId?: string;
   viewerCount: number;
   totalLikeCount: number;
   message: string;
@@ -205,6 +207,10 @@ export interface NativeTikTokRawEventPayload {
   nativeDeliveryMode?: NativeDeliveryMode;
   /** True bila native sudah menjalankan side effect event ini (TTS/SFX). */
   nativeSideEffectApplied?: boolean;
+  /** True bila command chat sudah diproses langsung oleh NativeSongRequestManager. */
+  nativeSongRequestHandled?: boolean;
+  nativeSongRequestStage?: string;
+  nativeSongRequestReason?: string;
   nativeRuntimeGeneration?: number;
   /** Timestamp lokal Android (System.currentTimeMillis) saat frame diterima native. */
   nativeReceivedAtMs?: number;
@@ -333,6 +339,82 @@ export interface FloatingCompanionPluginInterface {
     sessionId: number;
     sequences: number[];
   }): Promise<{ accepted?: boolean; confirmed?: number; duplicates?: number; ignored?: number }>;
+  syncSongRequestState(options: NativeSongRequestSyncPayload): Promise<{ synced?: boolean }>;
+  getNativeSongRequestState(): Promise<NativeSongRequestStateSnapshot>;
+  syncHudCustomSounds(options: {
+    sounds?: NativeHudCustomSoundEntry[];
+    removeIds?: string[];
+  }): Promise<{ loaded?: number }>;
+  exportJsonFile(options: {
+    filename: string;
+    content: string;
+  }): Promise<{ success?: boolean; filename?: string }>;
+}
+
+export interface NativeSongRequestQueueEntry {
+  id: string;
+  title: string;
+  artist: string;
+  provider: string;
+  providerTrackId: string;
+  sourceType: string;
+  url: string;
+  mimeType: string;
+  durationSec: number;
+  requester: string;
+  requesterUserId?: string;
+  licenseType: string;
+  attribution: string;
+  externalUrl?: string;
+  requestedAt: number;
+}
+
+export interface NativeSongRequestSyncPayload {
+  enabled: boolean;
+  maxQueueSize: number;
+  cooldownSec: number;
+  allowHostOverride: boolean;
+  muted: boolean;
+  volumeUnit: number;
+  operatingMode: string;
+  backendUrl?: string;
+  jamendoClientId?: string;
+  jamendoCommercialLicensed?: boolean;
+  enableAudiusCatalog?: boolean;
+  enableWikimediaCatalog?: boolean;
+  enableOpenCcCatalog?: boolean;
+  queue: NativeSongRequestQueueEntry[];
+  currentTrack: NativeSongRequestQueueEntry | null;
+}
+
+export interface NativeSongRequestNotice {
+  id?: string;
+  actor?: string;
+  message: string;
+  timestamp: number;
+}
+
+export interface NativeSongRequestStateSnapshot {
+  dirty?: boolean;
+  lastStatus?: string;
+  currentTrack?: NativeSongRequestQueueEntry | null;
+  queue?: NativeSongRequestQueueEntry[];
+  notices?: NativeSongRequestNotice[];
+  player?: {
+    trackId?: string;
+    title?: string;
+    artist?: string;
+    status?: string;
+    isPlaying?: boolean;
+    positionMs?: number;
+    durationMs?: number;
+  };
+}
+
+export interface NativeHudCustomSoundEntry {
+  id: string;
+  dataBase64: string;
+  mimeType: string;
 }
 
 // Register the custom Capacitor native plugin
@@ -647,6 +729,8 @@ export interface FloatingHudOptions {
   opacity?: number;
   /** Sisi layar tempat bubble menempel. */
   position?: 'left' | 'right';
+  /** Daftar panel HUD yang aktif sesuai preferensi Settings. */
+  enabledPanels?: HudPanelId[];
 }
 
 export async function showFloatingHud(
@@ -1081,6 +1165,7 @@ export interface NativeCommandDispatchTelemetry {
     | 'none'
     | 'dispatched_to_js_batch'
     | 'buffered_native_webview_inactive'
+    | 'processed_by_native_song_request'
     | 'js_dispatch_failed'
     | string;
   lastCmdDispatchReason: string;
@@ -1304,6 +1389,64 @@ export async function onTikTokLiveEvent(
   }
 }
 
+export async function syncSongRequestStateNative(
+  payload: NativeSongRequestSyncPayload
+): Promise<{ synced: boolean }> {
+  if (!isNativeAndroid()) {
+    return { synced: false };
+  }
+  try {
+    const res = await FloatingCompanion.syncSongRequestState(payload);
+    return { synced: !!res?.synced };
+  } catch (error: any) {
+    console.warn('Gagal menyinkronkan state Song Request ke native:', error);
+    return { synced: false };
+  }
+}
+
+export async function getNativeSongRequestStateNative(): Promise<NativeSongRequestStateSnapshot | null> {
+  if (!isNativeAndroid()) {
+    return null;
+  }
+  try {
+    const raw = await FloatingCompanion.getNativeSongRequestState();
+    return raw && typeof raw === 'object' ? raw : null;
+  } catch (error: any) {
+    console.warn('Gagal membaca state Song Request background dari native:', error);
+    return null;
+  }
+}
+
+export async function syncHudCustomSoundsNative(options: {
+  sounds?: NativeHudCustomSoundEntry[];
+  removeIds?: string[];
+}): Promise<{ loaded: number }> {
+  if (!isNativeAndroid()) {
+    return { loaded: 0 };
+  }
+  try {
+    const res = await FloatingCompanion.syncHudCustomSounds(options);
+    return { loaded: typeof res?.loaded === 'number' ? res.loaded : 0 };
+  } catch (error: any) {
+    console.warn('Gagal menyinkronkan audio Soundboard HUD ke native:', error);
+    return { loaded: 0 };
+  }
+}
+
+export async function exportJsonFileNative(
+  filename: string,
+  content: string
+): Promise<{ success: boolean; filename?: string }> {
+  if (!isNativeAndroid()) {
+    return { success: false };
+  }
+  const res = await FloatingCompanion.exportJsonFile({ filename, content });
+  return {
+    success: !!res?.success,
+    filename: typeof res?.filename === 'string' ? res.filename : filename,
+  };
+}
+
 export const nativeCompanionBridge = {
   isNativeAndroid,
   checkOverlayPermission,
@@ -1339,6 +1482,10 @@ export const nativeCompanionBridge = {
   acknowledgeNativeTikTokEvent,
   resetNativeTikTokEventAcks,
   flushTikTokEventAcks,
+  syncSongRequestStateNative,
+  getNativeSongRequestStateNative,
+  syncHudCustomSoundsNative,
+  exportJsonFileNative,
 };
 
 export default nativeCompanionBridge;

@@ -1753,10 +1753,12 @@ export class TikTokLiveConnector {
       const displayOnly = ownership.displayOnly || staleIpcBacklog;
       const ttsAllowed = ownership.ttsAllowed && !staleIpcBacklog;
       const sfxAllowed = ownership.sfxAllowed && !staleIpcBacklog;
+      const nativeSrHandled = raw.nativeSongRequestHandled === true;
       // Chat command (!play, !sr, !queue, !np, host !next/!skip) tetap aktif pada sesi LIVE
-      // meskipun IPC tertunda >12s karena throttling WebView saat aplikasi di background.
+      // meskipun IPC tertunda >12s karena throttling WebView saat aplikasi di background,
+      // KECUALI bila native background Song Request engine sudah mengeksekusinya.
       // stale-session, duplicate, dan replay tetap ditolak via ownership.runCommands.
-      const commandsAllowed = ownership.runCommands;
+      const commandsAllowed = ownership.runCommands && !nativeSrHandled;
 
       if (outcome.event) {
         const emittedEvent: NonNullable<ReturnType<TikTokEventNormalizer['normalize']>['event']> = {
@@ -1766,6 +1768,7 @@ export class TikTokLiveConnector {
           ttsAllowed,
           sfxAllowed,
           commandsAllowed,
+          ...(nativeSrHandled ? { nativeSongRequestHandled: true } : {}),
           nativeTtsStatus: stamp.ttsStatus,
           nativeSfxStatus: stamp.sfxStatus,
           nativeDeliveryMode: ownership.mode,
@@ -1775,7 +1778,9 @@ export class TikTokLiveConnector {
         this.emitToBus(emittedEvent);
         this.recordRawCommandTrace(raw, {
           outcome: 'dispatched_to_bus',
-          ownershipReason: ownership.reason,
+          ownershipReason: nativeSrHandled
+            ? `${ownership.reason}|native_song_request_handled`
+            : ownership.reason,
           nativeDeliveryMode: ownership.mode,
           commandsAllowed,
           sideEffectsAllowed: runSideEffects,
@@ -1970,6 +1975,10 @@ export class TikTokLiveConnector {
       roomStatus: derivedRoomStatus,
       username: payload.username ?? this.status.username,
       roomId: payload.roomId ?? '',
+      roomOwnerUserId:
+        nextState === 'disconnected' || nextState === 'error'
+          ? undefined
+          : payload.roomOwnerUserId ?? (payload.roomId === this.status.roomId ? this.status.roomOwnerUserId : undefined),
       viewerCount: typeof payload.viewerCount === 'number' ? payload.viewerCount : this.status.viewerCount,
       totalLikeCount:
         typeof payload.totalLikeCount === 'number' ? payload.totalLikeCount : this.status.totalLikeCount,

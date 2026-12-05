@@ -19,6 +19,7 @@ import {
   isStudioMediaAssetUri,
   normalizeStudioPreset,
 } from './presetModel';
+import { exportJsonFileNative, isNativeAndroid } from './nativeCompanionBridge';
 
 type TransferMedia = StoredStudioMediaAsset & { dataBase64: string };
 
@@ -213,11 +214,19 @@ export async function buildPresetTransferJson(preset: StudioPreset): Promise<str
 
 export async function exportPresetPackageFile(preset: StudioPreset): Promise<void> {
   const json = await buildPresetTransferJson(preset);
+  const filename = `syntxrr_preset_${safeFilename(preset.name)}.json`;
+  if (isNativeAndroid()) {
+    const res = await exportJsonFileNative(filename, json);
+    if (!res.success) {
+      throw new Error('Gagal membuka dialog ekspor preset di Android.');
+    }
+    return;
+  }
   const blob = new Blob([json], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
-  anchor.download = `syntxrr_preset_${safeFilename(preset.name)}.json`;
+  anchor.download = filename;
   document.body.appendChild(anchor);
   anchor.click();
   document.body.removeChild(anchor);

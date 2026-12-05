@@ -219,6 +219,7 @@ final class NativeLiveRuntime {
     private long mCmdDispatchedToJsCount = 0L;
     private long mCmdBufferedNativeOnlyCount = 0L;
     private long mCmdDispatchFailedCount = 0L;
+    private long mCmdProcessedByNativeCount = 0L;
     private long mLastCmdDispatchSessionId = 0L;
     private long mLastCmdDispatchSequence = 0L;
     private String mLastCmdDispatchStage = "none";
@@ -269,6 +270,7 @@ final class NativeLiveRuntime {
             mCmdDispatchedToJsCount = 0L;
             mCmdBufferedNativeOnlyCount = 0L;
             mCmdDispatchFailedCount = 0L;
+            mCmdProcessedByNativeCount = 0L;
             mLastCmdDispatchSessionId = 0L;
             mLastCmdDispatchSequence = 0L;
             mLastCmdDispatchStage = "none";
@@ -861,6 +863,22 @@ final class NativeLiveRuntime {
         }
     }
 
+    /**
+     * Catat bahwa perintah chat '!' langsung diproses oleh engine native (mis. saat
+     * WebView tidak aktif/background) tanpa menunggu round-trip JS.
+     */
+    void recordCommandProcessedByNative(long sessionId, long sequence, String stage, String reason) {
+        synchronized (mLock) {
+            mCmdProcessedByNativeCount++;
+            mLastCmdDispatchSessionId = sessionId;
+            mLastCmdDispatchSequence = sequence;
+            mLastCmdDispatchStage = (stage == null || stage.isEmpty())
+                    ? "processed_by_native_song_request"
+                    : sanitizeJsonText(stage);
+            mLastCmdDispatchReason = sanitizeJsonText(reason);
+        }
+    }
+
     long getCmdReceivedNativeCount() {
         synchronized (mLock) {
             return mCmdReceivedNativeCount;
@@ -888,6 +906,12 @@ final class NativeLiveRuntime {
     long getCmdDispatchFailedCount() {
         synchronized (mLock) {
             return mCmdDispatchFailedCount;
+        }
+    }
+
+    long getCmdProcessedByNativeCount() {
+        synchronized (mLock) {
+            return mCmdProcessedByNativeCount;
         }
     }
 
@@ -933,7 +957,7 @@ final class NativeLiveRuntime {
                     + ",\"cmdDispatchFailed\":" + mCmdDispatchFailedCount
                     + ",\"cmdReceivedNative\":" + mCmdReceivedNativeCount
                     + ",\"cmdQueuedInNativeBatch\":" + mCmdQueuedInNativeBatchCount
-                    + ",\"cmdProcessedByNative\":0"
+                    + ",\"cmdProcessedByNative\":" + mCmdProcessedByNativeCount
                     + ",\"lastCmdDispatchSessionId\":" + mLastCmdDispatchSessionId
                     + ",\"lastCmdDispatchSequence\":" + mLastCmdDispatchSequence
                     + ",\"lastCmdDispatchStage\":\"" + mLastCmdDispatchStage + "\""

@@ -76,6 +76,7 @@ public final class TikTokRoomResolver {
             Pattern.DOTALL | Pattern.CASE_INSENSITIVE
     );
     private static final Pattern ROOM_ID_PATTERN = Pattern.compile("\"roomId\"\\s*:\\s*\"?(\\d+)\"?");
+    private static final Pattern OWNER_ID_PATTERN = Pattern.compile("\"(?:ownerUserId|owner_user_id|anchorId)\"\\s*:\\s*\"?(\\d+)\"?");
 
     public enum Status {
         INVALID_INPUT,
@@ -151,6 +152,8 @@ public final class TikTokRoomResolver {
         public final CookieWarmUpDiagnostics cookieWarmUpDiagnostics;
         @NonNull
         public final String deviceId;
+        @NonNull
+        public final String ownerUserId;
 
         public Result(
                 @NonNull Status status,
@@ -172,6 +175,7 @@ public final class TikTokRoomResolver {
                     message,
                     sessionCookies,
                     null,
+                    "",
                     ""
             );
         }
@@ -197,6 +201,7 @@ public final class TikTokRoomResolver {
                     message,
                     sessionCookies,
                     cookieWarmUpDiagnostics,
+                    "",
                     ""
             );
         }
@@ -213,6 +218,34 @@ public final class TikTokRoomResolver {
                 @Nullable CookieWarmUpDiagnostics cookieWarmUpDiagnostics,
                 @Nullable String deviceId
         ) {
+            this(
+                    status,
+                    normalizedUsername,
+                    roomId,
+                    roomTitle,
+                    liveRoomStatus,
+                    httpStatus,
+                    message,
+                    sessionCookies,
+                    cookieWarmUpDiagnostics,
+                    deviceId,
+                    ""
+            );
+        }
+
+        public Result(
+                @NonNull Status status,
+                @NonNull String normalizedUsername,
+                @NonNull String roomId,
+                @NonNull String roomTitle,
+                @Nullable Integer liveRoomStatus,
+                int httpStatus,
+                @NonNull String message,
+                @Nullable Map<String, String> sessionCookies,
+                @Nullable CookieWarmUpDiagnostics cookieWarmUpDiagnostics,
+                @Nullable String deviceId,
+                @Nullable String ownerUserId
+        ) {
             this.status = status;
             this.normalizedUsername = normalizedUsername;
             this.roomId = roomId;
@@ -225,6 +258,7 @@ public final class TikTokRoomResolver {
                     : Collections.emptyMap();
             this.cookieWarmUpDiagnostics = cookieWarmUpDiagnostics;
             this.deviceId = deviceId != null ? deviceId.trim() : "";
+            this.ownerUserId = ownerUserId != null ? ownerUserId.trim() : "";
         }
     }
 
@@ -1188,6 +1222,8 @@ public final class TikTokRoomResolver {
                 );
             }
 
+            String ownerUserId = extractOwnerUserId(user, liveRoom, data);
+
             return new Result(
                     Status.RESOLVED_LIVE,
                     normalized,
@@ -1196,7 +1232,10 @@ public final class TikTokRoomResolver {
                     liveRoomStatus,
                     httpCode,
                     "Room LIVE ditemukan untuk @" + normalized + " (room_id=" + roomId + ").",
-                    cookies
+                    cookies,
+                    null,
+                    "",
+                    ownerUserId
             );
         } catch (Exception e) {
             Result htmlFallback = htmlFallbackRunner.resolve(normalized, cookies);
@@ -1303,6 +1342,11 @@ public final class TikTokRoomResolver {
             if (rm.find()) {
                 String foundRoomId = firstNonEmptyRoomId(rm.group(1));
                 if (!foundRoomId.isEmpty()) {
+                    String foundOwnerId = "";
+                    Matcher om = OWNER_ID_PATTERN.matcher(slice);
+                    if (om.find()) {
+                        foundOwnerId = firstNonEmptyRoomId(om.group(1));
+                    }
                     return new Result(
                             Status.RESOLVED_LIVE,
                             normalized,
@@ -1311,7 +1355,10 @@ public final class TikTokRoomResolver {
                             null,
                             httpCode,
                             "Room LIVE ditemukan via halaman publik @" + normalized + " (room_id=" + foundRoomId + ").",
-                            cookies
+                            cookies,
+                            null,
+                            "",
+                            foundOwnerId
                     );
                 }
             }
@@ -1436,6 +1483,8 @@ public final class TikTokRoomResolver {
                 );
             }
 
+            String ownerUserId = extractOwnerUserId(userObj, liveRoomObj, null);
+
             return new Result(
                     Status.RESOLVED_LIVE,
                     normalized,
@@ -1444,7 +1493,10 @@ public final class TikTokRoomResolver {
                     liveStatus,
                     httpCode,
                     "Room LIVE ditemukan untuk @" + normalized + " (room_id=" + roomId + ").",
-                    cookies
+                    cookies,
+                    null,
+                    "",
+                    ownerUserId
             );
         } catch (Exception ignored) {
             return null;
@@ -1642,6 +1694,32 @@ public final class TikTokRoomResolver {
                 conn.disconnect();
             }
         }
+    }
+
+    @NonNull
+    private static String extractOwnerUserId(
+            @Nullable JSONObject userObj,
+            @Nullable JSONObject liveRoomObj,
+            @Nullable JSONObject dataObj
+    ) {
+        JSONObject nestedOwner = liveRoomObj != null ? liveRoomObj.optJSONObject("owner") : null;
+        JSONObject nestedAnchor = liveRoomObj != null ? liveRoomObj.optJSONObject("anchor") : null;
+        return firstNonEmptyRoomId(
+                userObj != null ? userObj.optString("idStr", "") : "",
+                userObj != null ? userObj.optString("id", "") : "",
+                userObj != null ? userObj.optString("userId", "") : "",
+                userObj != null ? userObj.optString("uid", "") : "",
+                liveRoomObj != null ? liveRoomObj.optString("ownerUserId", "") : "",
+                liveRoomObj != null ? liveRoomObj.optString("owner_user_id", "") : "",
+                liveRoomObj != null ? liveRoomObj.optString("anchorId", "") : "",
+                nestedOwner != null ? nestedOwner.optString("idStr", "") : "",
+                nestedOwner != null ? nestedOwner.optString("id", "") : "",
+                nestedOwner != null ? nestedOwner.optString("userId", "") : "",
+                nestedAnchor != null ? nestedAnchor.optString("idStr", "") : "",
+                nestedAnchor != null ? nestedAnchor.optString("id", "") : "",
+                dataObj != null ? dataObj.optString("ownerUserId", "") : "",
+                dataObj != null ? dataObj.optString("owner_user_id", "") : ""
+        );
     }
 
     @NonNull

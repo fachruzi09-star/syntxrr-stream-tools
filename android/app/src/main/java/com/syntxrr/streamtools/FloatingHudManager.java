@@ -75,6 +75,7 @@ public class FloatingHudManager {
     /** Jarak gerak (px) sebelum sentuhan dianggap drag, bukan tap. */
     private static final int CLICK_THRESHOLD_PX = 14;
     private static final long PENDING_CHAT_TAB_TTL_MS = 4000L;
+    private static final long MUSIC_PENDING_TIMEOUT_MS = 4000L;
 
     private static final int PANEL_WIDTH_DP = 224;
     private static final int TOOLBAR_WIDTH_DP = 48;
@@ -168,6 +169,11 @@ public class FloatingHudManager {
     @Nullable
     private String mChatRenderedActiveTab = null;
     private boolean mChatRefreshPending = false;
+    private final LinkedHashSet<String> mEnabledPanels =
+            new LinkedHashSet<>(java.util.Arrays.asList(PANEL_IDS));
+    private final java.util.LinkedHashMap<String, TextView> mToolbarIconViews =
+            new java.util.LinkedHashMap<>();
+    private final Runnable mMusicPendingTimeoutRunnable = this::handleMusicPendingTimeout;
 
     private static final int NATIVE_CHAT_BUFFER_LIMIT = 60;
     private static final int NATIVE_DEDUP_LIMIT = 256;
@@ -617,6 +623,8 @@ public class FloatingHudManager {
                             }
                         } else if ("mixer".equals(key) && mNativeMicHasState) {
                             canonicalizeMixerModelForNative(model);
+                        } else if ("music".equals(key)) {
+                            cancelMusicPendingTimeoutLocked();
                         }
                         mPanelModels.put(key, model.toString());
                     }
@@ -636,6 +644,8 @@ public class FloatingHudManager {
                 }
             } else if ("mixer".equals(singlePanel) && mNativeMicHasState) {
                 canonicalizeMixerModelForNative(root);
+            } else if ("music".equals(singlePanel)) {
+                cancelMusicPendingTimeoutLocked();
             }
             String storedJson = root.toString();
             if (!singlePanel.isEmpty()) {
@@ -704,11 +714,55 @@ public class FloatingHudManager {
         }
     }
 
+    private void scheduleMusicPendingTimeoutLocked() {
+        mMainHandler.removeCallbacks(mMusicPendingTimeoutRunnable);
+        mMainHandler.postDelayed(mMusicPendingTimeoutRunnable, MUSIC_PENDING_TIMEOUT_MS);
+    }
+
+    private void cancelMusicPendingTimeoutLocked() {
+        mMainHandler.removeCallbacks(mMusicPendingTimeoutRunnable);
+    }
+
+    private synchronized void handleMusicPendingTimeout() {
+        String musicJson = mPanelModels.get("music");
+        if (musicJson == null) return;
+        try {
+            JSONObject model = new JSONObject(musicJson);
+            JSONObject status = model.optJSONObject("status");
+            String statusText = status != null ? status.optString("text", "") : "";
+            if (!"Memuat...".equals(statusText) && !"Menjeda...".equals(statusText)) {
+                return;
+            }
+            if (status == null) {
+                status = new JSONObject();
+                model.put("status", status);
+            }
+            status.put("text", "Respons aplikasi timeout");
+            status.put("tone", "warn");
+            JSONArray buttons = model.optJSONArray("buttons");
+            if (buttons != null) {
+                for (int i = 0; i < buttons.length(); i++) {
+                    JSONObject b = buttons.optJSONObject(i);
+                    if (b != null && ("play".equals(b.optString("id")) || "music.toggle".equals(b.optString("action")))) {
+                        b.put("label", "Play");
+                        b.put("active", false);
+                    }
+                }
+            }
+            mPanelModels.put("music", model.toString());
+            if ("music".equals(mActivePanel)) {
+                mLastModelJson = mPanelModels.get("music");
+                renderLastKnownModel(false);
+            }
+        } catch (Exception ignored) {}
+    }
+
     /**
      * Memperbarui panel musik HUD dari snapshot pemutar native. Status "Memutar" hanya
      * boleh berasal dari sini (atau konfirmasi JS), tidak pernah dari tebakan tombol.
      */
     public synchronized void applyNativeMusicSnapshot(@Nullable NativeMusicPlayer.MusicSnapshot snapshot) {
+        cancelMusicPendingTimeoutLocked();
         String musicJson = mPanelModels.get("music");
         if (musicJson == null) return;
         try {
@@ -778,6 +832,7 @@ public class FloatingHudManager {
             boolean currentlyPlaying = "Memutar".equalsIgnoreCase(statusText);
             status.put("text", currentlyPlaying ? "Menjeda..." : "Memuat...");
             status.put("tone", "warn");
+            scheduleMusicPendingTimeoutLocked();
 
             JSONArray buttons = model.optJSONArray("buttons");
             if (buttons != null) {
@@ -810,9 +865,11 @@ public class FloatingHudManager {
                     // Wait for JS / NativeMusicPlayer state snapshot before confirming "Memutar".
                     status.put("text", "Memuat...");
                     status.put("tone", "warn");
+                    scheduleMusicPendingTimeoutLocked();
                 } else {
                     status.put("text", "Tidak ada lagu");
                     status.put("tone", "off");
+                    cancelMusicPendingTimeoutLocked();
                 }
             }
             JSONArray buttons = model.optJSONArray("buttons");
@@ -923,6 +980,7 @@ public class FloatingHudManager {
         mToolbar.setPadding(dp(5), dp(5), dp(5), dp(5));
         mToolbar.setVisibility(View.GONE);
 
+        mToolbarIconViews.clear();
         for (int i = 0; i < PANEL_IDS.length; i++) {
             final String panelId = PANEL_IDS[i];
             TextView icon = text(PANEL_SHORT_LABELS[i], 9f, C_TEXT, true);
@@ -932,10 +990,11 @@ public class FloatingHudManager {
             icon.setBackground(rounded(dp(10), C_SURFACE_SOFT, 0, Color.TRANSPARENT));
             LinearLayout.LayoutParams iconParams =
                     new LinearLayout.LayoutParams(dp(38), dp(38));
-            iconParams.topMargin = i == 0 ? 0 : dp(3);
             icon.setOnClickListener(v -> openPanel(panelId));
+            mToolbarIconViews.put(panelId, icon);
             mToolbar.addView(icon, iconParams);
         }
+        applyToolbarPanelVisibilityLocked();
 
         LinearLayout.LayoutParams toolbarParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -990,7 +1049,53 @@ public class FloatingHudManager {
         }
     }
 
+    public synchronized void setEnabledPanels(@Nullable java.util.Collection<String> enabledPanels) {
+        mEnabledPanels.clear();
+        if (enabledPanels != null) {
+            for (String candidate : enabledPanels) {
+                for (String valid : PANEL_IDS) {
+                    if (valid.equals(candidate)) {
+                        mEnabledPanels.add(valid);
+                        break;
+                    }
+                }
+            }
+        }
+        applyToolbarPanelVisibilityLocked();
+        if (mActivePanel != null && !mEnabledPanels.contains(mActivePanel)) {
+            collapseContent();
+        } else if (mToolbarVisible) {
+            if (mEnabledPanels.isEmpty()) {
+                collapseContent();
+            } else {
+                layoutWindow(true);
+            }
+        }
+    }
+
+    private void applyToolbarPanelVisibilityLocked() {
+        boolean firstVisible = true;
+        for (String panelId : PANEL_IDS) {
+            TextView icon = mToolbarIconViews.get(panelId);
+            if (icon == null) continue;
+            boolean enabled = mEnabledPanels.contains(panelId);
+            icon.setVisibility(enabled ? View.VISIBLE : View.GONE);
+            ViewGroup.LayoutParams lp = icon.getLayoutParams();
+            if (lp instanceof LinearLayout.LayoutParams) {
+                ((LinearLayout.LayoutParams) lp).topMargin = (enabled && !firstVisible) ? dp(3) : 0;
+                icon.setLayoutParams(lp);
+            }
+            if (enabled) {
+                firstVisible = false;
+            }
+        }
+    }
+
     private synchronized void showToolbar() {
+        if (mEnabledPanels.isEmpty()) {
+            collapseContent();
+            return;
+        }
         mActivePanel = null;
         mToolbarVisible = true;
         mChatRefreshPending = false;
@@ -1004,6 +1109,7 @@ public class FloatingHudManager {
             mPanelContainer.removeAllViews();
         }
         if (mToolbar != null) {
+            applyToolbarPanelVisibilityLocked();
             mToolbar.setVisibility(View.VISIBLE);
         }
         if (mContent != null) {
@@ -2759,6 +2865,7 @@ public class FloatingHudManager {
         mBubble = null;
         mContent = null;
         mToolbar = null;
+        mToolbarIconViews.clear();
         mPanelContainer = null;
         mParams = null;
         mWindowManager = null;

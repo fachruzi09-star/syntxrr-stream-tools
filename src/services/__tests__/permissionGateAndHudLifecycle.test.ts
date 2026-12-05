@@ -746,7 +746,7 @@ async function runTests(): Promise<void> {
   console.log(`permissionGateAndHudLifecycle.test.ts: ${assertionCount} assertions passed.`);
 }
 
-void runTests().catch((error) => {
+await runTests().catch((error) => {
   console.error(error);
   process.exit(1);
 });

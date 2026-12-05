@@ -486,7 +486,7 @@ async function runTests(): Promise<void> {
   console.log(`Lyrics service tests passed: ${assertionCount} assertions.`);
 }
 
-void runTests().catch((error) => {
+await runTests().catch((error) => {
   console.error(error);
   process.exit(1);
 });

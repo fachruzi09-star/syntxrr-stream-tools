@@ -626,7 +626,7 @@ async function runTests(): Promise<void> {
   console.log(`studioMediaReferenceProtection.test.ts: PASS (${assertionCount} assertions)`);
 }
 
-runTests().catch((err) => {
+await runTests().catch((err) => {
   console.error(err);
   process.exit(1);
 });

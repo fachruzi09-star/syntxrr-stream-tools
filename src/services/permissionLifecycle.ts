@@ -514,7 +514,16 @@ export function classifyModeBHudTransition(
 }
 
 export function resolveFloatingHudOptionsFromSettings(
-  settings: Pick<AppSettings, 'hudButtonSize' | 'hudOpacity' | 'hudPosition'>,
+  settings: Pick<
+    AppSettings,
+    | 'hudButtonSize'
+    | 'hudOpacity'
+    | 'hudPosition'
+    | 'hudPanelChat'
+    | 'hudPanelSoundboard'
+    | 'hudPanelMusic'
+    | 'hudPanelMixer'
+  >,
 ): FloatingHudOptions {
   const rawSize = Number(settings.hudButtonSize ?? 48);
   const rawOpacity = Number(settings.hudOpacity ?? 92);
@@ -525,7 +534,12 @@ export function resolveFloatingHudOptionsFromSettings(
     ? Math.max(30, Math.min(100, Math.round(rawOpacity)))
     : 92;
   const position = settings.hudPosition === 'left' ? 'left' : 'right';
-  return { sizeDp, opacity, position };
+  const enabledPanels: NonNullable<FloatingHudOptions['enabledPanels']> = [];
+  if (settings.hudPanelChat !== false) enabledPanels.push('chat');
+  if (settings.hudPanelSoundboard !== false) enabledPanels.push('soundboard');
+  if (settings.hudPanelMusic !== false) enabledPanels.push('music');
+  if (settings.hudPanelMixer !== false) enabledPanels.push('mixer');
+  return { sizeDp, opacity, position, enabledPanels };
 }
 
 export type PendingStartOperationKind =

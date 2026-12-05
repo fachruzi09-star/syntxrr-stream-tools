@@ -613,7 +613,7 @@ async function runCommandTraceTests(): Promise<void> {
   streamEventBus.clearHistory();
 }
 
-runCommandTraceTests()
+await runCommandTraceTests()
   .then(() => {
     console.log('songRequestCommandTrace: all assertions passed');
   })

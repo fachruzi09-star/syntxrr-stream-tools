@@ -493,6 +493,8 @@ public final class TikTokLiveConnector {
     @NonNull
     private String mRoomId = "";
     @NonNull
+    private String mRoomOwnerUserId = "";
+    @NonNull
     private String mDeviceId = "";
     @NonNull
     private String mResolvedPushServerUrl = "";
@@ -611,6 +613,33 @@ public final class TikTokLiveConnector {
     }
 
     @NonNull
+    public String getRoomId() {
+        synchronized (mLock) {
+            return mRoomId;
+        }
+    }
+
+    @NonNull
+    public String getRoomOwnerUserId() {
+        synchronized (mLock) {
+            return mRoomOwnerUserId;
+        }
+    }
+
+    @NonNull
+    public String getUsername() {
+        synchronized (mLock) {
+            return mUsername;
+        }
+    }
+
+    public boolean isLiveConnected() {
+        synchronized (mLock) {
+            return "connected_direct".equals(mState) || "connected_euler".equals(mState);
+        }
+    }
+
+    @NonNull
     public JSONObject getStateSnapshot() {
         synchronized (mLock) {
             JSONObject obj = new JSONObject();
@@ -621,6 +650,7 @@ public final class TikTokLiveConnector {
                 obj.put("roomStatus", mRoomStatus);
                 obj.put("username", mUsername);
                 obj.put("roomId", mRoomId);
+                obj.put("roomOwnerUserId", mRoomOwnerUserId);
                 obj.put("viewerCount", mViewerCount);
                 obj.put("totalLikeCount", mTotalLikeCount);
                 obj.put("message", mMessage);
@@ -1091,6 +1121,7 @@ public final class TikTokLiveConnector {
             mConnectionMethod = method;
             mRoomStatus = "unknown";
             mRoomId = "";
+            mRoomOwnerUserId = "";
             mDeviceId = "";
             mResolvedPushServerUrl = "";
             mLastImFetchOk = false;
@@ -1151,6 +1182,7 @@ public final class TikTokLiveConnector {
             mReconnectPolicy.resetAll();
             if ("disconnected".equals(terminalState)) {
                 mRoomStatus = "unknown";
+                mRoomOwnerUserId = "";
             }
             mErrorCode = errorCode;
             setStateLocked(terminalState, "none", message);
@@ -1422,6 +1454,11 @@ public final class TikTokLiveConnector {
                     if (isStaleGeneration(gen)) return;
                     boolean roomChanged = !res.roomId.equals(mRoomId);
                     mRoomId = res.roomId;
+                    if (!res.ownerUserId.isEmpty()) {
+                        mRoomOwnerUserId = res.ownerUserId;
+                    } else if (roomChanged) {
+                        mRoomOwnerUserId = "";
+                    }
                     mRoomStatus = "live";
                     if (mDeviceId.isEmpty() && !res.deviceId.isEmpty()) {
                         mDeviceId = res.deviceId;
@@ -1957,9 +1994,10 @@ public final class TikTokLiveConnector {
             public void onConnected(int httpStatus) {
                 synchronized (mLock) {
                     if (isStaleTransport(gen, ws)) return;
-                    mReconnectPolicy.onEulerConnected(System.currentTimeMillis());
+                    // P1-05: HTTP 101 hanya membuktikan WebSocket terbuka, belum konfirmasi room LIVE.
+                    // Tetap di connecting_euler sampai menerima roominfo atau event Webcast LIVE.
+                    mReconnectPolicy.transportConnectedAtMs = 0L;
                     mErrorCode = "";
-                    mRoomStatus = "live";
                     mDiagWebsocketHttpStatus = httpStatus;
                     mDiagWebsocketHasAcceptHeader = true;
                     mDiagWebsocketUpgradeHeader = "websocket";
@@ -1967,8 +2005,32 @@ public final class TikTokLiveConnector {
                     mDiagWebsocketResponseClass = "";
                     mDiagWebsocketRejectionReason = "";
                     mDiagLastTransportError = "";
-                    mDiagStage = "connected";
-                    setStateLocked("connected_euler", "euler", "Terhubung via EulerStream ke @" + mUsername);
+                    mDiagStage = "waiting_room_ack";
+                    setStateLocked(
+                            "connecting_euler",
+                            "euler",
+                            "WebSocket EulerStream terbuka; menunggu konfirmasi room LIVE @" + mUsername + "..."
+                    );
+                    cancelPendingTaskLocked();
+                    final ScheduledFuture<?>[] selfHolder = new ScheduledFuture<?>[1];
+                    ScheduledFuture<?> ackTimeout = mScheduler.schedule(() -> {
+                        synchronized (mLock) {
+                            if (isStaleTransport(gen, ws) || mPendingTask != selfHolder[0]) return;
+                            mPendingTask = null;
+                            if (!"connecting_euler".equals(mState)) return;
+                        }
+                        mWorker.execute(() -> {
+                            if (isStaleTransport(gen, ws)) return;
+                            scheduleReconnectOrFail(
+                                    gen,
+                                    "EULER_ROOM_ACK_TIMEOUT",
+                                    "EulerStream tidak mengonfirmasi room LIVE dalam batas waktu.",
+                                    true
+                            );
+                        });
+                    }, ROOM_ENTER_ACK_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                    selfHolder[0] = ackTimeout;
+                    mPendingTask = ackTimeout;
                 }
             }
 
@@ -2111,20 +2173,36 @@ public final class TikTokLiveConnector {
         if (normalizedType.startsWith("_")) normalizedType = normalizedType.substring(1);
 
         if ("roominfo".equals(normalizedType) || "room_info".equals(normalizedType)) {
-            String roomId = firstNonEmpty(data.optString("roomId", ""), data.optString("room_id", ""));
-            if (!roomId.isEmpty()) {
-                synchronized (mLock) {
-                    if (!isStaleGeneration(gen)) {
-                        mRoomId = roomId;
-                        mRoomStatus = "live";
-                    }
-                }
+            boolean explicitNotLive = (data.has("isLive") && !data.optBoolean("isLive", true))
+                    || (data.has("status") && data.optInt("status", -1) == 4);
+            if (explicitNotLive) {
+                scheduleWaitingForLiveCheck(gen, mUsername, "EulerStream melaporkan room tidak sedang LIVE.");
+                return;
             }
+            String roomId = firstNonEmpty(data.optString("roomId", ""), data.optString("room_id", ""));
+            JSONObject ownerObj = data.optJSONObject("owner");
+            JSONObject anchorObj = data.optJSONObject("anchor");
+            String ownerUserId = firstNonEmpty(
+                    data.optString("ownerUserId", ""),
+                    data.optString("owner_user_id", ""),
+                    data.optString("anchorId", ""),
+                    ownerObj != null ? ownerObj.optString("idStr", "") : "",
+                    ownerObj != null ? ownerObj.optString("id", "") : "",
+                    ownerObj != null ? ownerObj.optString("userId", "") : "",
+                    anchorObj != null ? anchorObj.optString("idStr", "") : "",
+                    anchorObj != null ? anchorObj.optString("id", "") : ""
+            );
+            confirmEulerRoomEntered(gen, roomId, ownerUserId, false);
             return;
         }
 
         JSONObject event = normalizeEulerEvent(normalizedType, data);
         if (event == null) return;
+        boolean nonEndEvent = !"WebcastControlMessage".equals(event.optString("method", ""))
+                || event.optLong("controlAction", 0L) != 3L;
+        if (nonEndEvent) {
+            confirmEulerRoomEntered(gen, null, null, true);
+        }
         List<JSONObject> events = new java.util.ArrayList<>();
         events.add(event);
         TikTokWebcastDecoder.DecodedResponse decoded = new TikTokWebcastDecoder.DecodedResponse(
@@ -2132,6 +2210,47 @@ public final class TikTokLiveConnector {
                 java.util.Collections.<String, String>emptyMap(), events, 0
         );
         emitDecodedEvents(gen, decoded);
+    }
+
+    private void confirmEulerRoomEntered(
+            long gen,
+            @Nullable String roomId,
+            @Nullable String ownerUserId,
+            boolean fromEvent
+    ) {
+        boolean updated = false;
+        synchronized (mLock) {
+            if (isStaleGeneration(gen)) return;
+            if (roomId != null && !roomId.trim().isEmpty() && !"0".equals(roomId.trim())
+                    && !roomId.trim().equals(mRoomId)) {
+                mRoomId = roomId.trim();
+                updated = true;
+            }
+            if (ownerUserId != null && !ownerUserId.trim().isEmpty() && !"0".equals(ownerUserId.trim())
+                    && !ownerUserId.trim().equals(mRoomOwnerUserId)) {
+                mRoomOwnerUserId = ownerUserId.trim();
+                updated = true;
+            }
+            if (!mDiagRoomEntryConfirmed && !fromEvent) {
+                mDiagRoomEntryConfirmed = true;
+                updated = true;
+            } else if (fromEvent && !mDiagRoomEntryConfirmed) {
+                mDiagEventReceivedBeforeRoomAck = true;
+            }
+            if ("euler".equals(mTransportMode) && "connecting_euler".equals(mState)) {
+                mReconnectPolicy.onEulerConnected(System.currentTimeMillis());
+                mErrorCode = "";
+                mRoomStatus = "live";
+                mDiagLastTransportError = "";
+                mDiagStage = fromEvent ? "receiving_events" : "connected";
+                cancelPendingTaskLocked();
+                setStateLocked("connected_euler", "euler", "Terhubung via EulerStream ke @" + mUsername);
+                return;
+            }
+        }
+        if (updated) {
+            emitCurrentState();
+        }
     }
 
     @Nullable
@@ -2424,6 +2543,17 @@ public final class TikTokLiveConnector {
                 setStateLocked("connected_direct", "direct_ws",
                         "Terhubung langsung ke TikTok LIVE @" + mUsername);
                 emitDiagUpdate = false; // setStateLocked already emitted
+            } else if ((roomAccepted || hasNonEndWebcastData)
+                    && "euler".equals(mTransportMode)
+                    && "connecting_euler".equals(mState)) {
+                mRoomStatus = "live";
+                mReconnectPolicy.onEulerConnected(frameReceivedAt);
+                mDiagLastTransportError = "";
+                mDiagStage = hasNonEndWebcastData ? "receiving_events" : "connected";
+                cancelPendingTaskLocked();
+                setStateLocked("connected_euler", "euler",
+                        "Terhubung via EulerStream ke @" + mUsername);
+                emitDiagUpdate = false;
             } else if (!decoded.payloadType.isEmpty() && !decoded.payloadType.equals(previousPayloadType)
                     && decoded.events.isEmpty()) {
                 emitDiagUpdate = true;

@@ -2072,7 +2072,7 @@ async function runStudioInspectorControlsTests(): Promise<void> {
   console.log(`studioInspectorControls.test.ts: PASS (${assertionCount} assertions)`);
 }
 
-runStudioInspectorControlsTests().catch((err) => {
+await runStudioInspectorControlsTests().catch((err) => {
   console.error(err);
   process.exit(1);
 });

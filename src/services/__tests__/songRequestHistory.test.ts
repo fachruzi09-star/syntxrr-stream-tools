@@ -1219,7 +1219,7 @@ async function runSongRequestHistoryTests(): Promise<void> {
   console.log(`songRequestHistory.test.ts: PASS (${assertionCount} assertions)`);
 }
 
-void runSongRequestHistoryTests().catch((err) => {
+await runSongRequestHistoryTests().catch((err) => {
   console.error(err);
   process.exit(1);
 });

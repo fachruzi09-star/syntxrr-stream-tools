@@ -93,6 +93,8 @@ import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 import { StatusBar, Style } from '@capacitor/status-bar';
 import {
+  exportJsonFileNative,
+  getNativeSongRequestStateNative,
   hideFloatingHud,
   isFloatingHudVisible,
   onFloatingHudClick,
@@ -100,7 +102,11 @@ import {
   onHudPanelChanged,
   onHudResync,
   pushHudState,
+  syncHudCustomSoundsNative,
+  syncSongRequestStateNative,
   isCompanionRunning,
+  type NativeHudCustomSoundEntry,
+  type NativeSongRequestQueueEntry,
 } from './services/nativeCompanionBridge';
 import {
   canChangeActivePresetDuringModeB,
@@ -478,13 +484,23 @@ export default function App() {
         // Apply audio volumes (canonical 0.0-1.0)
         const initialVolumeUnit = normalizeUnitVolume(savedSettings.audioVolume, 0.85);
         audioEngine.setVolume(initialVolumeUnit);
+        const startupStatus = tiktokLiveConnector.getStatus();
+        const startupLive =
+          startupStatus.state === 'connected_direct' || startupStatus.state === 'connected_euler';
         songRequestEngine.configureContext({
           operatingMode: savedSettings.operatingMode,
           youtubeApiKey: savedSettings.youtubeApiKey || '',
           spotifyAccessToken: savedSettings.spotifyAccessToken || '',
           volumeUnit: initialVolumeUnit,
-          verifiedRoomOwner: null,
-          connectedRoomId: tiktokLiveConnector.getStatus().roomId || null,
+          verifiedRoomOwner:
+            startupLive && startupStatus.roomId && startupStatus.roomOwnerUserId
+              ? {
+                  roomId: startupStatus.roomId,
+                  ownerUserId: startupStatus.roomOwnerUserId,
+                  verifiedByTransport: true,
+                }
+              : null,
+          connectedRoomId: startupStatus.roomId || null,
           modeBStreaming: false,
           modeBAudioSource: savedSettings.modeBAudioSource || 'mix',
           catalogContext: {
@@ -614,12 +630,22 @@ export default function App() {
 
   // Keep Song Request Engine context synchronized with app configuration and lazy authorized catalogs
   useEffect(() => {
+    const isLiveConnected =
+      tiktokStatus.state === 'connected_direct' || tiktokStatus.state === 'connected_euler';
+    const verifiedRoomOwner =
+      isLiveConnected && tiktokStatus.roomId && tiktokStatus.roomOwnerUserId
+        ? {
+            roomId: tiktokStatus.roomId,
+            ownerUserId: tiktokStatus.roomOwnerUserId,
+            verifiedByTransport: true as const,
+          }
+        : null;
     songRequestEngine.configureContext({
       operatingMode: settings.operatingMode,
       youtubeApiKey: settings.youtubeApiKey || '',
       spotifyAccessToken: settings.spotifyAccessToken || '',
       volumeUnit: normalizeUnitVolume(settings.audioVolume, 0.85),
-      verifiedRoomOwner: null,
+      verifiedRoomOwner,
       connectedRoomId: tiktokStatus.roomId || null,
       modeBStreaming: modeBStatus.isStreaming,
       modeBAudioSource: settings.modeBAudioSource || 'mix',
@@ -659,7 +685,10 @@ export default function App() {
     settings.spotifyAccessToken,
     settings.audioVolume,
     settings.modeBAudioSource,
+    tiktokStatus.state,
+    tiktokStatus.username,
     tiktokStatus.roomId,
+    tiktokStatus.roomOwnerUserId,
     modeBStatus.isStreaming,
   ]);
 
@@ -2191,6 +2220,11 @@ export default function App() {
   };
 
   const handlePrevTrack = async () => {
+    if (srState.currentTrack) {
+      const playedPrev = await songRequestEngine.playPreviousFromHistory();
+      if (playedPrev) return;
+    }
+
     const completed = unifiedQueue.filter((s) => s.status === 'completed');
     if (completed.length > 0) {
       const prevItem = completed[completed.length - 1];
@@ -2219,7 +2253,10 @@ export default function App() {
       } else if (prevItem.externalUrl && prevItem.source === 'local') {
         await audioEngine.loadAndPlayUrl(prevItem.id, prevItem.title, prevItem.artist, prevItem.externalUrl);
       }
+      return;
     }
+
+    await songRequestEngine.playPreviousFromHistory();
   };
 
   const handleAddSongRequest = async (newRequest: Omit<SongRequest, 'id' | 'requestedAt'>) => {
@@ -2511,6 +2548,127 @@ export default function App() {
   const [hudPlayingSoundId, setHudPlayingSoundId] = useState<string | null>(null);
   const [musicMuted, setMusicMuted] = useState(false);
 
+  // Synchronize Song Request state & policy to NativeSongRequestManager for background Android execution
+  const lastNativeSrSyncJsonRef = useRef<string>('');
+  useEffect(() => {
+    if (!isNativeAndroidPlatform) return;
+    const mapItemToNative = (item: SongRequestItem | null | undefined): NativeSongRequestQueueEntry | null => {
+      if (!item || !item.audioUrl) return null;
+      const lowerUrl = item.audioUrl.trim().toLowerCase();
+      if (!lowerUrl.startsWith('http://') && !lowerUrl.startsWith('https://')) return null;
+      return {
+        id: item.id,
+        title: item.title,
+        artist: item.artist || 'Unknown Artist',
+        provider: item.provider,
+        providerTrackId: item.providerTrackId || item.id,
+        sourceType: item.sourceType,
+        url: item.audioUrl,
+        mimeType: item.mimeType || 'audio/mpeg',
+        durationSec: Number.isFinite(item.durationSec) ? Math.max(0, Math.round(item.durationSec)) : 0,
+        requester: item.requester || 'Viewer',
+        licenseType: item.licenseType || '',
+        attribution: item.attribution || '',
+        ...(item.externalUrl ? { externalUrl: item.externalUrl } : {}),
+        requestedAt: item.requestedAt || Date.now(),
+      };
+    };
+
+    const payload = {
+      enabled: srState.policy.enabled,
+      maxQueueSize: srState.policy.maxQueueSize,
+      cooldownSec: srState.policy.userCooldownSec,
+      allowHostOverride: true,
+      muted: Boolean(srState.muted || musicMuted),
+      volumeUnit: normalizeUnitVolume(settings.audioVolume, 0.85),
+      operatingMode: settings.operatingMode,
+      backendUrl: import.meta.env.VITE_MUSIC_BACKEND_URL || '',
+      jamendoClientId: import.meta.env.VITE_JAMENDO_CLIENT_ID || '',
+      jamendoCommercialLicensed: import.meta.env.VITE_JAMENDO_COMMERCIAL_LICENSED === 'true',
+      enableAudiusCatalog: true,
+      enableWikimediaCatalog: true,
+      enableOpenCcCatalog: true,
+      queue: srState.queue
+        .map(mapItemToNative)
+        .filter((entry): entry is NativeSongRequestQueueEntry => entry !== null),
+      currentTrack: mapItemToNative(srState.currentTrack),
+    };
+
+    const serialized = JSON.stringify(payload);
+    if (serialized === lastNativeSrSyncJsonRef.current) return;
+    lastNativeSrSyncJsonRef.current = serialized;
+    void syncSongRequestStateNative(payload);
+  }, [
+    isNativeAndroidPlatform,
+    srState.policy.enabled,
+    srState.policy.maxQueueSize,
+    srState.policy.userCooldownSec,
+    srState.muted,
+    srState.queue,
+    srState.currentTrack,
+    musicMuted,
+    settings.audioVolume,
+    settings.operatingMode,
+  ]);
+
+  // Synchronize custom imported Soundboard blobs to Android native SoundPool when soundboard changes
+  const syncedHudSoundSignaturesRef = useRef<Map<string, string>>(new Map());
+  useEffect(() => {
+    if (!isNativeAndroidPlatform) return;
+    let cancelled = false;
+
+    const blobToBase64 = async (blob: Blob): Promise<string> => {
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      let binary = '';
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      }
+      return btoa(binary);
+    };
+
+    void (async () => {
+      const customItems = soundboardItems.filter((item) => Boolean(item.audioUrl));
+      const activeIds = new Set(customItems.map((item) => item.id));
+      const removeIds: string[] = [];
+      for (const existingId of syncedHudSoundSignaturesRef.current.keys()) {
+        if (!activeIds.has(existingId)) {
+          removeIds.push(existingId);
+        }
+      }
+
+      const soundsToSync: NativeHudCustomSoundEntry[] = [];
+      const nextSignatures = new Map(syncedHudSoundSignaturesRef.current);
+      removeIds.forEach((id) => nextSignatures.delete(id));
+
+      for (const item of customItems) {
+        if (cancelled) return;
+        const blob = await StorageService.getSoundboardAudio(item.id).catch(() => null);
+        if (!blob || blob.size <= 0 || blob.size > 4_500_000) continue;
+        const signature = `${item.id}:${blob.size}:${blob.type}`;
+        if (nextSignatures.get(item.id) === signature) continue;
+        try {
+          const dataBase64 = await blobToBase64(blob);
+          soundsToSync.push({
+            id: item.id,
+            dataBase64,
+            mimeType: blob.type || 'audio/mpeg',
+          });
+          nextSignatures.set(item.id, signature);
+        } catch {
+          // Ignore single audio encoding failure
+        }
+      }
+
+      if (cancelled || (soundsToSync.length === 0 && removeIds.length === 0)) return;
+      syncedHudSoundSignaturesRef.current = nextSignatures;
+      await syncHudCustomSoundsNative({ sounds: soundsToSync, removeIds });
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isNativeAndroidPlatform, soundboardItems]);
+
   /**
    * Bubble native mengirim event "floatingHudClick" lewat bridge. Listener didaftarkan
    * sekali dan dilepas saat unmount agar tidak ada listener ganda.
@@ -2627,6 +2785,11 @@ export default function App() {
       syncNativeSessionState();
       syncModeBState();
       void tiktokLiveConnector.syncFromNative();
+      void getNativeSongRequestStateNative().then((snapshot) => {
+        if (!cancelled && snapshot) {
+          songRequestEngine.reconcileFromNativeBackgroundState(snapshot);
+        }
+      });
       void refreshPermissionSnapshotNow();
 
       const pendingBeforeResume = getLiveCoordinator().getPendingOperation();
@@ -2801,11 +2964,31 @@ export default function App() {
   const handleExportData = async () => {
     await flushStudioPersistence();
     const jsonString = await StorageService.exportAllData();
+    const filename = `syntxrr_stream_backup_${new Date().toISOString().slice(0, 10)}.json`;
+    if (isNativeAndroidPlatform) {
+      try {
+        const res = await exportJsonFileNative(filename, jsonString);
+        if (!res.success) {
+          showInAppNotice({
+            tone: 'error',
+            title: 'Ekspor Backup Gagal',
+            message: 'Gagal menyiapkan file backup JSON melalui Android Share.',
+          });
+        }
+      } catch (err) {
+        showInAppNotice({
+          tone: 'error',
+          title: 'Ekspor Backup Gagal',
+          message: err instanceof Error ? err.message : 'Gagal mengekspor data backup di Android.',
+        });
+      }
+      return;
+    }
     const blob = new Blob([jsonString], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `syntxrr_stream_backup_${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -2899,11 +3082,40 @@ export default function App() {
   };
 
   const handlePlaySoundFromDeck = (soundId: string) => {
-    if (soundId.includes('horn')) soundboardEngine.playSynthesizedSFX('horn');
-    else if (soundId.includes('cheer')) soundboardEngine.playSynthesizedSFX('cheer');
-    else if (soundId.includes('tada')) soundboardEngine.playSynthesizedSFX('tada');
-    else if (soundId.includes('bell')) soundboardEngine.playSynthesizedSFX('bell');
-    else soundboardEngine.playSynthesizedSFX('level_up');
+    const normalized = String(soundId || '').trim();
+    const matched = soundboardItems.find(
+      (item) =>
+        item.id === normalized ||
+        (item.synthType && `sb_${item.synthType}` === normalized)
+    );
+    if (matched) {
+      void dispatchSoundboard(matched, soundboardItems, soundboardVolumeUnit).then((res) => {
+        if (res.status !== 'played') {
+          showInAppNotice({
+            tone: 'warn',
+            title: 'Soundboard Tidak Dapat Diputar',
+            message: `Efek suara "${matched.name}" belum siap diputar.`,
+          });
+        }
+      });
+      return;
+    }
+
+    const candidateSynth = normalized.replace(/^sb_/, '');
+    const exactSynths = ['horn', 'cheer', 'tada', 'bell', 'level_up', 'game_over'] as const;
+    if ((exactSynths as readonly string[]).includes(candidateSynth)) {
+      void soundboardEngine.playSynthesizedSFX(
+        candidateSynth as (typeof exactSynths)[number],
+        soundboardVolumeUnit
+      );
+      return;
+    }
+
+    showInAppNotice({
+      tone: 'warn',
+      title: 'Soundboard Tidak Ditemukan',
+      message: `ID efek suara "${normalized || '-'}" tidak terdaftar di Soundboard.`,
+    });
   };
 
   // ===================== FLOATING HUD — NATIVE MODEL SYNC =====================
@@ -2920,6 +3132,16 @@ export default function App() {
   const soundboardVolumeUnit = normalizeUnitVolume(settings.soundboardVolume, 0.85);
   const ttsVolumeUnit = normalizeUnitVolume(ttsConfig.volume, 0.9);
 
+  const pulseHudSoundIndicator = (soundId: string, durationHintSec?: number) => {
+    setHudPlayingSoundId(soundId);
+    if (hudSoundTimerRef.current !== null) window.clearTimeout(hudSoundTimerRef.current);
+    const durationMs = Math.max(600, Math.min(15, Number(durationHintSec) || 3) * 1000);
+    hudSoundTimerRef.current = window.setTimeout(() => {
+      hudSoundTimerRef.current = null;
+      setHudPlayingSoundId(null);
+    }, durationMs);
+  };
+
   /** Tap sound di HUD: memakai engine Soundboard yang sama, satu suara pada satu waktu. */
   const handleHudPlaySound = (soundId: string) => {
     const item = soundboardItems.find((sound) => sound.id === soundId);
@@ -2927,14 +3149,7 @@ export default function App() {
 
     void dispatchSoundboard(item, soundboardItems, soundboardVolumeUnit).then((result) => {
       if (result.status !== 'played') return;
-
-      setHudPlayingSoundId(item.id);
-      if (hudSoundTimerRef.current !== null) window.clearTimeout(hudSoundTimerRef.current);
-      const durationMs = Math.max(600, Math.min(15, Number(item.durationSec) || 3) * 1000);
-      hudSoundTimerRef.current = window.setTimeout(() => {
-        hudSoundTimerRef.current = null;
-        setHudPlayingSoundId(null);
-      }, durationMs);
+      pulseHudSoundIndicator(item.id, item.durationSec);
     });
   };
 
@@ -2972,6 +3187,7 @@ export default function App() {
 
   const hudCommandHandlersRef = useRef({
     playSound: handleHudPlaySound,
+    pulseSound: (soundId: string) => pulseHudSoundIndicator(soundId),
     toggleMusic: handleTogglePlayMusic,
     nextTrack: handleNextTrack,
     toggleMute: handleHudToggleMusicMute,
@@ -2983,6 +3199,10 @@ export default function App() {
   useEffect(() => {
     hudCommandHandlersRef.current = {
       playSound: handleHudPlaySound,
+      pulseSound: (soundId: string) => {
+        const matched = soundboardItems.find((s) => s.id === soundId);
+        pulseHudSoundIndicator(soundId, matched?.durationSec);
+      },
       toggleMusic: handleTogglePlayMusic,
       nextTrack: handleNextTrack,
       toggleMute: handleHudToggleMusicMute,
@@ -3041,12 +3261,17 @@ export default function App() {
           setHudUnread(0);
           return;
         case 'soundboard.play':
-          if (id) handlers.playSound(id);
+          if (id) {
+            if (payload.handledByNative === true) handlers.pulseSound(id);
+            else handlers.playSound(id);
+          }
           return;
         case 'soundboard.volume':
+        case 'mixer.sfx':
           handlers.soundboardVolume(Number(value) || 0);
           return;
         case 'tts.volume':
+        case 'mixer.tts':
           handlers.ttsVolume(Number(value) || 0);
           return;
         case 'music.toggle':
@@ -3060,6 +3285,7 @@ export default function App() {
           handlers.toggleMute();
           return;
         case 'music.volume':
+        case 'mixer.music':
           handlers.musicVolume(Number(value) || 0);
           return;
         case 'mic.mute':
@@ -3081,6 +3307,11 @@ export default function App() {
       if (disposed) return;
       hudLastModelRef.current = '';
       void tiktokLiveConnector.syncFromNative();
+      void getNativeSongRequestStateNative().then((snapshot) => {
+        if (!disposed && snapshot) {
+          songRequestEngine.reconcileFromNativeBackgroundState(snapshot);
+        }
+      });
       setHudResyncNonce((value) => value + 1);
     }).then((handle) => {
       if (!handle) return;
@@ -3184,6 +3415,9 @@ export default function App() {
         metering: false,
         muted: false,
         level: 0,
+        musicVolume: Math.round(musicVolumeUnit * 100),
+        sfxVolume: Math.round(soundboardVolumeUnit * 100),
+        ttsVolume: Math.round(ttsVolumeUnit * 100),
       });
     },
     [
@@ -3782,6 +4016,7 @@ export default function App() {
             <PresetManagerView
               presets={presets}
               activePresetId={activePresetId}
+              isModeBMutationLocked={isModeBMutationLocked}
               onSelectPreset={handleSelectPreset}
               onCreatePreset={handleCreatePreset}
               onCanImportPreset={guardModeBStructuralPresetAction}
@@ -3921,6 +4156,17 @@ export default function App() {
               onPlaySound={handlePlaySoundFromDeck}
               onToggleMusic={handleTogglePlayMusic}
               onSkipMusic={handleNextTrack}
+              onPrevMusic={handlePrevTrack}
+              isStreaming={modeBStatus.isStreaming}
+              liveBitrateKbps={modeBStatus.bitrateKbps || undefined}
+              viewerCount={tiktokStatus.viewerCount}
+              musicMuted={musicMuted || srState.muted}
+              musicNowPlaying={
+                effectiveNowPlayingSong
+                  ? `${effectiveNowPlayingSong.title} — ${effectiveNowPlayingSong.artist}`
+                  : undefined
+              }
+              musicIsPlaying={effectiveIsPlayingMusic}
             />
           )}
         </div>

@@ -23,6 +23,7 @@ import {
   isScopeGrantingUsername,
   maskApiKeyPreview,
 } from '../services/tiktokAuthService';
+import { isNativeAndroid } from '../services/nativeCompanionBridge';
 import {
   Check,
   Settings,
@@ -646,11 +647,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
       setIsTikTokSettingsOpen(true);
       return;
     }
-    setEditingProvider(provider);
-    setInputValues({
-      username: provider.connectedUser || '',
-      key: '',
-    });
+    showToast(`Konektor ${provider.name} belum tersedia (hanya TikTok LIVE yang aktif saat ini).`);
   };
 
   const handleToggleConnection = (providerId: IntegrationProviderId) => {
@@ -661,44 +658,13 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
       setIsTikTokSettingsOpen(true);
       return;
     }
-
-    const updated = integrations.map((item) => {
-      if (item.id === providerId) {
-        const isCurrentlyConnected = item.status === 'ACTIVE';
-        const nextStatus: FeatureStatus = isCurrentlyConnected ? 'NOT_CONNECTED' : 'ACTIVE';
-        return {
-          ...item,
-          status: nextStatus,
-          connectedUser: isCurrentlyConnected ? undefined : item.connectedUser,
-        };
-      }
-      return item;
-    });
-
-    onUpdateIntegrations(updated);
     const item = integrations.find((i) => i.id === providerId);
-    showToast(`Status integrasi ${item?.name} diperbarui.`);
+    showToast(`Integrasi ${item?.name || providerId} belum memiliki konektor runtime nyata.`);
   };
 
   const handleSaveConfig = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingProvider) return;
-
-    const username = inputValues.username?.trim();
-    const updated = integrations.map((item) => {
-      if (item.id === editingProvider.id) {
-        return {
-          ...item,
-          status: username ? ('ACTIVE' as FeatureStatus) : ('NOT_CONNECTED' as FeatureStatus),
-          connectedUser: username || undefined,
-        };
-      }
-      return item;
-    });
-
-    onUpdateIntegrations(updated);
     setEditingProvider(null);
-    showToast(`Konfigurasi ${editingProvider.name} tersimpan.`);
   };
 
   const handleSaveConnectionPrefs = async (next: {
@@ -1259,9 +1225,13 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
                   </div>
                   <button
                     type="button"
-                    disabled={tiktokAccount.accountLinkStatus === 'linking'}
+                    disabled={
+                      tiktokAccount.accountLinkStatus === 'linking' ||
+                      isNativeAndroid() ||
+                      !authConfig.isWebOAuthReady
+                    }
                     onClick={() => void onLoginTikTok?.()}
-                    className="btn-press min-h-[44px] px-4 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] disabled:opacity-60 text-[var(--app-accent-ink)] text-xs font-bold inline-flex items-center justify-center gap-1.5 shrink-0 whitespace-nowrap"
+                    className="btn-press min-h-[44px] px-4 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] disabled:opacity-50 disabled:cursor-not-allowed text-[var(--app-accent-ink)] text-xs font-bold inline-flex items-center justify-center gap-1.5 shrink-0 whitespace-nowrap"
                   >
                     {tiktokAccount.accountLinkStatus === 'linking' ? (
                       <Loader2 className="w-4 h-4 animate-spin" />
@@ -1275,6 +1245,12 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
                     </span>
                   </button>
                 </div>
+
+                {isNativeAndroid() && (
+                  <div className="p-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-[11px] text-[var(--app-text-secondary)]">
+                    OAuth TikTok Login Kit berbasis redirect web tidak tersedia di runtime APK Android. Gunakan kolom Target @username LIVE atau EulerStream untuk menyambungkan room.
+                  </div>
+                )}
 
                 {!authConfig.isWebOAuthReady && (
                   <div className="p-3 rounded-xl bg-amber-950/25 border border-amber-700/45 text-[11px] text-amber-200 space-y-1">
@@ -1442,18 +1418,13 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
       {otherProviders.length > 0 && (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
           {otherProviders.map((provider) => {
-            const effectiveStatus: FeatureStatus = provider.status;
+            const effectiveStatus: FeatureStatus = 'FOUNDATION';
             const statusConfig = STATUS_DEFINITIONS[effectiveStatus];
-            const isConnected = effectiveStatus === 'ACTIVE';
 
             return (
               <div
                 key={provider.id}
-                className={`rounded-2xl bg-[var(--app-surface)] border flex flex-col justify-between transition-colors ${
-                  isConnected
-                    ? 'border-emerald-600/45'
-                    : 'border-[var(--app-border)] hover:border-[var(--app-border-strong)]'
-                }`}
+                className="rounded-2xl bg-[var(--app-surface)] border border-[var(--app-border)] flex flex-col justify-between transition-colors"
               >
                 <div className="p-4 space-y-2.5">
                   <div className="flex items-start gap-3 min-w-0">
@@ -1468,7 +1439,7 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
                         <span className="capitalize">{provider.category}</span>
                         <span aria-hidden="true">·</span>
                         <span style={{ color: statusConfig.color }} className="font-semibold">
-                          {statusConfig.label}
+                          Belum Tersedia
                         </span>
                       </div>
                     </div>
@@ -1477,41 +1448,18 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
                   <p className="text-xs text-[var(--app-text-secondary)] leading-relaxed line-clamp-2">
                     {provider.description}
                   </p>
-
-                  {provider.connectedUser && (
-                    <div className="text-xs pt-1 flex items-center justify-between gap-2 text-[var(--app-text-muted)]">
-                      <span>Akun</span>
-                      <span
-                        className={`font-semibold tabular-metrics truncate ${
-                          isConnected ? 'text-[var(--app-ok)]' : 'text-[var(--app-text-secondary)]'
-                        }`}
-                      >
-                        @{provider.connectedUser}
-                      </span>
-                    </div>
-                  )}
                 </div>
 
                 <div className="px-4 py-3 bg-[var(--app-surface-muted)] border-t border-[var(--app-border)] flex items-center justify-between gap-2 rounded-b-2xl">
+                  <span className="text-[11px] text-[var(--app-text-muted)]">
+                    Konektor belum diimplementasikan
+                  </span>
                   <button
                     type="button"
-                    onClick={() => handleOpenConfig(provider)}
-                    className="btn-press min-h-[44px] px-3 rounded-xl bg-[var(--app-surface)] hover:bg-[var(--app-surface-hover)] border border-[var(--app-border)] text-[var(--app-text)] text-xs font-semibold inline-flex items-center gap-1.5"
+                    disabled
+                    className="min-h-[44px] px-3 rounded-xl bg-[var(--app-surface)] border border-[var(--app-border)] text-[var(--app-text-muted)] text-xs font-semibold opacity-60 cursor-not-allowed whitespace-nowrap"
                   >
-                    <Settings className="w-3.5 h-3.5 text-[var(--app-accent-text)]" />
-                    <span>Konfigurasi</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleToggleConnection(provider.id)}
-                    className={`btn-press min-h-[44px] px-4 rounded-xl text-xs font-bold whitespace-nowrap ${
-                      isConnected
-                        ? 'bg-rose-950/50 hover:bg-rose-900/70 text-rose-200 border border-rose-700/60'
-                        : 'bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] text-[var(--app-accent-ink)]'
-                    }`}
-                  >
-                    {isConnected ? 'Putuskan' : 'Hubungkan'}
+                    Segera Hadir
                   </button>
                 </div>
               </div>

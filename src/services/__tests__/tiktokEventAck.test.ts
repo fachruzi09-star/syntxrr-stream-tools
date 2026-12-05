@@ -336,7 +336,7 @@ async function run(): Promise<void> {
   console.log('ALL_TIKTOK_EVENT_ACK_TESTS_PASSED');
 }
 
-run().catch((error) => {
+await run().catch((error) => {
   console.error(error);
   process.exit(1);
 });

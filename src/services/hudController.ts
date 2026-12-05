@@ -378,11 +378,50 @@ export function buildMixerModel(options: {
   muted: boolean;
   level: number;
   reason?: string;
+  musicVolume?: number;
+  sfxVolume?: number;
+  ttsVolume?: number;
 }): HudStateModel {
-  const { available, metering, muted, level, reason } = options;
+  const {
+    available,
+    metering,
+    muted,
+    level,
+    reason,
+    musicVolume = 85,
+    sfxVolume = 85,
+    ttsVolume = 90,
+  } = options;
+
+  const clampPct = (v: number, fallback: number) =>
+    Math.max(0, Math.min(100, Math.round(Number.isFinite(v) ? v : fallback)));
 
   const buttons: HudButtonModel[] = [
     { label: muted ? 'Unmute monitor' : 'Mute monitor', action: 'mic.mute', active: muted },
+  ];
+
+  const sliders: HudSliderModel[] = [
+    {
+      id: 'mixer_music',
+      label: 'Musik',
+      value: clampPct(musicVolume, 85),
+      max: 100,
+      action: 'mixer.music',
+    },
+    {
+      id: 'mixer_sfx',
+      label: 'Soundboard',
+      value: clampPct(sfxVolume, 85),
+      max: 100,
+      action: 'mixer.sfx',
+    },
+    {
+      id: 'mixer_tts',
+      label: 'TTS Donasi',
+      value: clampPct(ttsVolume, 90),
+      max: 100,
+      action: 'mixer.tts',
+    },
   ];
 
   const rows: HudRowModel[] = [];
@@ -412,6 +451,7 @@ export function buildMixerModel(options: {
       available: available && metering,
     },
     buttons,
+    sliders,
     rows,
     emptyText: 'Mikrofon tidak terdeteksi.',
   };

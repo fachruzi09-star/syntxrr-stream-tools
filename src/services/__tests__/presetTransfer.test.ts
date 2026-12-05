@@ -274,7 +274,7 @@ async function runPresetTransferTests(): Promise<void> {
   }
 }
 
-runPresetTransferTests().catch((error) => {
+await runPresetTransferTests().catch((error) => {
   console.error(error);
   throw error;
 });
