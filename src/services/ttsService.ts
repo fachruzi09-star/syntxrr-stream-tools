@@ -120,6 +120,7 @@ class TTSService {
       const result = await nativeSpeak(text, {
         rate: this.config.rate,
         pitch: this.config.pitch,
+        volume: this.config.volume,
         language: this.config.language || 'id-ID',
         queue: true,
       });

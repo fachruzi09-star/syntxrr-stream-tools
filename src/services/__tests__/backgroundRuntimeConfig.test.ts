@@ -156,7 +156,23 @@ function runConfigMappingTests(): void {
   const defaults = buildBackgroundRuntimeRules({});
   assertEqual(defaults.enabled, true, 'empty input keeps native enabled');
   assertEqual(defaults.language, 'id-ID', 'empty input uses default language');
+  assertEqual(defaults.volume, 0.9, 'empty input uses default TTS volume');
+  assert(!('sfxVolume' in defaults), 'sfxVolume omitted when soundboardVolume is not passed');
   assertEqual(defaults.giftSoundId, '', 'no gift sound configured by default');
+
+  const withVolumes = buildBackgroundRuntimeRules({
+    tts: { ...DEFAULT_TTS_CONFIG, volume: 0.35 },
+    soundboardVolume: 0.42,
+  });
+  assertEqual(withVolumes.volume, 0.35, 'TTS volume preserved');
+  assertEqual(withVolumes.sfxVolume, 0.42, 'soundboard sfxVolume preserved');
+
+  const clampedVolumes = buildBackgroundRuntimeRules({
+    tts: { ...DEFAULT_TTS_CONFIG, volume: 0.01 },
+    soundboardVolume: 2.5,
+  });
+  assertEqual(clampedVolumes.volume, 0.1, 'TTS volume clamped to min 0.1');
+  assertEqual(clampedVolumes.sfxVolume, 1, 'soundboard sfxVolume clamped to max 1');
 
   // readDonations tidak dipetakan: runtime native belum punya executor donasi.
   const donations = buildBackgroundRuntimeRules({

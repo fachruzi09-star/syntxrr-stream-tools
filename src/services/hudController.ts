@@ -268,11 +268,12 @@ export function buildMusicModel(options: {
     errorMessage,
   } = options;
 
-  // Hanya Play/Pause, Next, dan Mute dengan ID konsisten untuk native overlay.
+  // Play/Pause, Next, Mute (indeks 0..2 stabil) serta Prev agar kontrol lengkap di HUD.
   const buttons: HudButtonModel[] = [
     { id: 'play', label: isPlaying ? 'Pause' : 'Play', action: 'music.toggle', active: isPlaying },
     { id: 'next', label: 'Next', action: 'music.next' },
     { id: 'mute', label: muted ? 'Unmute' : 'Mute', action: 'music.mute', active: muted },
+    { id: 'prev', label: 'Prev', action: 'music.prev' },
   ];
 
   const rows: HudRowModel[] = [];

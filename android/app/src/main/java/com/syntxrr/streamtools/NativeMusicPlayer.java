@@ -2,12 +2,16 @@ package com.syntxrr.streamtools;
 
 import android.content.Context;
 import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.MediaPlayer;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.util.Base64;
 import android.util.Log;
@@ -36,6 +40,8 @@ public class NativeMusicPlayer {
     private static final String TAG = "NativeMusicPlayer";
     private static final String MEDIA_SESSION_TAG = "SYNTXRR_SongRequest";
     private static final int MAX_BASE64_DECODED_BYTES = 25 * 1024 * 1024; // 25 MB safety limit
+    private static final long PREPARE_TIMEOUT_MS = 20_000L;
+    private static final float AUDIO_FOCUS_DUCK_FACTOR = 0.35f;
     public static final long MAX_MINIMUM_DURATION_MS = 3_600_000L; // 1 hour upper bound
 
     public interface OnMusicEventListener {
@@ -85,6 +91,9 @@ public class NativeMusicPlayer {
 
     private final Context mAppContext;
     private final Object mLock = new Object();
+    private final Handler mWatchdogHandler = new Handler(Looper.getMainLooper());
+    @Nullable
+    private final AudioManager mAudioManager;
 
     @Nullable
     private MediaPlayer mMediaPlayer;
@@ -96,6 +105,16 @@ public class NativeMusicPlayer {
     private OnMusicEventListener mBackgroundListener;
     @Nullable
     private File mTempAudioFile;
+    @Nullable
+    private Runnable mPrepareWatchdog;
+    @Nullable
+    private AudioFocusRequest mAudioFocusRequest;
+    private boolean mHasAudioFocus = false;
+    private boolean mPausedByTransientAudioFocusLoss = false;
+    private boolean mDuckedByAudioFocus = false;
+
+    private final AudioManager.OnAudioFocusChangeListener mAudioFocusChangeListener =
+            this::handleAudioFocusChange;
 
     private String mTrackId = "";
     private String mTitle = "";
@@ -142,6 +161,7 @@ public class NativeMusicPlayer {
 
     public NativeMusicPlayer(@NonNull Context context) {
         mAppContext = context.getApplicationContext();
+        mAudioManager = (AudioManager) mAppContext.getSystemService(Context.AUDIO_SERVICE);
         initMediaSession();
     }
 
@@ -268,6 +288,8 @@ public class NativeMusicPlayer {
         mLastError = null;
         mPrepared = false;
         mBuffering = false;
+        mPausedByTransientAudioFocusLoss = false;
+        mDuckedByAudioFocus = false;
         mDurationMs = 0L;
         mStatus = "preparing";
 
@@ -302,6 +324,7 @@ public class NativeMusicPlayer {
         }
 
         try {
+            requestAudioFocusLocked();
             MediaPlayer mp = new MediaPlayer();
             mp.setWakeMode(mAppContext, PowerManager.PARTIAL_WAKE_LOCK);
             AudioAttributes.Builder attrBuilder = new AudioAttributes.Builder()
@@ -311,13 +334,14 @@ public class NativeMusicPlayer {
                 attrBuilder.setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_ALL);
             }
             mp.setAudioAttributes(attrBuilder.build());
-            mp.setVolume(mVolume, mVolume);
+            mp.setVolume(computeEffectiveVolumeLocked(), computeEffectiveVolumeLocked());
 
             mp.setOnPreparedListener(player -> {
                 synchronized (mLock) {
                     if (generation != mSessionGeneration || mMediaPlayer != player) {
                         return;
                     }
+                    cancelPrepareWatchdogLocked();
                     try {
                         int dur = player.getDuration();
                         long actualDurationMs = dur > 0 ? (long) dur : 0L;
@@ -333,6 +357,7 @@ public class NativeMusicPlayer {
                         mPrepared = true;
                         mBuffering = false;
                         mDurationMs = actualDurationMs;
+                        player.setVolume(computeEffectiveVolumeLocked(), computeEffectiveVolumeLocked());
                         player.start();
                         mStatus = "playing";
                         mLastError = null;
@@ -378,7 +403,10 @@ public class NativeMusicPlayer {
                     if (generation != mSessionGeneration || mMediaPlayer != player) {
                         return;
                     }
+                    cancelPrepareWatchdogLocked();
+                    abandonAudioFocusLocked();
                     mBuffering = false;
+                    mPausedByTransientAudioFocusLoss = false;
                     mStatus = "completed";
                     mLastError = null;
                     long finalPos = mDurationMs > 0 ? mDurationMs : 0L;
@@ -411,6 +439,7 @@ public class NativeMusicPlayer {
             }
 
             mMediaPlayer = mp;
+            schedulePrepareWatchdogLocked(generation, mp, trackId);
             updateMediaSessionLocked(PlaybackState.STATE_BUFFERING, 0L);
             emitStateLocked();
             mp.prepareAsync();
@@ -430,6 +459,7 @@ public class NativeMusicPlayer {
                 if (mMediaPlayer.isPlaying()) {
                     mMediaPlayer.pause();
                 }
+                mPausedByTransientAudioFocusLoss = false;
                 mBuffering = false;
                 mStatus = "paused";
                 updateMediaSessionLocked(PlaybackState.STATE_PAUSED, getSafePositionLocked());
@@ -449,6 +479,10 @@ public class NativeMusicPlayer {
                 return false;
             }
             try {
+                requestAudioFocusLocked();
+                mDuckedByAudioFocus = false;
+                mPausedByTransientAudioFocusLoss = false;
+                mMediaPlayer.setVolume(computeEffectiveVolumeLocked(), computeEffectiveVolumeLocked());
                 if (!mMediaPlayer.isPlaying()) {
                     mMediaPlayer.start();
                 }
@@ -469,6 +503,10 @@ public class NativeMusicPlayer {
     public void stop() {
         synchronized (mLock) {
             mSessionGeneration++;
+            cancelPrepareWatchdogLocked();
+            abandonAudioFocusLocked();
+            mPausedByTransientAudioFocusLoss = false;
+            mDuckedByAudioFocus = false;
             boolean hadTrack = !mTrackId.isEmpty() || mMediaPlayer != null;
             releaseMediaPlayerOnlyLocked();
             cleanupTempFileLocked();
@@ -497,13 +535,7 @@ public class NativeMusicPlayer {
             } else {
                 mMuted = true;
             }
-            if (mMediaPlayer != null) {
-                try {
-                    mMediaPlayer.setVolume(mVolume, mVolume);
-                } catch (Exception e) {
-                    Log.w(TAG, "setVolume gagal: " + e.getMessage());
-                }
-            }
+            applyEffectiveVolumeLocked();
             return mVolume;
         }
     }
@@ -520,13 +552,7 @@ public class NativeMusicPlayer {
                 mMuted = true;
                 mVolume = 0f;
             }
-            if (mMediaPlayer != null) {
-                try {
-                    mMediaPlayer.setVolume(mVolume, mVolume);
-                } catch (Exception e) {
-                    Log.w(TAG, "toggleMute gagal: " + e.getMessage());
-                }
-            }
+            applyEffectiveVolumeLocked();
             return mMuted;
         }
     }
@@ -584,6 +610,10 @@ public class NativeMusicPlayer {
         }
         synchronized (mLock) {
             mSessionGeneration++;
+            cancelPrepareWatchdogLocked();
+            abandonAudioFocusLocked();
+            mPausedByTransientAudioFocusLoss = false;
+            mDuckedByAudioFocus = false;
             releaseMediaPlayerOnlyLocked();
             cleanupTempFileLocked();
             if (mMediaSession != null) {
@@ -607,6 +637,7 @@ public class NativeMusicPlayer {
     }
 
     private void releaseMediaPlayerOnlyLocked() {
+        cancelPrepareWatchdogLocked();
         if (mMediaPlayer != null) {
             try {
                 if (mMediaPlayer.isPlaying()) {
@@ -623,6 +654,180 @@ public class NativeMusicPlayer {
             } catch (Exception ignored) {
             }
             mMediaPlayer = null;
+        }
+    }
+
+    private float computeEffectiveVolumeLocked() {
+        if (mMuted || mVolume <= 0f) {
+            return 0f;
+        }
+        float effective = mDuckedByAudioFocus ? (mVolume * AUDIO_FOCUS_DUCK_FACTOR) : mVolume;
+        return Math.max(0.0f, Math.min(1.0f, effective));
+    }
+
+    private void applyEffectiveVolumeLocked() {
+        if (mMediaPlayer != null) {
+            float effective = computeEffectiveVolumeLocked();
+            try {
+                mMediaPlayer.setVolume(effective, effective);
+            } catch (Exception e) {
+                Log.w(TAG, "applyEffectiveVolume gagal: " + e.getMessage());
+            }
+        }
+    }
+
+    private void requestAudioFocusLocked() {
+        if (mAudioManager == null || mHasAudioFocus) {
+            return;
+        }
+        try {
+            int res;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (mAudioFocusRequest == null) {
+                    AudioAttributes attrs = new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build();
+                    mAudioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                            .setAudioAttributes(attrs)
+                            .setAcceptsDelayedFocusGain(false)
+                            .setWillPauseWhenDucked(false)
+                            .setOnAudioFocusChangeListener(mAudioFocusChangeListener)
+                            .build();
+                }
+                res = mAudioManager.requestAudioFocus(mAudioFocusRequest);
+            } else {
+                res = mAudioManager.requestAudioFocus(
+                        mAudioFocusChangeListener,
+                        AudioManager.STREAM_MUSIC,
+                        AudioManager.AUDIOFOCUS_GAIN
+                );
+            }
+            mHasAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
+        } catch (Exception e) {
+            Log.w(TAG, "requestAudioFocus gagal: " + e.getMessage());
+        }
+    }
+
+    private void abandonAudioFocusLocked() {
+        if (mAudioManager == null || !mHasAudioFocus) {
+            mHasAudioFocus = false;
+            return;
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (mAudioFocusRequest != null) {
+                    mAudioManager.abandonAudioFocusRequest(mAudioFocusRequest);
+                }
+            } else {
+                mAudioManager.abandonAudioFocus(mAudioFocusChangeListener);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "abandonAudioFocus gagal: " + e.getMessage());
+        } finally {
+            mHasAudioFocus = false;
+        }
+    }
+
+    private void handleAudioFocusChange(int focusChange) {
+        synchronized (mLock) {
+            switch (focusChange) {
+                case AudioManager.AUDIOFOCUS_LOSS:
+                    mHasAudioFocus = false;
+                    mPausedByTransientAudioFocusLoss = false;
+                    mDuckedByAudioFocus = false;
+                    abandonAudioFocusLocked();
+                    if (mMediaPlayer != null && mPrepared) {
+                        try {
+                            if (mMediaPlayer.isPlaying()) {
+                                mMediaPlayer.pause();
+                            }
+                            mBuffering = false;
+                            mStatus = "paused";
+                            updateMediaSessionLocked(PlaybackState.STATE_PAUSED, getSafePositionLocked());
+                            updateCompanionStatusLocked(false);
+                            emitStateLocked();
+                        } catch (Exception e) {
+                            Log.w(TAG, "AUDIOFOCUS_LOSS pause gagal: " + e.getMessage());
+                        }
+                    }
+                    break;
+                case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
+                    mDuckedByAudioFocus = false;
+                    if (mMediaPlayer != null && mPrepared) {
+                        try {
+                            if (mMediaPlayer.isPlaying()) {
+                                mPausedByTransientAudioFocusLoss = true;
+                                mMediaPlayer.pause();
+                                mBuffering = false;
+                                mStatus = "paused";
+                                updateMediaSessionLocked(PlaybackState.STATE_PAUSED, getSafePositionLocked());
+                                updateCompanionStatusLocked(false);
+                                emitStateLocked();
+                            }
+                        } catch (Exception e) {
+                            Log.w(TAG, "AUDIOFOCUS_LOSS_TRANSIENT pause gagal: " + e.getMessage());
+                        }
+                    }
+                    break;
+                case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
+                    mDuckedByAudioFocus = true;
+                    applyEffectiveVolumeLocked();
+                    break;
+                case AudioManager.AUDIOFOCUS_GAIN:
+                    mHasAudioFocus = true;
+                    mDuckedByAudioFocus = false;
+                    applyEffectiveVolumeLocked();
+                    if (mPausedByTransientAudioFocusLoss && mMediaPlayer != null && mPrepared) {
+                        mPausedByTransientAudioFocusLoss = false;
+                        try {
+                            if (!mMediaPlayer.isPlaying()) {
+                                mMediaPlayer.start();
+                            }
+                            mBuffering = false;
+                            mStatus = "playing";
+                            mLastError = null;
+                            updateMediaSessionLocked(PlaybackState.STATE_PLAYING, getSafePositionLocked());
+                            updateCompanionStatusLocked(true);
+                            emitStateLocked();
+                        } catch (Exception e) {
+                            setErrorLocked(mTrackId, "Gagal melanjutkan setelah gangguan audio: " + e.getMessage());
+                        }
+                    } else {
+                        mPausedByTransientAudioFocusLoss = false;
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+
+    private void schedulePrepareWatchdogLocked(
+            final int generation,
+            @NonNull final MediaPlayer player,
+            @NonNull final String trackId
+    ) {
+        cancelPrepareWatchdogLocked();
+        Runnable timeoutTask = () -> {
+            synchronized (mLock) {
+                if (generation != mSessionGeneration || mMediaPlayer != player || mPrepared) {
+                    return;
+                }
+                if (!"preparing".equals(mStatus)) {
+                    return;
+                }
+                setErrorLocked(trackId, "Timeout memuat stream audio (melebihi 20 detik).");
+            }
+        };
+        mPrepareWatchdog = timeoutTask;
+        mWatchdogHandler.postDelayed(timeoutTask, PREPARE_TIMEOUT_MS);
+    }
+
+    private void cancelPrepareWatchdogLocked() {
+        if (mPrepareWatchdog != null) {
+            mWatchdogHandler.removeCallbacks(mPrepareWatchdog);
+            mPrepareWatchdog = null;
         }
     }
 
@@ -652,6 +857,10 @@ public class NativeMusicPlayer {
 
     private void setErrorLocked(@NonNull String trackId, @NonNull String message) {
         mSessionGeneration++;
+        cancelPrepareWatchdogLocked();
+        abandonAudioFocusLocked();
+        mPausedByTransientAudioFocusLoss = false;
+        mDuckedByAudioFocus = false;
         releaseMediaPlayerOnlyLocked();
         cleanupTempFileLocked();
         mPrepared = false;

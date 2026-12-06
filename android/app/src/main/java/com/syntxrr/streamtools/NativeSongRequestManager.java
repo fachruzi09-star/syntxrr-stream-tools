@@ -205,6 +205,7 @@ public class NativeSongRequestManager {
     @Nullable
     private NativeQueueItem mCurrentTrack;
     private final List<NativeQueueItem> mQueue = new ArrayList<>();
+    private final List<NativeQueueItem> mPreviousTracks = new ArrayList<>();
     private final List<JSONObject> mRecentNotices = new ArrayList<>();
     private final List<String> mAudiusCachedHosts = new ArrayList<>();
     private long mAudiusHostsFetchedAtMs = 0L;
@@ -238,9 +239,10 @@ public class NativeSongRequestManager {
                     synchronized (mLock) {
                         hud = mHudManager;
                     }
-                    if ("completed".equals(status)) {
+                    boolean jsInteractive = FloatingCompanionPlugin.isJsRuntimeInteractive();
+                    if (!jsInteractive && "completed".equals(status)) {
                         handleTrackFinishedOrErrored(trackId, true, null, hud);
-                    } else if ("error".equals(status)) {
+                    } else if (!jsInteractive && "error".equals(status)) {
                         handleTrackFinishedOrErrored(trackId, false, errorMessage, hud);
                     } else if (hud != null) {
                         hud.applyNativeMusicSnapshot(NativeMusicPlayer.getInstance(mAppContext).getStatus());
@@ -249,7 +251,7 @@ public class NativeSongRequestManager {
 
                 @Override
                 public void onTransportCommand(String command) {
-                    if ("next".equals(command)) {
+                    if ("next".equals(command) && !FloatingCompanionPlugin.isJsRuntimeInteractive()) {
                         skipNextFromHostControl();
                     }
                 }
@@ -392,9 +394,16 @@ public class NativeSongRequestManager {
         }
     }
 
+    public boolean hasPreviousTrack() {
+        synchronized (mLock) {
+            return !mPreviousTracks.isEmpty();
+        }
+    }
+
     public void clearSession() {
         synchronized (mLock) {
             mQueue.clear();
+            mPreviousTracks.clear();
             mCurrentTrack = null;
             mSeenCommands.clear();
             mUserCooldowns.clear();
@@ -542,6 +551,28 @@ public class NativeSongRequestManager {
         return true;
     }
 
+    public boolean playPreviousFromHostControl() {
+        FloatingHudManager hud;
+        NativeQueueItem prevItem;
+        synchronized (mLock) {
+            if (mPreviousTracks.isEmpty()) {
+                return false;
+            }
+            hud = mHudManager;
+            prevItem = mPreviousTracks.remove(mPreviousTracks.size() - 1);
+            if (mCurrentTrack != null && !mCurrentTrack.id.equals(prevItem.id)) {
+                mQueue.add(0, mCurrentTrack);
+                while (mQueue.size() > mMaxQueueSize) {
+                    mQueue.remove(mQueue.size() - 1);
+                }
+            }
+            mCurrentTrack = prevItem;
+            mNativeStateDirtySinceSync = true;
+        }
+        startPlaybackOnMain(prevItem, hud, "Memutar sebelumnya: " + prevItem.title);
+        return true;
+    }
+
     private boolean isVerifiedHost(@NonNull String senderUserId, @NonNull TikTokLiveConnector connector) {
         if (senderUserId.isEmpty()) return false;
         if (!connector.isLiveConnected()) return false;
@@ -645,6 +676,9 @@ public class NativeSongRequestManager {
             if (mCurrentTrack != null && !mCurrentTrack.id.equals(trackId)) {
                 return;
             }
+            if (mCurrentTrack != null) {
+                pushPreviousTrackLocked(mCurrentTrack);
+            }
             if (!mQueue.isEmpty()) {
                 nextItem = mQueue.remove(0);
                 mCurrentTrack = nextItem;
@@ -668,6 +702,9 @@ public class NativeSongRequestManager {
     private String advanceToNextTrack(@Nullable FloatingHudManager hud, @NonNull String reasonLabel) {
         NativeQueueItem nextItem;
         synchronized (mLock) {
+            if (mCurrentTrack != null) {
+                pushPreviousTrackLocked(mCurrentTrack);
+            }
             if (!mQueue.isEmpty()) {
                 nextItem = mQueue.remove(0);
                 mCurrentTrack = nextItem;
@@ -689,6 +726,19 @@ public class NativeSongRequestManager {
             pushHudMusicUpdate(targetHud, reasonLabel + " · antrean kosong.", "off");
         });
         return reasonLabel + " · antrean kosong.";
+    }
+
+    private void pushPreviousTrackLocked(@NonNull NativeQueueItem track) {
+        if (!mPreviousTracks.isEmpty()) {
+            NativeQueueItem last = mPreviousTracks.get(mPreviousTracks.size() - 1);
+            if (last.id.equals(track.id)) {
+                return;
+            }
+        }
+        mPreviousTracks.add(track);
+        while (mPreviousTracks.size() > 10) {
+            mPreviousTracks.remove(0);
+        }
     }
 
     // =========================================================================
@@ -853,6 +903,8 @@ public class NativeSongRequestManager {
                 if (json == null) continue;
                 JSONArray data = json.optJSONArray("data");
                 if (data == null) continue;
+                NativeQueueItem bestMatch = null;
+                int bestScore = -1;
                 for (int i = 0; i < data.length(); i++) {
                     JSONObject raw = data.optJSONObject(i);
                     if (raw == null) continue;
@@ -873,27 +925,33 @@ public class NativeSongRequestManager {
                     String artist = user != null
                             ? firstNonEmpty(user.optString("name", ""), user.optString("handle", ""), "Audius Artist")
                             : "Audius Artist";
+                    int score = scoreQueryRelevance(query, title, artist);
+                    if (score <= 0) continue;
                     String streamUrl = origin + "/v1/tracks/" + encode(id) + "/stream?app_name=" + AUDIUS_APP_NAME;
                     String permalink = raw.optString("permalink", "").trim();
                     String extUrl = permalink.startsWith("/") ? "https://audius.co" + permalink : "";
-                    return new NativeQueueItem(
-                            "sr_aud_" + System.currentTimeMillis(),
-                            title,
-                            artist,
-                            "audius",
-                            id,
-                            "audius",
-                            streamUrl,
-                            "audio/mpeg",
-                            dur,
-                            requester,
-                            requesterUserId,
-                            ccLabel + " (Audius)",
-                            title + " — " + artist + " (" + ccLabel + " · Audius)",
-                            extUrl,
-                            System.currentTimeMillis()
-                    );
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestMatch = new NativeQueueItem(
+                                "sr_aud_" + System.currentTimeMillis(),
+                                title,
+                                artist,
+                                "audius",
+                                id,
+                                "audius",
+                                streamUrl,
+                                "audio/mpeg",
+                                dur,
+                                requester,
+                                requesterUserId,
+                                ccLabel + " (Audius)",
+                                title + " — " + artist + " (" + ccLabel + " · Audius)",
+                                extUrl,
+                                System.currentTimeMillis()
+                        );
+                    }
                 }
+                if (bestMatch != null) return bestMatch;
             } catch (Exception ignored) {
             }
         }
@@ -949,6 +1007,8 @@ public class NativeSongRequestManager {
             JSONObject queryObj = json.optJSONObject("query");
             JSONObject pages = queryObj != null ? queryObj.optJSONObject("pages") : null;
             if (pages == null) return null;
+            NativeQueueItem bestMatch = null;
+            int bestScore = -1;
             Iterator<String> keys = pages.keys();
             while (keys.hasNext()) {
                 JSONObject page = pages.optJSONObject(keys.next());
@@ -979,25 +1039,31 @@ public class NativeSongRequestManager {
                         ? stripHtml(ext.optJSONObject("Artist").optString("value", ""))
                         : "Wikimedia Commons";
                 if (artist.isEmpty()) artist = "Wikimedia Commons";
-                String pageId = page.optString("pageid", String.valueOf(System.currentTimeMillis()));
-                return new NativeQueueItem(
-                        "sr_wiki_" + System.currentTimeMillis(),
-                        title,
-                        artist,
-                        "wikimedia_commons",
-                        pageId,
-                        "wikimedia_commons",
-                        audioUrl,
-                        mime.startsWith("audio/") ? mime : "audio/ogg",
-                        dur,
-                        requester,
-                        requesterUserId,
-                        "CC Open (Wikimedia Commons)",
-                        title + " — " + artist + " (Wikimedia Commons)",
-                        "",
-                        System.currentTimeMillis()
-                );
+                int score = scoreQueryRelevance(query, title, artist);
+                if (score <= 0) continue;
+                if (score > bestScore) {
+                    bestScore = score;
+                    String pageId = page.optString("pageid", String.valueOf(System.currentTimeMillis()));
+                    bestMatch = new NativeQueueItem(
+                            "sr_wiki_" + System.currentTimeMillis(),
+                            title,
+                            artist,
+                            "wikimedia_commons",
+                            pageId,
+                            "wikimedia_commons",
+                            audioUrl,
+                            mime.startsWith("audio/") ? mime : "audio/ogg",
+                            dur,
+                            requester,
+                            requesterUserId,
+                            "CC Open (Wikimedia Commons)",
+                            title + " — " + artist + " (Wikimedia Commons)",
+                            "",
+                            System.currentTimeMillis()
+                    );
+                }
             }
+            if (bestMatch != null) return bestMatch;
         } catch (Exception ignored) {
         }
         return null;
@@ -1017,6 +1083,8 @@ public class NativeSongRequestManager {
             JSONObject resp = json != null ? json.optJSONObject("response") : null;
             JSONArray docs = resp != null ? resp.optJSONArray("docs") : null;
             if (docs == null) return null;
+            NativeQueueItem bestMatch = null;
+            int bestScore = -1;
             for (int i = 0; i < docs.length(); i++) {
                 JSONObject doc = docs.optJSONObject(i);
                 if (doc == null) continue;
@@ -1043,28 +1111,67 @@ public class NativeSongRequestManager {
                             doc.optString("title", identifier)
                     );
                     String artist = metaBlock != null ? metaBlock.optString("creator", "CC Creator") : "CC Creator";
-                    return new NativeQueueItem(
-                            "sr_ia_" + System.currentTimeMillis(),
-                            title,
-                            artist,
-                            "internet_archive",
-                            identifier,
-                            "internet_archive",
-                            streamUrl,
-                            fileName.toLowerCase(Locale.ROOT).endsWith(".ogg") ? "audio/ogg" : "audio/mpeg",
-                            dur,
-                            requester,
-                            requesterUserId,
-                            "CC Open (Internet Archive)",
-                            title + " — " + artist + " (Internet Archive)",
-                            "https://archive.org/details/" + encode(identifier),
-                            System.currentTimeMillis()
-                    );
+                    int score = scoreQueryRelevance(query, title, artist);
+                    if (score <= 0) continue;
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestMatch = new NativeQueueItem(
+                                "sr_ia_" + System.currentTimeMillis(),
+                                title,
+                                artist,
+                                "internet_archive",
+                                identifier,
+                                "internet_archive",
+                                streamUrl,
+                                fileName.toLowerCase(Locale.ROOT).endsWith(".ogg") ? "audio/ogg" : "audio/mpeg",
+                                dur,
+                                requester,
+                                requesterUserId,
+                                "CC Open (Internet Archive)",
+                                title + " — " + artist + " (Internet Archive)",
+                                "https://archive.org/details/" + encode(identifier),
+                                System.currentTimeMillis()
+                        );
+                    }
+                    break;
                 }
             }
+            if (bestMatch != null) return bestMatch;
         } catch (Exception ignored) {
         }
         return null;
+    }
+
+    private static int scoreQueryRelevance(
+            @NonNull String query,
+            @NonNull String title,
+            @NonNull String artist
+    ) {
+        String normalizedQuery = query.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9\\s]", " ").trim();
+        if (normalizedQuery.isEmpty()) {
+            return 1;
+        }
+        String haystack = (title + " " + artist).toLowerCase(Locale.ROOT);
+        if (haystack.contains(normalizedQuery)) {
+            return 1000;
+        }
+        String[] tokens = normalizedQuery.split("\\s+");
+        int meaningfulTokens = 0;
+        int matchedTokens = 0;
+        for (String token : tokens) {
+            if (token.length() <= 1) continue;
+            meaningfulTokens++;
+            if (haystack.contains(token)) {
+                matchedTokens++;
+            }
+        }
+        if (meaningfulTokens == 0) {
+            return 1;
+        }
+        if (matchedTokens == 0) {
+            return 0;
+        }
+        return (matchedTokens * 100) / meaningfulTokens;
     }
 
     // =========================================================================

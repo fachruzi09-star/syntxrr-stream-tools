@@ -199,29 +199,32 @@ public class FloatingCompanionPlugin extends Plugin {
      * sehingga kontrol tetap bekerja ketika WebView tidak merespons. Status panel
      * HUD hanya diperbarui dari snapshot nyata, bukan tebakan optimistis.
      */
-    private void applyNativeMusicCommand(@Nullable FloatingHudManager hud, @NonNull String action, int value) {
+    private boolean applyNativeMusicCommand(@Nullable FloatingHudManager hud, @NonNull String action, int value) {
         NativeMusicPlayer player;
         try {
             player = NativeMusicPlayer.getInstance(getContext().getApplicationContext());
         } catch (Exception err) {
             Log.w(RUNTIME_TAG, "NativeMusicPlayer tidak tersedia: " + err.getMessage());
-            return;
+            return false;
         }
         NativeMusicPlayer.MusicSnapshot before = player.getStatus();
+        boolean applied = false;
         switch (action) {
             case "music.toggle":
                 if (before != null && before.isPlaying) {
-                    player.pause();
+                    applied = player.pause();
                 } else if (before != null && before.trackId != null && before.trackId.length() > 0) {
-                    player.resume();
+                    applied = player.resume();
                 }
                 break;
             case "music.mute":
                 player.toggleMute();
+                applied = true;
                 break;
             case "music.volume": {
                 float volume = Math.max(0, Math.min(100, value)) / 100f;
                 player.setVolume(volume);
+                applied = true;
                 break;
             }
             default:
@@ -230,6 +233,7 @@ public class FloatingCompanionPlugin extends Plugin {
         if (hud != null) {
             hud.applyNativeMusicSnapshot(player.getStatus());
         }
+        return applied;
     }
 
     private static final TikTokLiveConnector.Listener sSharedTikTokListener =
@@ -342,6 +346,11 @@ public class FloatingCompanionPlugin extends Plugin {
     private static FloatingCompanionPlugin getActivePlugin() {
         WeakReference<FloatingCompanionPlugin> ref = sActivePluginRef;
         return ref != null ? ref.get() : null;
+    }
+
+    public static boolean isJsRuntimeInteractive() {
+        NativeLiveSideEffectBridge runtime = sSharedLiveRuntime;
+        return runtime != null && runtime.isInteractive() && getActivePlugin() != null;
     }
 
     @Nullable
@@ -774,7 +783,7 @@ public class FloatingCompanionPlugin extends Plugin {
     }
 
     @NonNull
-    private static NativeSoundPoolManager getSharedSoundPoolManager(@NonNull Context context) {
+    public static NativeSoundPoolManager getSharedSoundPoolManager(@NonNull Context context) {
         Context appContext = context.getApplicationContext();
         synchronized (sSharedLock) {
             if (sSharedSoundPoolManager == null) {
@@ -840,35 +849,62 @@ public class FloatingCompanionPlugin extends Plugin {
             public void onHudCommand(@NonNull String action, @Nullable String id, int value) {
                 FloatingCompanionPlugin plugin = getActivePlugin();
                 FloatingHudManager currentHud = getSharedHudManagerIfCreated();
+                NativeLiveSideEffectBridge liveBridge = obtainLiveRuntime();
+                boolean jsInteractive = liveBridge.isInteractive() && plugin != null;
                 boolean handledByNative = false;
 
                 if ("soundboard.play".equals(action)) {
                     String soundId = (id != null && !id.isEmpty()) ? id : "horn";
                     handledByNative = getSharedSoundPoolManager(appContext).playLoadedOrSynth(soundId, 1.0f);
                 } else if ("music.toggle".equals(action)) {
-                    applyNativeMusicCommand(currentHud, "music.toggle", value);
-                } else if ("music.next".equals(action)) {
-                    NativeLiveSideEffectBridge liveBridge = obtainLiveRuntime();
-                    boolean jsInteractive = liveBridge.isInteractive() && plugin != null;
-                    NativeSongRequestManager srMgr = NativeSongRequestManager.getInstance(appContext);
-                    if (!jsInteractive || srMgr.hasActiveOrQueuedTracks()) {
-                        handledByNative = srMgr.skipNextFromHostControl();
+                    if (!jsInteractive) {
+                        handledByNative = applyNativeMusicCommand(currentHud, "music.toggle", value);
                     }
-                    if (!handledByNative && currentHud != null) {
-                        currentHud.advanceMusicQueue();
+                } else if ("music.next".equals(action)) {
+                    if (!jsInteractive) {
+                        NativeSongRequestManager srMgr = NativeSongRequestManager.getInstance(appContext);
+                        if (srMgr.hasActiveOrQueuedTracks()) {
+                            handledByNative = srMgr.skipNextFromHostControl();
+                        }
+                        if (!handledByNative && currentHud != null) {
+                            currentHud.advanceMusicQueue();
+                            handledByNative = true;
+                        }
+                    }
+                } else if ("music.prev".equals(action)) {
+                    if (!jsInteractive) {
+                        NativeSongRequestManager srMgr = NativeSongRequestManager.getInstance(appContext);
+                        if (srMgr.hasPreviousTrack()) {
+                            handledByNative = srMgr.playPreviousFromHostControl();
+                        }
                     }
                 } else if ("music.mute".equals(action)) {
-                    applyNativeMusicCommand(currentHud, "music.mute", value);
+                    if (!jsInteractive) {
+                        handledByNative = applyNativeMusicCommand(currentHud, "music.mute", value);
+                    }
                 } else if ("music.volume".equals(action) || "mixer.music".equals(action)) {
                     applyNativeMusicCommand(currentHud, "music.volume", value);
+                    if (currentHud != null) {
+                        currentHud.setMusicVolume(value);
+                    }
                     handledByNative = true;
                 } else if ("mixer.sfx".equals(action) || "soundboard.volume".equals(action)) {
-                    getSharedSoundPoolManager(appContext).setMasterVolume(Math.max(0, Math.min(100, value)) / 100.0f);
+                    float sfxUnit = Math.max(0, Math.min(100, value)) / 100.0f;
+                    getSharedSoundPoolManager(appContext).setMasterVolume(sfxUnit);
+                    liveBridge.setSfxVolume(sfxUnit);
+                    if (currentHud != null) {
+                        currentHud.setSfxVolume(value);
+                    }
                     handledByNative = true;
                 } else if ("mixer.tts".equals(action) || "tts.volume".equals(action)) {
+                    float ttsUnit = Math.max(0, Math.min(100, value)) / 100.0f;
                     NativeTtsManager bgTts = sSharedBackgroundTts;
                     if (bgTts != null) {
-                        bgTts.setVolume(Math.max(0, Math.min(100, value)) / 100.0f);
+                        bgTts.setVolume(ttsUnit);
+                    }
+                    liveBridge.setTtsVolume(ttsUnit);
+                    if (currentHud != null) {
+                        currentHud.setTtsVolume(value);
                     }
                     handledByNative = true;
                 } else if ("chat.tab".equals(action)) {
@@ -896,11 +932,13 @@ public class FloatingCompanionPlugin extends Plugin {
             @Override
             public void onHudPanelChanged(@Nullable String panel) {
                 FloatingCompanionPlugin plugin = getActivePlugin();
+                FloatingHudManager currentHud = getSharedHudManagerIfCreated();
                 if (plugin != null) {
                     plugin.cancelMixerPromoRetry();
-                    plugin.stopNativeMicMonitor();
-                    if ("mixer".equals(panel)) {
-                        plugin.syncHudMixerMicStatus();
+                    if (!"mixer".equals(panel)) {
+                        plugin.stopNativeMicMonitor();
+                    } else {
+                        plugin.startNativeMicMonitorIfEligible();
                     }
 
                     JSObject data = new JSObject();
@@ -908,6 +946,8 @@ public class FloatingCompanionPlugin extends Plugin {
                         data.put("panel", panel);
                     }
                     plugin.emitToJs("hudPanelChanged", data);
+                } else if ("mixer".equals(panel) && currentHud != null) {
+                    syncDetachedMixerMicStatus(appContext, currentHud);
                 }
             }
         });
@@ -915,14 +955,75 @@ public class FloatingCompanionPlugin extends Plugin {
         return hud;
     }
 
+    private static boolean isModeBSessionActiveSnapshot(@Nullable ModeBStreamStatusSnapshot snapshot) {
+        if (snapshot == null) {
+            return false;
+        }
+        if (snapshot.streaming) {
+            return true;
+        }
+        String st = snapshot.status;
+        return "starting".equals(st)
+                || "connecting".equals(st)
+                || "live".equals(st)
+                || "host_wait".equals(st)
+                || "resharing".equals(st)
+                || "reshare_waiting".equals(st);
+    }
+
+    private static void syncDetachedMixerMicStatus(@NonNull Context appContext, @NonNull FloatingHudManager hud) {
+        if (!hud.isHudVisible() || !"mixer".equals(hud.getActivePanel())) {
+            return;
+        }
+        ModeBStreamStatusSnapshot modeBSnap = ModeBStreamService.getStatusSnapshot();
+        if (isModeBSessionActiveSnapshot(modeBSnap)) {
+            if ("internal".equals(modeBSnap.activeAudioRoute)) {
+                hud.updateMixerMicState(
+                        false,
+                        false,
+                        0,
+                        "Mode B: Internal",
+                        "off",
+                        "Siaran Mode B merekam audio internal perangkat (mikrofon nonaktif)."
+                );
+            } else {
+                hud.updateMixerMicState(
+                        false,
+                        false,
+                        0,
+                        "Dipakai Mode B",
+                        "ok",
+                        "Mikrofon aktif digunakan encoder RTMP Mode B (" + modeBSnap.activeAudioRoute + ")."
+                );
+            }
+            return;
+        }
+        NativeMicMonitor probe = new NativeMicMonitor(appContext);
+        boolean externalCapture = probe.isExternalAudioCaptureActive(-1);
+        hud.updateMixerMicState(
+                false,
+                false,
+                0,
+                externalCapture ? "Dipakai TikTok LIVE" : "Mode non-intervensi",
+                "ok",
+                "Mikrofon tetap dikelola TikTok LIVE agar audio siaran tidak terputus."
+        );
+    }
+
     private void handleHudMicMuteCommand() {
+        final boolean nextMuted;
         synchronized (mMicLock) {
             mMicMuted = !mMicMuted;
+            nextMuted = mMicMuted;
             mMixerPromoRetryIndex = 0;
         }
         cancelMixerPromoRetry();
-        stopNativeMicMonitor();
-        syncHudMixerMicStatus();
+        if (nextMuted) {
+            stopNativeMicMonitor();
+            syncHudMixerMicStatus();
+        } else {
+            startNativeMicMonitorIfEligible();
+        }
     }
 
     private void syncHudMixerMicStatus() {
@@ -941,18 +1042,42 @@ public class FloatingCompanionPlugin extends Plugin {
                     0,
                     "Monitor dimute",
                     "warn",
-                    "Monitor lokal SYNTXRR dimute. Mikrofon TikTok LIVE tidak terpengaruh."
+                    "Monitor lokal SYNTXRR dimute. Mikrofon TikTok LIVE dan Mode B tidak terpengaruh."
             );
             return;
         }
 
+        ModeBStreamStatusSnapshot modeBSnap = ModeBStreamService.getStatusSnapshot();
+        if (isModeBSessionActiveSnapshot(modeBSnap)) {
+            if ("internal".equals(modeBSnap.activeAudioRoute)) {
+                hud.updateMixerMicState(
+                        false,
+                        false,
+                        0,
+                        "Mode B: Internal",
+                        "off",
+                        "Siaran Mode B merekam audio internal perangkat (mikrofon nonaktif)."
+                );
+            } else {
+                hud.updateMixerMicState(
+                        false,
+                        false,
+                        0,
+                        "Dipakai Mode B",
+                        "ok",
+                        "Mikrofon aktif digunakan encoder RTMP Mode B (" + modeBSnap.activeAudioRoute + ")."
+                );
+            }
+            return;
+        }
+
         boolean externalCapture = getMicMonitor().isExternalAudioCaptureActive(-1);
-        if (externalCapture || CompanionService.isRunning()) {
+        if (externalCapture) {
             hud.updateMixerMicState(
                     false,
                     false,
                     0,
-                    externalCapture ? "Dipakai TikTok LIVE" : "Mode non-intervensi",
+                    "Dipakai TikTok LIVE",
                     "ok",
                     "Mikrofon tetap dikelola TikTok LIVE agar audio siaran tidak terputus."
             );
@@ -971,13 +1096,28 @@ public class FloatingCompanionPlugin extends Plugin {
             return;
         }
 
+        if (!obtainLiveRuntime().isInteractive()) {
+            boolean companionActive = CompanionService.isRunning();
+            hud.updateMixerMicState(
+                    false,
+                    false,
+                    0,
+                    companionActive ? "Mode non-intervensi" : "Monitor dijeda",
+                    companionActive ? "ok" : "off",
+                    companionActive
+                            ? "Aplikasi di latar belakang — mikrofon dibebaskan agar TikTok LIVE tetap aman."
+                            : "Monitor mic aktif saat aplikasi berada di layar utama."
+            );
+            return;
+        }
+
         hud.updateMixerMicState(
                 false,
                 false,
                 0,
                 "Monitor dijeda",
                 "off",
-                "Monitor mic overlay tidak mengambil alih mikrofon perangkat."
+                "Monitor mic siap dijalankan saat mikrofon tidak dipakai aplikasi lain."
         );
     }
 
@@ -1002,11 +1142,34 @@ public class FloatingCompanionPlugin extends Plugin {
     }
 
     private void startNativeMicMonitorIfEligible() {
-        // Jangan pernah membuka AudioRecord(MIC) dari overlay Floating HUD agar tidak
-        // merebut atau memutus capture mikrofon aplikasi TikTok LIVE.
         cancelMixerPromoRetry();
-        stopNativeMicMonitor();
-        syncHudMixerMicStatus();
+        FloatingHudManager hud = getSharedHudManagerIfCreated();
+        if (hud == null || !hud.isHudVisible() || !"mixer".equals(hud.getActivePanel())) {
+            stopNativeMicMonitor();
+            return;
+        }
+        final boolean muted;
+        synchronized (mMicLock) {
+            muted = mMicMuted;
+        }
+        ModeBStreamStatusSnapshot modeBSnap = ModeBStreamService.getStatusSnapshot();
+        boolean modeBActive = isModeBSessionActiveSnapshot(modeBSnap);
+        boolean foregroundInteractive = obtainLiveRuntime().isInteractive();
+        NativeMicMonitor monitor = getMicMonitor();
+        boolean externalCapture = monitor.isExternalAudioCaptureActive(-1);
+
+        // Hanya meter AudioRecord saat aplikasi foreground, tidak muted, tidak ada Mode B /
+        // capture eksternal (mis. TikTok LIVE). Saat app ke background atau app lain merekam,
+        // NativeMicMonitor berhenti agar mikrofon TikTok LIVE & Mode B tidak pernah terganggu.
+        if (muted || modeBActive || externalCapture || !hasRecordAudioPermission() || !foregroundInteractive) {
+            stopNativeMicMonitor();
+            syncHudMixerMicStatus();
+            return;
+        }
+
+        if (!monitor.start()) {
+            syncHudMixerMicStatus();
+        }
     }
 
     private void stopNativeMicMonitor() {
@@ -1385,7 +1548,7 @@ public class FloatingCompanionPlugin extends Plugin {
             hud.updateNativeTikTokState(connector.getStateSnapshot());
             hud.renderLastKnownModel(!liveActive);
             if (hud.isHudVisible() && "mixer".equals(hud.getActivePanel())) {
-                syncHudMixerMicStatus();
+                startNativeMicMonitorIfEligible();
             }
         }
         JSObject data = new JSObject();
@@ -1406,6 +1569,7 @@ public class FloatingCompanionPlugin extends Plugin {
         // WebView bisa dibekukan kapan saja setelah ini: native mengambil alih side effect.
         mCatchUpHandler.removeCallbacks(mCatchUpFinish);
         obtainLiveRuntime().setInteractive(false);
+        stopNativeMicMonitor();
         TikTokLiveConnector connector = getTikTokConnector();
         boolean liveActive = connector.isSessionActive();
         // Jangan ubah status ke "Status terakhir" hanya karena onPause jika koneksi
@@ -1416,6 +1580,9 @@ public class FloatingCompanionPlugin extends Plugin {
         }
         FloatingHudManager hud = getSharedHudManagerIfCreated();
         if (hud != null) {
+            if (hud.isHudVisible() && "mixer".equals(hud.getActivePanel())) {
+                syncHudMixerMicStatus();
+            }
             hud.renderLastKnownModel(!liveActive);
             hud.applyNativeMusicSnapshot(
                     NativeMusicPlayer.getInstance(getContext().getApplicationContext()).getStatus());
@@ -1468,7 +1635,8 @@ public class FloatingCompanionPlugin extends Plugin {
     private void enqueueTikTokEventForBatch(@NonNull JSONObject sequencedEvent) {
         final boolean shouldScheduleDelayed;
         final boolean shouldPostImmediate;
-        final boolean isCommandEvent = isChatCommandEvent(sequencedEvent);
+        final boolean isCommandEvent = isChatCommandEvent(sequencedEvent)
+                && !sequencedEvent.optBoolean("nativeSongRequestHandled", false);
         final long commandSessionId =
                 sequencedEvent.optLong("nativeSessionId", sEventBuffer.getCurrentSessionId());
         final long commandSequence = sequencedEvent.optLong("nativeSequence", 0L);
@@ -1554,7 +1722,7 @@ public class FloatingCompanionPlugin extends Plugin {
         JSONObject evicted = mPendingEventQueue.pollFirst();
         if (evicted != null) {
             mDroppedPendingCount++;
-            if (isChatCommandEvent(evicted)) {
+            if (isChatCommandEvent(evicted) && !evicted.optBoolean("nativeSongRequestHandled", false)) {
                 obtainLiveRuntime().getRuntime().recordCommandDispatchFailed(
                         evicted.optLong("nativeSessionId", sEventBuffer.getCurrentSessionId()),
                         evicted.optLong("nativeSequence", 0L),
@@ -1712,7 +1880,7 @@ public class FloatingCompanionPlugin extends Plugin {
                 bridge.markJsDeliveryFailed(evt, fallbackFailureReason);
                 retainJsAckEvent(evt);
             }
-            if (!isChatCommandEvent(evt)) {
+            if (!isChatCommandEvent(evt) || evt.optBoolean("nativeSongRequestHandled", false)) {
                 continue;
             }
             long cmdSessionId = evt.optLong("nativeSessionId", fallbackSessionId);
@@ -1882,7 +2050,7 @@ public class FloatingCompanionPlugin extends Plugin {
         synchronized (mBatchLock) {
             mBatchSessionEpoch = mBatchEpochGate.advanceEpoch();
             for (JSONObject pending : mPendingEventQueue) {
-                if (isChatCommandEvent(pending)) {
+                if (isChatCommandEvent(pending) && !pending.optBoolean("nativeSongRequestHandled", false)) {
                     clearedCommands.add(pending);
                 }
             }
@@ -2132,6 +2300,15 @@ public class FloatingCompanionPlugin extends Plugin {
         JSONObject rules = call.getObject("rules");
         if (rules != null) {
             runtime.setRules(rules);
+            NativeLiveSideEffectBridge.Rules applied = runtime.getRules();
+            NativeTtsManager bgTts = sSharedBackgroundTts;
+            if (bgTts != null) {
+                bgTts.setVolume(applied.volume);
+            }
+            if (rules.has("sfxVolume")) {
+                getSharedSoundPoolManager(getContext().getApplicationContext())
+                        .setMasterVolume(applied.sfxVolume);
+            }
         }
         // Konfigurasi ulang BUKAN sesi baru: generation dan ledger dedup dipertahankan.
         runtime.adoptSession(sEventBuffer.getCurrentSessionId());

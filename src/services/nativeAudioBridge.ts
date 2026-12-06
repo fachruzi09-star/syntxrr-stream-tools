@@ -34,6 +34,7 @@ export interface StopSfxResult {
 export interface SpeakOptions {
   rate?: number; // 0.5 - 2.0
   pitch?: number; // 0.5 - 2.0
+  volume?: number; // 0.0 - 1.0
   language?: string; // e.g. 'id-ID'
   queue?: boolean;
   utteranceId?: string;
@@ -148,6 +149,7 @@ export interface NativeAudioPluginInterface {
     text: string;
     rate?: number;
     pitch?: number;
+    volume?: number;
     language?: string;
     queue?: boolean;
     utteranceId?: string;
@@ -341,6 +343,9 @@ export async function speak(text: string, options?: SpeakOptions): Promise<Speak
       text,
       rate: options?.rate ?? 1.0,
       pitch: options?.pitch ?? 1.0,
+      ...(typeof options?.volume === 'number' && Number.isFinite(options.volume)
+        ? { volume: Math.max(0, Math.min(1, options.volume)) }
+        : {}),
       language: options?.language ?? 'id-ID',
       queue: options?.queue ?? true,
       utteranceId: options?.utteranceId,

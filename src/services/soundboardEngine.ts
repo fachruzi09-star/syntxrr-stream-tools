@@ -1,6 +1,6 @@
 // Mesin Audio Soundboard — SYNTXRR STREAM
 // Memutar efek suara sintetis prosedural dan file audio lokal pengguna
-import { isNativeAndroid, playSfx } from './nativeAudioBridge';
+import { isNativeAndroid, playSfx, setMasterVolume } from './nativeAudioBridge';
 
 type SynthType = 'cheer' | 'horn' | 'level_up' | 'game_over' | 'tada' | 'bell';
 
@@ -76,6 +76,9 @@ class SoundboardEngine {
     this.customAudios.forEach((audio) => {
       audio.volume = this.volume;
     });
+    if (isNativeAndroid()) {
+      void setMasterVolume(this.volume);
+    }
   }
 
   async playSynthesizedSFX(type: SynthType, volume?: number): Promise<SoundboardPlaybackResult> {
@@ -85,10 +88,18 @@ class SoundboardEngine {
 
     const playbackVolume = volume === undefined ? this.volume : this.normalizeVolume(volume);
 
-    // On native Android, route to NativeAudioPlugin so playback succeeds even in background
+    // On native Android, route to NativeAudioPlugin so playback succeeds even in background.
+    // NativeSoundPoolManager multiplies stream volume by mMasterVolume, so pass a relative
+    // multiplier to avoid double attenuation (e.g. 0.5 * 0.5 = 0.25).
     if (isNativeAndroid()) {
       try {
-        const res = await playSfx({ soundId: type, volume: playbackVolume });
+        const nativeMultiplier =
+          volume === undefined
+            ? 1.0
+            : this.volume > 0
+            ? Math.min(1, playbackVolume / this.volume)
+            : 0;
+        const res = await playSfx({ soundId: type, volume: nativeMultiplier });
         if (res.success) {
           return { ok: true };
         }

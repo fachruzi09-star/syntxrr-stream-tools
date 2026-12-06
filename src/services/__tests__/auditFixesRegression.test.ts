@@ -18,7 +18,7 @@ import {
 } from '../songRequestEngine';
 import { TikTokLiveConnector, type TikTokTransportAdapter } from '../tiktokLiveConnector';
 import { dispatchSoundboard } from '../soundboardDispatcher';
-import { buildMixerModel } from '../hudController';
+import { buildMixerModel, buildMusicModel } from '../hudController';
 import { resolveFloatingHudOptionsFromSettings } from '../permissionLifecycle';
 import { DEFAULT_SETTINGS } from '../storage';
 import {
@@ -448,6 +448,39 @@ async function runTests(): Promise<void> {
       integrationsSrc.includes('isNativeAndroid() ||'),
       'P1-06 TikTok OAuth login button guarded on native Android'
     );
+  }
+
+  // Stage C HUD fixes: music prev button, edge alignLeft fix, SeekBar drag guard, Mode B mic ownership, native rule volume sync
+  {
+    const musicHud = buildMusicModel({
+      nowPlaying: { title: 'Demo Track', artist: 'Demo Artist' },
+      isPlaying: true,
+      muted: false,
+      volume: 80,
+      queue: [],
+      requestSourceConnected: true,
+    });
+    assertEqual(musicHud.buttons?.length, 4, 'Stage C Music HUD exposes Play, Next, Mute, and Prev');
+    assertEqual(musicHud.buttons?.[0]?.id, 'play', 'Stage C Music button 0 id');
+    assertEqual(musicHud.buttons?.[1]?.id, 'next', 'Stage C Music button 1 id');
+    assertEqual(musicHud.buttons?.[2]?.id, 'mute', 'Stage C Music button 2 id');
+    assertEqual(musicHud.buttons?.[3]?.id, 'prev', 'Stage C Music button 3 id');
+    assertEqual(musicHud.buttons?.[3]?.action, 'music.prev', 'Stage C Music button 3 action');
+
+    const hudMgrSrc = readFileSync(
+      resolve(process.cwd(), 'android/app/src/main/java/com/syntxrr/streamtools/FloatingHudManager.java'),
+      'utf8'
+    );
+    assert(hudMgrSrc.includes('boolean prevAlignLeft = mAlignLeft;'), 'Stage C FloatingHudManager preserves prevAlignLeft before geometry update');
+    assert(hudMgrSrc.includes('mIsTrackingSlider'), 'Stage C FloatingHudManager protects SeekBar drag from mid-swipe teardown');
+    assert(!hudMgrSrc.includes('"__native__"'), 'Stage C FloatingHudManager removes raw __native__ status leak');
+
+    const pluginSrc = readFileSync(
+      resolve(process.cwd(), 'android/app/src/main/java/com/syntxrr/streamtools/FloatingCompanionPlugin.java'),
+      'utf8'
+    );
+    assert(pluginSrc.includes('ModeBStreamService.getStatusSnapshot()'), 'Stage C FloatingCompanionPlugin inspects Mode B audio route for Mixer status');
+    assert(pluginSrc.includes('liveBridge.setTtsVolume') && pluginSrc.includes('liveBridge.setSfxVolume'), 'Stage C HUD mixer sliders update native background TTS/SFX rules');
   }
 
   console.log(`auditFixesRegression: ALL ${assertions} assertions passed.`);

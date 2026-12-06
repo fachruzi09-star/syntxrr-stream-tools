@@ -93,6 +93,7 @@ import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 import { StatusBar, Style } from '@capacitor/status-bar';
 import {
+  applyBackgroundRuntimeSettings,
   exportJsonFileNative,
   getNativeSongRequestStateNative,
   hideFloatingHud,
@@ -104,6 +105,7 @@ import {
   pushHudState,
   syncHudCustomSoundsNative,
   syncSongRequestStateNative,
+  updateFloatingHud,
   isCompanionRunning,
   type NativeHudCustomSoundEntry,
   type NativeSongRequestQueueEntry,
@@ -143,6 +145,7 @@ import {
   createLivePermissionAndHudCoordinator,
   isCameraPermissionNeededForConfig,
   markPermissionOnboardingCompleted,
+  resolveFloatingHudOptionsFromSettings,
   runSequentialPermissionSetup,
   shouldShowFirstLaunchPermissionSetup,
   type LivePermissionAndHudCoordinator,
@@ -182,6 +185,7 @@ import {
 } from './services/studioPresetActions';
 
 export default function App() {
+  const isNativeAndroidPlatform = Capacitor.getPlatform() === 'android';
   const [loading, setLoading] = useState(true);
   const [activeNav, setActiveNav] = useState<NavigationTab>('dashboard');
   const [legacySubview, setLegacySubview] = useState<LegacyCompatibilitySubview | null>(null);
@@ -271,6 +275,7 @@ export default function App() {
   const [soundboardItems, setSoundboardItems] = useState<SoundboardItem[]>(DEFAULT_SOUNDBOARD);
   const previousSoundboardUrls = useRef<Map<string, string>>(new Map());
   const [ttsConfig, setTTSConfig] = useState<TTSConfig>(DEFAULT_TTS_CONFIG);
+  const ttsConfigRef = useRef<TTSConfig>(DEFAULT_TTS_CONFIG);
 
   // Marketplace & Integrations State
   const [marketplaceItems, setMarketplaceItems] = useState<MarketplaceItem[]>(DEFAULT_MARKETPLACE_ITEMS);
@@ -346,6 +351,10 @@ export default function App() {
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
+
+  useEffect(() => {
+    ttsConfigRef.current = ttsConfig;
+  }, [ttsConfig]);
 
   useEffect(() => {
     modeASessionModeRef.current = modeASessionMode;
@@ -569,6 +578,19 @@ export default function App() {
 
     loadInitialData();
   }, []);
+
+  // Keep Soundboard master volume and native background TTS/SFX runtime volumes synced with saved settings.
+  useEffect(() => {
+    if (loading) return;
+    const sbVol = normalizeUnitVolume(settings.soundboardVolume, 0.85);
+    soundboardEngine.setVolume(sbVol);
+    if (isNativeAndroidPlatform) {
+      void applyBackgroundRuntimeSettings({
+        tts: ttsConfig,
+        soundboardVolume: sbVol,
+      }).catch(() => undefined);
+    }
+  }, [isNativeAndroidPlatform, loading, settings.soundboardVolume, ttsConfig]);
 
   // Synchronize theme tokens & native Capacitor StatusBar in real time across the application
   useEffect(() => {
@@ -1772,6 +1794,7 @@ export default function App() {
 
   // TTS & Integrations Handlers
   const handleUpdateTTSConfig = async (newConfig: TTSConfig) => {
+    ttsConfigRef.current = newConfig;
     setTTSConfig(newConfig);
     ttsService.updateConfig(newConfig);
     await StorageService.saveTTSConfig(newConfig);
@@ -2521,6 +2544,7 @@ export default function App() {
   };
 
   const handleUpdateSettings = (newSettings: AppSettings): Promise<boolean> => {
+    settingsRef.current = newSettings;
     setSettings(newSettings); // UI tetap responsif saat mengetik
     pendingSettingsRef.current = newSettings; // tulisan terakhir yang menang
     if (settingsSaveTimerRef.current !== null) clearTimeout(settingsSaveTimerRef.current);
@@ -2536,7 +2560,6 @@ export default function App() {
   // ===================== FLOATING HUD PANEL (Phase 1) =====================
   const [isHudPanelOpen, setIsHudPanelOpen] = useState(false);
   const [companionRunning, setCompanionRunning] = useState(false);
-  const isNativeAndroidPlatform = Capacitor.getPlatform() === 'android';
 
   // State panel HUD native. Sumber kebenaran tetap state aplikasi di bawah ini.
   const [hudPanel, setHudPanel] = useState<HudPanelId | null>(null);
@@ -2854,12 +2877,33 @@ export default function App() {
   if (settings.hudPanelMixer !== false) hudPanels.push('mixer');
   // Live Control dan Settings sengaja tidak lagi menjadi ikon HUD.
 
+  const lastSyncedHudAppearanceRef = useRef<string>('');
+  useEffect(() => {
+    if (!isNativeAndroidPlatform || loading) return;
+    const opts = resolveFloatingHudOptionsFromSettings(settings);
+    const sig = `${opts.sizeDp}|${opts.opacity}|${opts.position}|${(opts.enabledPanels ?? []).join(',')}`;
+    if (lastSyncedHudAppearanceRef.current === sig) return;
+    lastSyncedHudAppearanceRef.current = sig;
+    void updateFloatingHud(opts).catch(() => {});
+  }, [
+    isNativeAndroidPlatform,
+    loading,
+    settings.hudButtonSize,
+    settings.hudOpacity,
+    settings.hudPosition,
+    settings.hudPanelChat,
+    settings.hudPanelSoundboard,
+    settings.hudPanelMusic,
+    settings.hudPanelMixer,
+  ]);
+
   /**
    * Mixer FloatingHudPanel mengirim slider UI (0–100 untuk audio/soundboard, 0–200 untuk micGain).
    * Nilai volume audio disimpan ke settings pada skala kanonik 0.0–1.0.
    */
   const handleHudMixerChange = (key: HudMixerKey, sliderValue: number) => {
-    const next: AppSettings = { ...settings };
+    const currentSettings = settingsRef.current;
+    const next: AppSettings = { ...currentSettings };
     if (key === 'audioVolume') {
       const unit = percentToUnitVolume(sliderValue, 0.85);
       next.audioVolume = unit;
@@ -2870,7 +2914,7 @@ export default function App() {
       next.soundboardVolume = unit;
       soundboardEngine.setVolume(unit);
     } else {
-      const safeGain = Number.isFinite(sliderValue) ? sliderValue : (settings.micGain ?? 100);
+      const safeGain = Number.isFinite(sliderValue) ? sliderValue : (currentSettings.micGain ?? 100);
       next.micGain = Math.max(0, Math.min(200, Math.round(safeGain)));
     }
     void handleUpdateSettings(next);
@@ -3171,18 +3215,18 @@ export default function App() {
     if (!shouldMute) {
       songRequestEngine.setVolume(Math.round(unit * 100));
     }
-    void handleUpdateSettings({ ...settings, audioVolume: unit });
+    void handleUpdateSettings({ ...settingsRef.current, audioVolume: unit });
   };
 
   const handleHudSoundboardVolume = (percent: number) => {
     const unit = percentToUnitVolume(percent, 0.85);
     soundboardEngine.setVolume(unit);
-    void handleUpdateSettings({ ...settings, soundboardVolume: unit });
+    void handleUpdateSettings({ ...settingsRef.current, soundboardVolume: unit });
   };
 
   const handleHudTtsVolume = (percent: number) => {
     const unit = percentToUnitVolume(percent, 0.9);
-    void handleUpdateTTSConfig({ ...ttsConfig, volume: unit });
+    void handleUpdateTTSConfig({ ...ttsConfigRef.current, volume: unit });
   };
 
   const hudCommandHandlersRef = useRef({
@@ -3190,6 +3234,7 @@ export default function App() {
     pulseSound: (soundId: string) => pulseHudSoundIndicator(soundId),
     toggleMusic: handleTogglePlayMusic,
     nextTrack: handleNextTrack,
+    prevTrack: handlePrevTrack,
     toggleMute: handleHudToggleMusicMute,
     musicVolume: handleHudMusicVolume,
     soundboardVolume: handleHudSoundboardVolume,
@@ -3205,6 +3250,7 @@ export default function App() {
       },
       toggleMusic: handleTogglePlayMusic,
       nextTrack: handleNextTrack,
+      prevTrack: handlePrevTrack,
       toggleMute: handleHudToggleMusicMute,
       musicVolume: handleHudMusicVolume,
       soundboardVolume: handleHudSoundboardVolume,
@@ -3239,6 +3285,14 @@ export default function App() {
       if (disposed) void handle.remove();
       else handles.push(handle);
     });
+
+    const reconcileNativeMusicHud = () => {
+      void getNativeSongRequestStateNative().then((snapshot) => {
+        if (!disposed && snapshot) {
+          songRequestEngine.reconcileFromNativeBackgroundState(snapshot);
+        }
+      });
+    };
 
     void onHudCommand((payload) => {
       if (disposed || !payload) return;
@@ -3275,14 +3329,21 @@ export default function App() {
           handlers.ttsVolume(Number(value) || 0);
           return;
         case 'music.toggle':
-          handlers.toggleMusic();
+          if (payload.handledByNative === true) reconcileNativeMusicHud();
+          else handlers.toggleMusic();
           return;
         case 'music.next':
           // Next hanya dari streamer (HUD/aplikasi), tidak pernah dari chat viewer.
-          void handlers.nextTrack();
+          if (payload.handledByNative === true) reconcileNativeMusicHud();
+          else void handlers.nextTrack();
+          return;
+        case 'music.prev':
+          if (payload.handledByNative === true) reconcileNativeMusicHud();
+          else void handlers.prevTrack();
           return;
         case 'music.mute':
-          handlers.toggleMute();
+          if (payload.handledByNative === true) reconcileNativeMusicHud();
+          else handlers.toggleMute();
           return;
         case 'music.volume':
         case 'mixer.music':

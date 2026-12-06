@@ -22,6 +22,8 @@ export interface BackgroundRuntimeRules {
   giftTemplate: string;
   rate: number;
   pitch: number;
+  volume: number;
+  sfxVolume?: number;
   language: string;
   queue: boolean;
   giftSoundId: string;
@@ -29,6 +31,8 @@ export interface BackgroundRuntimeRules {
 
 export interface BackgroundRuntimeConfigInput {
   tts?: Partial<TTSConfig> | null;
+  /** Volume master Soundboard SFX (0.0 - 1.0); dihilangkan bila pemanggil hanya memperbarui TTS. */
+  soundboardVolume?: number;
   /** ID SFX gift yang dikonfigurasi pengguna; kosong berarti SFX native nonaktif. */
   giftSoundId?: string | null;
   chatTemplate?: string | null;
@@ -63,7 +67,7 @@ export function buildBackgroundRuntimeRules(
 ): BackgroundRuntimeRules {
   const tts = input.tts ?? {};
 
-  return {
+  const rules: BackgroundRuntimeRules = {
     enabled: tts.enabled !== false,
     readChat: tts.readComments !== false,
     readGift: tts.readGifts !== false,
@@ -73,8 +77,15 @@ export function buildBackgroundRuntimeRules(
     // mengabaikan atau memotong nilai, jadi dibatasi di sini.
     rate: clampNumber(tts.rate, 0.5, 2, 1),
     pitch: clampNumber(tts.pitch, 0.5, 2, 1),
+    volume: clampNumber(tts.volume, 0.1, 1, 0.9),
     language: nonEmpty(tts.language) ?? 'id-ID',
     queue: input.queue !== false,
     giftSoundId: nonEmpty(input.giftSoundId) ?? '',
   };
+
+  if (input.soundboardVolume !== undefined) {
+    rules.sfxVolume = clampNumber(input.soundboardVolume, 0, 1, 0.85);
+  }
+
+  return rules;
 }

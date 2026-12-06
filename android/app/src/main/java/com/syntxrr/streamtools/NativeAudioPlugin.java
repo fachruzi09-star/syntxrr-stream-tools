@@ -28,7 +28,7 @@ public class NativeAudioPlugin extends Plugin {
     private synchronized NativeSoundPoolManager getSoundPoolManager() {
         if (mSoundPoolManager == null) {
             Context appContext = getContext().getApplicationContext();
-            mSoundPoolManager = new NativeSoundPoolManager(appContext);
+            mSoundPoolManager = FloatingCompanionPlugin.getSharedSoundPoolManager(appContext);
         }
         return mSoundPoolManager;
     }
@@ -233,10 +233,15 @@ public class NativeAudioPlugin extends Plugin {
         Double pitchObj = call.getDouble("pitch", 1.0);
         float pitch = pitchObj != null ? pitchObj.floatValue() : 1.0f;
 
+        Double volumeObj = call.getDouble("volume");
+
         String language = call.getString("language", "id-ID");
         boolean queue = Boolean.TRUE.equals(call.getBoolean("queue", true));
 
         NativeTtsManager tts = getTtsManager();
+        if (volumeObj != null) {
+            tts.setVolume(volumeObj.floatValue());
+        }
         boolean queuedOrSpoken = tts.speak(utteranceId, text, rate, pitch, language, queue);
 
         JSObject ret = new JSObject();
@@ -393,10 +398,7 @@ public class NativeAudioPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
-        if (mSoundPoolManager != null) {
-            mSoundPoolManager.release();
-            mSoundPoolManager = null;
-        }
+        mSoundPoolManager = null;
         if (mTtsManager != null) {
             mTtsManager.shutdown();
             mTtsManager = null;

@@ -53,12 +53,21 @@ final class NativeLiveSideEffectBridge {
         String giftTemplate = "{nickname} mengirim {giftName}";
         float rate = 1.0f;
         float pitch = 1.0f;
+        float volume = 0.9f;
+        float sfxVolume = 0.85f;
         @Nullable String language = null;
         boolean queue = true;
         String giftSoundId = "";
 
         static Rules fromJson(@Nullable JSONObject json) {
+            return fromJson(json, null);
+        }
+
+        static Rules fromJson(@Nullable JSONObject json, @Nullable Rules fallbackRules) {
             Rules rules = new Rules();
+            if (fallbackRules != null) {
+                rules.sfxVolume = fallbackRules.sfxVolume;
+            }
             if (json == null) {
                 return rules;
             }
@@ -75,6 +84,10 @@ final class NativeLiveSideEffectBridge {
             }
             rules.rate = clampRate((float) json.optDouble("rate", rules.rate));
             rules.pitch = clampPitch((float) json.optDouble("pitch", rules.pitch));
+            rules.volume = clampUnitVolume((float) json.optDouble("volume", rules.volume), rules.volume);
+            if (json.has("sfxVolume")) {
+                rules.sfxVolume = clampUnitVolume((float) json.optDouble("sfxVolume", rules.sfxVolume), rules.sfxVolume);
+            }
             String language = json.optString("language", "");
             rules.language = (language == null || language.trim().length() == 0) ? null : language;
             rules.queue = json.optBoolean("queue", rules.queue);
@@ -94,6 +107,13 @@ final class NativeLiveSideEffectBridge {
                 return 1.0f;
             }
             return Math.max(0.5f, Math.min(2.0f, value));
+        }
+
+        private static float clampUnitVolume(float value, float fallback) {
+            if (Float.isNaN(value) || Float.isInfinite(value)) {
+                return fallback;
+            }
+            return Math.max(0.0f, Math.min(1.0f, value));
         }
     }
 
@@ -133,15 +153,26 @@ final class NativeLiveSideEffectBridge {
     }
 
     void setRules(@Nullable JSONObject rulesJson) {
-        Rules next = Rules.fromJson(rulesJson);
         synchronized (mRulesLock) {
-            mRules = next;
+            mRules = Rules.fromJson(rulesJson, mRules);
         }
     }
 
     Rules getRules() {
         synchronized (mRulesLock) {
             return mRules;
+        }
+    }
+
+    void setTtsVolume(float volume) {
+        synchronized (mRulesLock) {
+            mRules.volume = Rules.clampUnitVolume(volume, mRules.volume);
+        }
+    }
+
+    void setSfxVolume(float sfxVolume) {
+        synchronized (mRulesLock) {
+            mRules.sfxVolume = Rules.clampUnitVolume(sfxVolume, mRules.sfxVolume);
         }
     }
 
@@ -595,6 +626,7 @@ final class NativeLiveSideEffectBridge {
                     + "-"
                     + event.optLong("nativeSequence", 0L);
             Rules rules = getRules();
+            mTts.setVolume(rules.volume);
             return mTts.speak(
                     utteranceId,
                     text,

@@ -234,6 +234,9 @@ public class FloatingHudManager {
     private int mBottomInsetPx = 0;
 
     private boolean mBindingModel = false;
+    private boolean mIsTrackingSlider = false;
+    private boolean mDeferredRenderAfterDrag = false;
+    private boolean mDeferredRenderStale = false;
     private boolean mScreenReceiverRegistered = false;
 
     // Drag tracking
@@ -315,13 +318,13 @@ public class FloatingHudManager {
             JSONArray buttons = new JSONArray();
             JSONObject bPlay = new JSONObject();
             bPlay.put("id", "play");
-            bPlay.put("label", "Putar");
+            bPlay.put("label", "Play");
             bPlay.put("action", "music.toggle");
             bPlay.put("active", false);
             buttons.put(bPlay);
             JSONObject bNext = new JSONObject();
             bNext.put("id", "next");
-            bNext.put("label", "Berikutnya");
+            bNext.put("label", "Next");
             bNext.put("action", "music.next");
             bNext.put("active", false);
             buttons.put(bNext);
@@ -331,6 +334,12 @@ public class FloatingHudManager {
             bMute.put("action", "music.mute");
             bMute.put("active", false);
             buttons.put(bMute);
+            JSONObject bPrev = new JSONObject();
+            bPrev.put("id", "prev");
+            bPrev.put("label", "Prev");
+            bPrev.put("action", "music.prev");
+            bPrev.put("active", false);
+            buttons.put(bPrev);
             music.put("buttons", buttons);
             JSONArray sliders = new JSONArray();
             JSONObject sVol = new JSONObject();
@@ -461,9 +470,12 @@ public class FloatingHudManager {
 
         // Window sudah pernah dibuat (mis. disembunyikan saat layar terkunci) -> pasang ulang.
         if (mRoot != null && mParams != null) {
+            boolean prevAlignLeft = mAlignLeft;
             updateBubbleGeometry(sizeDp, opacityPercent, alignLeft);
-            if (alignLeft != mAlignLeft) {
-                mAlignLeft = alignLeft;
+            if (alignLeft != prevAlignLeft) {
+                mBubbleScreenX = alignLeft
+                        ? dp(16)
+                        : Math.max(0, mScreenW - mSizePx - dp(16));
                 applySideOrder();
             }
             if (reattachWindow()) {
@@ -561,11 +573,11 @@ public class FloatingHudManager {
             return false;
         }
 
+        boolean prevAlignLeft = mAlignLeft;
         updateBubbleGeometry(sizeDp, opacityPercent, alignLeft);
 
-        if (alignLeft != mAlignLeft) {
-            mAlignLeft = alignLeft;
-            mBubbleScreenX = mAlignLeft
+        if (alignLeft != prevAlignLeft) {
+            mBubbleScreenX = alignLeft
                     ? dp(16)
                     : Math.max(0, mScreenW - mSizePx - dp(16));
             applySideOrder();
@@ -915,30 +927,62 @@ public class FloatingHudManager {
         } catch (Exception ignored) {}
     }
 
-    public synchronized void setMusicVolume(int volumePercent) {
-        String musicJson = mPanelModels.get("music");
-        if (musicJson == null) return;
+    private void updatePanelSliderValueLocked(
+            @NonNull String panelId,
+            @NonNull String targetAction,
+            int valuePercent) {
+        String panelJson = mPanelModels.get(panelId);
+        if (panelJson == null) return;
         try {
-            JSONObject model = new JSONObject(musicJson);
+            int clamped = Math.max(0, Math.min(100, valuePercent));
+            JSONObject model = new JSONObject(panelJson);
             JSONArray sliders = model.optJSONArray("sliders");
+            boolean changed = false;
             if (sliders != null) {
                 for (int i = 0; i < sliders.length(); i++) {
                     JSONObject s = sliders.optJSONObject(i);
                     if (s == null) continue;
                     String id = s.optString("id", "");
                     String action = s.optString("action", "");
-                    if ("music_vol".equals(id) || "audioVolume".equals(id) || "music.volume".equals(action)) {
-                        s.put("value", Math.max(0, Math.min(100, volumePercent)));
+                    boolean matchesMusicSlider = "music.volume".equals(targetAction)
+                            && ("music_vol".equals(id) || "audioVolume".equals(id));
+                    if (targetAction.equals(action) || matchesMusicSlider) {
+                        s.put("value", clamped);
+                        changed = true;
                     }
                 }
             }
-            mPanelModels.put("music", model.toString());
+            if (changed) {
+                String updated = model.toString();
+                mPanelModels.put(panelId, updated);
+                if (panelId.equals(mActivePanel)) {
+                    mLastModelJson = updated;
+                }
+            }
         } catch (Exception ignored) {}
+    }
+
+    public synchronized void setMusicVolume(int volumePercent) {
+        updatePanelSliderValueLocked("music", "music.volume", volumePercent);
+        updatePanelSliderValueLocked("mixer", "mixer.music", volumePercent);
+    }
+
+    public synchronized void setSfxVolume(int volumePercent) {
+        updatePanelSliderValueLocked("soundboard", "soundboard.volume", volumePercent);
+        updatePanelSliderValueLocked("mixer", "mixer.sfx", volumePercent);
+    }
+
+    public synchronized void setTtsVolume(int volumePercent) {
+        updatePanelSliderValueLocked("soundboard", "tts.volume", volumePercent);
+        updatePanelSliderValueLocked("mixer", "mixer.tts", volumePercent);
     }
 
     /** Tutup toolbar/panel tanpa menyembunyikan bubble. */
     public synchronized void collapseContent() {
         mChatRefreshPending = false;
+        mIsTrackingSlider = false;
+        mDeferredRenderAfterDrag = false;
+        mDeferredRenderStale = false;
         resetRenderedCache();
         clearMixerViewRefs();
         clearChatViewRefs();
@@ -1018,6 +1062,9 @@ public class FloatingHudManager {
         mActivePanel = panelId;
         mToolbarVisible = false;
         mChatRefreshPending = false;
+        mIsTrackingSlider = false;
+        mDeferredRenderAfterDrag = false;
+        mDeferredRenderStale = false;
         resetRenderedCache();
         clearMixerViewRefs();
         clearChatViewRefs();
@@ -1099,6 +1146,9 @@ public class FloatingHudManager {
         mActivePanel = null;
         mToolbarVisible = true;
         mChatRefreshPending = false;
+        mIsTrackingSlider = false;
+        mDeferredRenderAfterDrag = false;
+        mDeferredRenderStale = false;
         resetRenderedCache();
         clearMixerViewRefs();
         clearChatViewRefs();
@@ -1606,7 +1656,7 @@ public class FloatingHudManager {
     private void canonicalizeMixerModelForNative(@NonNull JSONObject mixerModel) {
         try {
             JSONObject status = new JSONObject();
-            status.put("text", "__native__");
+            status.put("text", "Monitor dijeda");
             status.put("tone", "off");
             mixerModel.put("status", status);
 
@@ -1751,6 +1801,11 @@ public class FloatingHudManager {
         runOnUiThreadSafe(() -> {
             synchronized (FloatingHudManager.this) {
                 if (mActivePanel == null || !mIsAttached || mPanelContainer == null) {
+                    return;
+                }
+                if (mIsTrackingSlider) {
+                    mDeferredRenderAfterDrag = true;
+                    mDeferredRenderStale = markStale;
                     return;
                 }
                 final String activePanel = mActivePanel;
@@ -2336,12 +2391,25 @@ public class FloatingHudManager {
 
             @Override
             public void onStartTrackingTouch(SeekBar bar) {
-                // tidak ada aksi
+                synchronized (FloatingHudManager.this) {
+                    mIsTrackingSlider = true;
+                }
             }
 
             @Override
             public void onStopTrackingTouch(SeekBar bar) {
-                // nilai sudah dikirim saat perubahan
+                final boolean shouldFlush;
+                final boolean flushStale;
+                synchronized (FloatingHudManager.this) {
+                    mIsTrackingSlider = false;
+                    shouldFlush = mDeferredRenderAfterDrag;
+                    flushStale = mDeferredRenderStale;
+                    mDeferredRenderAfterDrag = false;
+                    mDeferredRenderStale = false;
+                }
+                if (shouldFlush) {
+                    renderLastKnownModel(flushStale);
+                }
             }
         });
         wrap.addView(seekBar, new LinearLayout.LayoutParams(
@@ -2763,6 +2831,9 @@ public class FloatingHudManager {
             Log.e(TAG, "Gagal melepas HUD: " + e.getMessage(), e);
         } finally {
             mIsAttached = false;
+            mIsTrackingSlider = false;
+            mDeferredRenderAfterDrag = false;
+            mDeferredRenderStale = false;
         }
     }
 
@@ -2849,6 +2920,9 @@ public class FloatingHudManager {
     public synchronized void destroy() {
         mWantedVisible = false;
         mChatRefreshPending = false;
+        mIsTrackingSlider = false;
+        mDeferredRenderAfterDrag = false;
+        mDeferredRenderStale = false;
         mMainHandler.removeCallbacksAndMessages(null);
         mPendingChatTab = null;
         mPendingChatTabAtMs = 0L;
