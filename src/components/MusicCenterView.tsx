@@ -60,9 +60,10 @@ interface MusicCenterViewProps {
   localFilesMap: Map<string, File>;
   onAddLocalFiles: (files: File[]) => void;
   onRemoveLocalTrack: (id: string) => void;
+  onResolveLocalFile?: (trackId: string) => Promise<File | null>;
   settings: AppSettings;
   onNavigateToSettings: () => void;
-  onUpdateSpotifyToken: (token: string) => void;
+  onUpdateSpotifyToken: (token: string, expiryMs?: number) => void;
   songRequestState?: SongRequestState;
   onRequeueHistoryItem?: (
     historyEntryId: string
@@ -144,6 +145,7 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
   localFilesMap,
   onAddLocalFiles,
   onRemoveLocalTrack,
+  onResolveLocalFile,
   settings,
   onNavigateToSettings,
   onUpdateSpotifyToken,
@@ -299,7 +301,10 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
 
   const handlePlayLocalQueueItem = async (item: UnifiedQueueItem) => {
     const trackId = item.localFileKey || item.id.replace('local_', '').split('_')[0];
-    const file = localFilesMap.get(trackId);
+    let file = localFilesMap.get(trackId);
+    if (!file && onResolveLocalFile) {
+      file = (await onResolveLocalFile(trackId)) || undefined;
+    }
 
     if (file) {
       if (songRequestState?.currentTrack || songRequestEngine.getState().isPlaying) {
@@ -317,7 +322,7 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
       onUpdateUnifiedQueue(updated);
     } else {
       setNotice({
-        text: `File lokal untuk "${item.title}" belum dimuat di sesi saat ini. Pilih ulang file lewat tab Local Audio Engine.`,
+        text: `File lokal untuk "${item.title}" belum tersedia. Pilih ulang file lewat tab Local Audio Engine.`,
         tone: 'error',
       });
     }
@@ -948,6 +953,7 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
             onAddLocalFiles={onAddLocalFiles}
             onRemoveTrack={onRemoveLocalTrack}
             onAddTrackToQueue={handleAddLocalToQueue}
+            onResolveLocalFile={onResolveLocalFile}
           />
         )}
 
@@ -963,6 +969,7 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
           <SpotifyConnector
             clientId={settings.spotifyClientId}
             accessToken={settings.spotifyAccessToken}
+            tokenExpiry={settings.spotifyTokenExpiry}
             onUpdateSpotifyToken={onUpdateSpotifyToken}
             onAddToQueue={handleAddSpotifyResult}
             onNavigateToSettings={onNavigateToSettings}

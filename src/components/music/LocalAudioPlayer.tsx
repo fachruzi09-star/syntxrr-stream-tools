@@ -23,6 +23,7 @@ interface LocalAudioPlayerProps {
   onAddLocalFiles: (files: File[]) => void;
   onRemoveTrack: (id: string) => void;
   onAddTrackToQueue: (track: LocalAudioTrackMeta) => void;
+  onResolveLocalFile?: (trackId: string) => Promise<File | null>;
 }
 
 export const LocalAudioPlayer: React.FC<LocalAudioPlayerProps> = ({
@@ -31,6 +32,7 @@ export const LocalAudioPlayer: React.FC<LocalAudioPlayerProps> = ({
   onAddLocalFiles,
   onRemoveTrack,
   onAddTrackToQueue,
+  onResolveLocalFile,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [audioState, setAudioState] = useState<AudioEngineState>(audioEngine.getState());
@@ -58,12 +60,15 @@ export const LocalAudioPlayer: React.FC<LocalAudioPlayerProps> = ({
   };
 
   const handlePlayLocalTrack = async (trackMeta: LocalAudioTrackMeta) => {
-    const file = localFilesMap.get(trackMeta.id);
+    let file = localFilesMap.get(trackMeta.id);
+    if (!file && onResolveLocalFile) {
+      file = (await onResolveLocalFile(trackMeta.id)) || undefined;
+    }
     if (!file) {
       showInAppNotice({
         tone: 'warn',
         title: 'Berkas Perlu Dipilih Ulang',
-        message: `File "${trackMeta.filename}" perlu dipilih ulang karena browser membatasi akses otomatis path lokal antar sesi.`,
+        message: `File "${trackMeta.filename}" tidak ditemukan di penyimpanan lokal dan perlu dipilih ulang.`,
       });
       return;
     }

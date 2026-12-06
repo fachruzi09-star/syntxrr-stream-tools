@@ -1638,6 +1638,28 @@ export const StorageService = {
     await idbSet('local_audio_tracks_meta', tracks);
   },
 
+  async saveLocalAudioBlob(trackId: string, blob: Blob): Promise<void> {
+    if (!trackId) return;
+    await idbSet(`local_audio_blob:${trackId}`, blob);
+  },
+
+  async getLocalAudioBlob(trackId: string): Promise<Blob | null> {
+    if (!trackId) return null;
+    return await idbGet<Blob>(`local_audio_blob:${trackId}`);
+  },
+
+  async deleteLocalAudioBlob(trackId: string): Promise<void> {
+    if (!trackId) return;
+    await idbDelete(`local_audio_blob:${trackId}`);
+  },
+
+  async deleteAllLocalAudioBlobs(): Promise<void> {
+    const metas = await this.getLocalTracksMeta();
+    await Promise.all(
+      metas.map((meta) => (meta?.id ? idbDelete(`local_audio_blob:${meta.id}`) : Promise.resolve()))
+    );
+  },
+
   // STAGE 1 PRESERVED METHODS
   async getScenes(): Promise<Scene[]> {
     const stored = await idbGet<Scene[]>('scenes');
@@ -1850,6 +1872,7 @@ export const StorageService = {
 
   async resetToDefaults(): Promise<void> {
     await this.deleteAllSoundboardAudio();
+    await this.deleteAllLocalAudioBlobs();
     await this.saveSettings(DEFAULT_SETTINGS);
     await this.savePresets(DEFAULT_PRESETS);
     await this.saveActivePresetId(DEFAULT_PRESETS[0].id);
@@ -1861,5 +1884,6 @@ export const StorageService = {
     await this.saveTTSConfig(DEFAULT_TTS_CONFIG);
     await this.saveUnifiedQueue([]);
     await this.saveLocalTracksMeta([]);
+    await this.saveAlertHistory([]);
   },
 };

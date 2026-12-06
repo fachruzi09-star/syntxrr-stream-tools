@@ -146,6 +146,26 @@ export const DEFAULT_DECK_BUTTONS: DeckButton[] = [
     order: 4,
     pageId: 'page_scenes',
   },
+  {
+    id: 'btn_sc_prev',
+    label: 'Scene Sebelumnya',
+    command: 'switch_scene',
+    payload: { direction: 'prev', name: 'Scene Sebelumnya' },
+    icon: 'SkipBack',
+    color: 'bg-indigo-700 hover:bg-indigo-600 border-indigo-500/50',
+    order: 5,
+    pageId: 'page_scenes',
+  },
+  {
+    id: 'btn_sc_next',
+    label: 'Scene Berikutnya',
+    command: 'switch_scene',
+    payload: { direction: 'next', name: 'Scene Berikutnya' },
+    icon: 'SkipForward',
+    color: 'bg-teal-700 hover:bg-teal-600 border-teal-500/50',
+    order: 6,
+    pageId: 'page_scenes',
+  },
 
   // Page 3 - SFX & Events
   {
@@ -229,6 +249,11 @@ export const DECK_COMMAND_ALLOWLIST: Set<DeckCommandType> = new Set([
 ]);
 
 export const SUPPORTED_HOST_DECK_COMMANDS: Set<DeckCommandType> = new Set([
+  'toggle_live',
+  'mute_mic',
+  'mute_audio',
+  'toggle_overlay',
+  'emergency_blank',
   'switch_scene',
   'music_play_pause',
   'music_skip',
@@ -240,6 +265,23 @@ export const SUPPORTED_HOST_DECK_COMMANDS: Set<DeckCommandType> = new Set([
 
 export function isDeckCommandSupportedOnHost(command: DeckCommandType): boolean {
   return SUPPORTED_HOST_DECK_COMMANDS.has(command);
+}
+
+export function resolveAdjacentPresetId(
+  presets: ReadonlyArray<{ id: string }>,
+  activePresetId: string | null | undefined,
+  direction: 'prev' | 'next',
+): string | null {
+  if (!Array.isArray(presets) || presets.length === 0) return null;
+  const currentIdx = activePresetId
+    ? presets.findIndex((p) => p.id === activePresetId)
+    : -1;
+  if (currentIdx < 0) {
+    return direction === 'prev' ? presets[presets.length - 1].id : presets[0].id;
+  }
+  const offset = direction === 'prev' ? -1 : 1;
+  const nextIdx = (currentIdx + offset + presets.length) % presets.length;
+  return presets[nextIdx]?.id || null;
 }
 
 class StreamDeckService {
@@ -463,9 +505,7 @@ class StreamDeckService {
     this.remotePairingToken = token;
     const deviceId = `remote_${Math.random().toString(36).substring(2, 8)}`;
 
-    // Send Ping every 2 seconds
-    if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
-    this.heartbeatInterval = setInterval(() => {
+    const sendPing = () => {
       if (this.channel) {
         this.channel.postMessage({
           type: 'DECK_PING',
@@ -474,7 +514,12 @@ class StreamDeckService {
           token: this.remotePairingToken,
         });
       }
-    }, 2000);
+    };
+
+    sendPing();
+    // Send Ping every 2 seconds
+    if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
+    this.heartbeatInterval = setInterval(sendPing, 2000);
   }
 
   public disconnectRemote() {

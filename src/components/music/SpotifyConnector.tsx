@@ -1,6 +1,10 @@
 import React, { useState } from 'react';
 import { SpotifySearchResult } from '../../types';
-import { SpotifyService } from '../../services/spotifyService';
+import {
+  SpotifyService,
+  createSpotifyOAuthState,
+  isSpotifyTokenActive,
+} from '../../services/spotifyService';
 import { showInAppNotice } from '../../services/uiNotice';
 import {
   Search,
@@ -18,7 +22,8 @@ import {
 interface SpotifyConnectorProps {
   clientId?: string;
   accessToken?: string;
-  onUpdateSpotifyToken: (token: string) => void;
+  tokenExpiry?: number;
+  onUpdateSpotifyToken: (token: string, expiryMs?: number) => void;
   onAddToQueue: (result: SpotifySearchResult) => void;
   onNavigateToSettings: () => void;
 }
@@ -26,6 +31,7 @@ interface SpotifyConnectorProps {
 export const SpotifyConnector: React.FC<SpotifyConnectorProps> = ({
   clientId,
   accessToken,
+  tokenExpiry,
   onUpdateSpotifyToken,
   onAddToQueue,
   onNavigateToSettings,
@@ -36,7 +42,9 @@ export const SpotifyConnector: React.FC<SpotifyConnectorProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [addedIds, setAddedIds] = useState<Set<string>>(new Set());
 
-  const isAuthorized = Boolean(accessToken && accessToken.trim().length > 10);
+  const hasStoredToken = Boolean(accessToken && accessToken.trim().length > 10);
+  const isExpired = hasStoredToken && !isSpotifyTokenActive(accessToken, tokenExpiry);
+  const isAuthorized = hasStoredToken && !isExpired;
   const isClientIdConfigured = Boolean(clientId && clientId.trim().length > 5);
 
   const handleSearch = async (e: React.FormEvent) => {
@@ -67,7 +75,8 @@ export const SpotifyConnector: React.FC<SpotifyConnectorProps> = ({
     }
 
     const redirectUri = typeof window !== 'undefined' ? `${window.location.origin}/auth/callback` : '';
-    const authUrl = SpotifyService.getAuthUrl(clientId, redirectUri);
+    const state = createSpotifyOAuthState();
+    const authUrl = SpotifyService.getAuthUrl(clientId, redirectUri, state);
 
     // Open official Spotify OAuth authorization window
     const popup = window.open(authUrl, 'spotify_oauth_popup', 'width=600,height=700');
@@ -129,10 +138,16 @@ export const SpotifyConnector: React.FC<SpotifyConnectorProps> = ({
           <div className="p-4 rounded-xl bg-[var(--app-ok-soft)] border border-emerald-500/30 text-xs text-[var(--app-text)] space-y-3">
             <div className="flex items-center gap-2 font-bold text-[var(--app-ok)]">
               <AlertTriangle className="w-4 h-4 shrink-0" />
-              <span>Spotify Account Authorization Required</span>
+              <span>
+                {isExpired
+                  ? 'Spotify Session Expired — Re-authentication Required'
+                  : 'Spotify Account Authorization Required'}
+              </span>
             </div>
             <p className="leading-relaxed text-[var(--app-text-secondary)]">
-              Spotify requires an active OAuth access token or registered Client ID to search track catalog metadata. Client secrets are never embedded in the frontend code.
+              {isExpired
+                ? 'Token sesi Spotify Anda telah kedaluwarsa. Sambungkan ulang melalui Spotify OAuth untuk melanjutkan pencarian katalog.'
+                : 'Spotify requires an active OAuth access token or registered Client ID to search track catalog metadata. Client secrets are never embedded in the frontend code.'}
             </p>
 
             <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -142,7 +157,7 @@ export const SpotifyConnector: React.FC<SpotifyConnectorProps> = ({
                   onClick={handleStartOAuthConnect}
                   className="min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center gap-1.5 transition-colors"
                 >
-                  <LogIn className="w-4 h-4" /> Connect with Spotify OAuth
+                  <LogIn className="w-4 h-4" /> {isExpired ? 'Reconnect Spotify OAuth' : 'Connect with Spotify OAuth'}
                 </button>
               ) : (
                 <button
@@ -153,14 +168,28 @@ export const SpotifyConnector: React.FC<SpotifyConnectorProps> = ({
                   <KeyRound className="w-4 h-4 text-[var(--app-ok)]" /> Configure Client ID in Settings
                 </button>
               )}
+              {isExpired && (
+                <button
+                  type="button"
+                  onClick={() => onUpdateSpotifyToken('', 0)}
+                  className="min-h-[44px] px-3 rounded-xl border border-[var(--app-border)] text-[var(--app-text-secondary)] hover:text-[var(--app-text)] text-xs font-semibold"
+                >
+                  Clear Token
+                </button>
+              )}
             </div>
           </div>
         ) : (
           <div className="flex items-center justify-between text-xs text-[var(--app-text-secondary)] bg-[var(--app-surface-muted)] px-3.5 py-1.5 rounded-xl border border-[var(--app-border)]">
-            <span className="text-[var(--app-ok)] font-semibold">Session token active</span>
+            <span className="text-[var(--app-ok)] font-semibold">
+              Session token active
+              {typeof tokenExpiry === 'number' && tokenExpiry > Date.now()
+                ? ` · expires ${new Date(tokenExpiry).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+                : ''}
+            </span>
             <button
               type="button"
-              onClick={() => onUpdateSpotifyToken('')}
+              onClick={() => onUpdateSpotifyToken('', 0)}
               className="min-h-[44px] px-2 -mr-1 text-[var(--app-text-secondary)] hover:text-[var(--app-error)] transition-colors flex items-center gap-1.5 font-semibold"
             >
               <LogOut className="w-3.5 h-3.5" /> Disconnect

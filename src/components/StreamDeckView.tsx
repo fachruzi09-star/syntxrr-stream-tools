@@ -15,6 +15,7 @@ import {
   DEFAULT_DECK_PAGES,
   DEFAULT_DECK_BUTTONS,
   isDeckCommandSupportedOnHost,
+  resolveAdjacentPresetId,
 } from '../services/streamDeckService';
 import { showInAppNotice } from '../services/uiNotice';
 import {
@@ -27,6 +28,7 @@ import {
   VolumeX,
   Play,
   Pause,
+  SkipBack,
   SkipForward,
   ShieldAlert,
   Layers,
@@ -60,14 +62,22 @@ interface StreamDeckViewProps {
   operatingMode: OperatingMode;
   onSelectPreset: (presetId: string) => void;
   onSelectMode: (mode: OperatingMode) => void;
+  onToggleLive?: () => void | Promise<void>;
+  onToggleMicMute?: () => void | Promise<void>;
+  onToggleAudioMute?: () => void;
+  onToggleOverlayHud?: () => void | Promise<void>;
+  onTriggerEmergencyBlank?: () => void | Promise<void>;
   onTriggerEvent?: (type: string, detail: string, amount?: number) => void;
   onPlaySound?: (soundId: string) => void;
   onToggleMusic?: () => void;
   onSkipMusic?: () => void;
   onPrevMusic?: () => void;
   isStreaming?: boolean;
+  streamDurationSec?: number;
   liveBitrateKbps?: number;
   viewerCount?: number;
+  micMuted?: boolean;
+  overlayActive?: boolean;
   musicMuted?: boolean;
   musicNowPlaying?: string;
   musicIsPlaying?: boolean;
@@ -76,17 +86,26 @@ interface StreamDeckViewProps {
 export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
   settings,
   activePreset,
+  presets,
   operatingMode,
   onSelectPreset,
   onSelectMode,
+  onToggleLive,
+  onToggleMicMute,
+  onToggleAudioMute,
+  onToggleOverlayHud,
+  onTriggerEmergencyBlank,
   onTriggerEvent,
   onPlaySound,
   onToggleMusic,
   onSkipMusic,
   onPrevMusic,
   isStreaming = false,
+  streamDurationSec = 0,
   liveBitrateKbps,
   viewerCount = 0,
+  micMuted = false,
+  overlayActive = false,
   musicMuted = false,
   musicNowPlaying,
   musicIsPlaying = false,
@@ -115,6 +134,7 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
   const [buttons] = useState<DeckButton[]>(DEFAULT_DECK_BUTTONS);
 
   const [remoteConnected, setRemoteConnected] = useState(false);
+  const [remoteTokenDraft, setRemoteTokenDraft] = useState('');
   const [remoteStatusMessage, setRemoteStatusMessage] = useState<string | null>(null);
   const [lastActionStatus, setLastActionStatus] = useState<{
     id: string;
@@ -133,12 +153,14 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
     if (role !== 'host') return;
     const synced: Partial<DeckTelemetry> = {
       isStreaming,
+      streamDurationSec,
       fps: settings.frameRate,
       bitrateKbps: liveBitrateKbps ?? settings.videoBitrateKbps,
       cpuPercent: null,
       batteryPercent: null,
       deviceTempC: null,
       activePresetName: activePreset?.name || 'Belum dipilih',
+      micMuted,
       audioMuted: musicMuted,
       musicNowPlaying: musicNowPlaying || 'Belum memutar musik',
       musicIsPlaying,
@@ -149,15 +171,93 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
   }, [
     role,
     isStreaming,
+    streamDurationSec,
     liveBitrateKbps,
     settings.frameRate,
     settings.videoBitrateKbps,
     activePreset?.name,
+    micMuted,
     musicMuted,
     musicNowPlaying,
     musicIsPlaying,
     viewerCount,
   ]);
+
+  const executeHostCommand = async (
+    command: DeckButton['command'],
+    payload?: any,
+  ): Promise<string> => {
+    switch (command) {
+      case 'toggle_live':
+        if (!onToggleLive) throw new Error('Kontrol mulai/stop siaran belum tersedia.');
+        await onToggleLive();
+        return isStreaming ? 'Menghentikan siaran LIVE' : 'Memulai sesi LIVE';
+      case 'mute_mic':
+        if (!onToggleMicMute) throw new Error('Kontrol mute mikrofon belum tersedia.');
+        await onToggleMicMute();
+        return micMuted ? 'Mengaktifkan mikrofon' : 'Membisukan mikrofon';
+      case 'mute_audio':
+        if (!onToggleAudioMute) throw new Error('Kontrol mute master audio belum tersedia.');
+        onToggleAudioMute();
+        return musicMuted ? 'Mengaktifkan master audio' : 'Membisukan master audio';
+      case 'toggle_overlay':
+        if (!onToggleOverlayHud) throw new Error('Kontrol Floating HUD belum tersedia.');
+        await onToggleOverlayHud();
+        return overlayActive ? 'Menutup Floating HUD' : 'Membuka Floating HUD';
+      case 'emergency_blank':
+        if (!onTriggerEmergencyBlank) throw new Error('Kontrol blackout darurat belum tersedia.');
+        await onTriggerEmergencyBlank();
+        return 'Mengaktifkan / Toggle Blackout Darurat';
+      case 'music_play_pause':
+        if (onToggleMusic) onToggleMusic();
+        return 'Musik Play/Pause';
+      case 'music_skip':
+        if (onSkipMusic) onSkipMusic();
+        return 'Skip Lagu Musik';
+      case 'music_prev':
+        if (onPrevMusic) onPrevMusic();
+        return 'Lagu Sebelumnya';
+      case 'switch_scene': {
+        if (payload?.direction === 'prev' || payload?.direction === 'next') {
+          const targetId = resolveAdjacentPresetId(
+            presets,
+            activePreset?.id,
+            payload.direction,
+          );
+          if (!targetId) {
+            throw new Error('Tidak ada preset scene lain yang tersedia.');
+          }
+          const matchedPreset = presets.find((p) => p.id === targetId);
+          onSelectPreset(targetId);
+          return `Pindah ke Preset: ${matchedPreset?.name || targetId}`;
+        }
+        if (payload?.presetId) {
+          onSelectPreset(payload.presetId);
+          return `Pindah ke Preset: ${payload.name || payload.presetId}`;
+        }
+        throw new Error('Target preset scene tidak ditentukan.');
+      }
+      case 'switch_mode': {
+        const nextMode = isModeAOperatingMode(operatingMode)
+          ? 'MODE_B_STREAMING_ENCODER'
+          : 'MODE_A_TIKTOK_COMPANION';
+        onSelectMode(nextMode);
+        return `Beralih ke mode: ${nextMode}`;
+      }
+      case 'play_soundboard':
+        if (onPlaySound && payload?.soundId) {
+          onPlaySound(payload.soundId);
+        }
+        return `Putar SFX: ${payload?.name || payload?.soundId}`;
+      case 'trigger_event':
+        if (onTriggerEvent && payload?.type) {
+          onTriggerEvent(payload.type, payload.detail || '', payload.amount);
+        }
+        return `Simulasi Event: ${payload?.type}`;
+      default:
+        throw new Error(`Perintah '${command}' belum didukung melalui Stream Deck.`);
+    }
+  };
 
   useEffect(() => {
     if (role === 'host') {
@@ -170,8 +270,6 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
 
       const unsubCommand = streamDeckService.onCommand((packet, reply) => {
         const timeStr = new Date().toLocaleTimeString('id-ID');
-        let success = true;
-        let logMessage = `Eksekusi '${packet.command}'`;
 
         if (!isDeckCommandSupportedOnHost(packet.command)) {
           const unsupportedMsg = `Perintah '${packet.command}' belum didukung melalui Stream Deck.`;
@@ -188,76 +286,32 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
           return;
         }
 
-        try {
-          switch (packet.command) {
-            case 'music_play_pause':
-              logMessage = 'Musik Play/Pause';
-              if (onToggleMusic) onToggleMusic();
-              break;
-            case 'music_skip':
-              logMessage = 'Skip Lagu Musik';
-              if (onSkipMusic) onSkipMusic();
-              break;
-            case 'music_prev':
-              logMessage = 'Lagu Sebelumnya';
-              if (onPrevMusic) onPrevMusic();
-              break;
-            case 'switch_scene':
-              if (packet.payload?.presetId) {
-                logMessage = `Pindah ke Preset: ${packet.payload.name || packet.payload.presetId}`;
-                onSelectPreset(packet.payload.presetId);
-              }
-              break;
-            case 'switch_mode': {
-              const nextMode = isModeAOperatingMode(operatingMode)
-                ? 'MODE_B_STREAMING_ENCODER'
-                : 'MODE_A_TIKTOK_COMPANION';
-              logMessage = `Beralih ke mode: ${nextMode}`;
-              onSelectMode(nextMode);
-              break;
-            }
-            case 'play_soundboard':
-              logMessage = `Putar SFX: ${packet.payload?.name || packet.payload?.soundId}`;
-              if (onPlaySound && packet.payload?.soundId) {
-                onPlaySound(packet.payload.soundId);
-              }
-              break;
-            case 'trigger_event':
-              logMessage = `Simulasi Event: ${packet.payload?.type}`;
-              if (onTriggerEvent && packet.payload?.type) {
-                onTriggerEvent(
-                  packet.payload.type,
-                  packet.payload.detail || '',
-                  packet.payload.amount
-                );
-              }
-              break;
-            default:
-              logMessage = `Perintah: ${packet.command}`;
-              break;
-          }
-
-          reply({
-            messageId: packet.messageId,
-            status: 'SUCCESS',
-            timestamp: Date.now(),
+        void executeHostCommand(packet.command, packet.payload)
+          .then((logMessage) => {
+            reply({
+              messageId: packet.messageId,
+              status: 'SUCCESS',
+              timestamp: Date.now(),
+            });
+            setHostLogs((prev) => [
+              { id: packet.messageId, time: timeStr, text: logMessage, success: true },
+              ...prev.slice(0, 19),
+            ]);
+          })
+          .catch((err: unknown) => {
+            const message =
+              err instanceof Error ? err.message : 'Gagal mengeksekusi perintah di host';
+            reply({
+              messageId: packet.messageId,
+              status: 'FAILED',
+              timestamp: Date.now(),
+              error: message,
+            });
+            setHostLogs((prev) => [
+              { id: packet.messageId, time: timeStr, text: message, success: false },
+              ...prev.slice(0, 19),
+            ]);
           });
-        } catch (err: unknown) {
-          success = false;
-          const message =
-            err instanceof Error ? err.message : 'Gagal mengeksekusi perintah di host';
-          reply({
-            messageId: packet.messageId,
-            status: 'FAILED',
-            timestamp: Date.now(),
-            error: message,
-          });
-        }
-
-        setHostLogs((prev) => [
-          { id: packet.messageId, time: timeStr, text: logMessage, success },
-          ...prev.slice(0, 19),
-        ]);
       });
 
       return () => {
@@ -267,7 +321,6 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
     } else {
       const unsubTelemetry = streamDeckService.onTelemetry((t) => {
         setTelemetry(t);
-        setRemoteConnected(true);
       });
       return () => {
         unsubTelemetry();
@@ -277,6 +330,17 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
   }, [
     role,
     operatingMode,
+    presets,
+    activePreset?.id,
+    isStreaming,
+    micMuted,
+    musicMuted,
+    overlayActive,
+    onToggleLive,
+    onToggleMicMute,
+    onToggleAudioMute,
+    onToggleOverlayHud,
+    onTriggerEmergencyBlank,
     onPlaySound,
     onPrevMusic,
     onSelectMode,
@@ -317,31 +381,12 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
           });
           return;
         }
-        if (btn.command === 'music_play_pause') {
-          if (onToggleMusic) onToggleMusic();
-        }
-        if (btn.command === 'music_skip' && onSkipMusic) onSkipMusic();
-        if (btn.command === 'music_prev' && onPrevMusic) onPrevMusic();
-        if (btn.command === 'switch_scene' && btn.payload?.presetId)
-          onSelectPreset(btn.payload.presetId);
-        if (btn.command === 'switch_mode') {
-          onSelectMode(
-            isModeAOperatingMode(operatingMode)
-              ? 'MODE_B_STREAMING_ENCODER'
-              : 'MODE_A_TIKTOK_COMPANION'
-          );
-        }
-        if (btn.command === 'play_soundboard' && onPlaySound && btn.payload?.soundId) {
-          onPlaySound(btn.payload.soundId);
-        }
-        if (btn.command === 'trigger_event' && onTriggerEvent) {
-          onTriggerEvent(btn.payload?.type, btn.payload?.detail || '', btn.payload?.amount);
-        }
+        const message = await executeHostCommand(btn.command, btn.payload);
         setHostLogs((prev) => [
           {
             id: `local_${Date.now()}`,
             time: new Date().toLocaleTimeString('id-ID'),
-            text: `Deck: ${btn.label}`,
+            text: `Deck: ${message}`,
             success: true,
           },
           ...prev.slice(0, 19),
@@ -351,6 +396,11 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Gagal mengirim';
       setLastActionStatus({ id: btn.id, status: 'error', label: message });
+      showInAppNotice({
+        tone: 'warn',
+        title: 'Aksi Deck Gagal',
+        message,
+      });
     } finally {
       window.setTimeout(() => {
         setLastActionStatus(null);
@@ -358,16 +408,21 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
     }
   };
 
-  const handleConnectRemoteDirect = () => {
-    if (pairingData) {
-      streamDeckService.connectAsRemote(pairingData.pairingToken, 'HP Remote Sekunder');
-      setRemoteConnected(true);
-      setRemoteStatusMessage('Terhubung ke Host melalui saluran sinkronisasi lokal.');
-    } else {
-      streamDeckService.connectAsRemote('tok_demo_syntxrr', 'HP Remote Sekunder');
-      setRemoteConnected(true);
-      setRemoteStatusMessage('Terhubung ke saluran uji lokal.');
+  const handleConnectRemoteDirect = (explicitToken?: string) => {
+    const token = (explicitToken ?? remoteTokenDraft).trim();
+    if (!token) {
+      setRemoteStatusMessage('Masukkan token pairing dari tab Host untuk terhubung.');
+      showInAppNotice({
+        tone: 'warn',
+        title: 'Token Pairing Kosong',
+        message: 'Salin Token Pairing dari Host Siaran dan tempelkan sebelum menghubungkan.',
+      });
+      return;
     }
+    streamDeckService.connectAsRemote(token, 'Tab Remote Sekunder');
+    setRemoteConnected(true);
+    setRemoteTokenDraft(token);
+    setRemoteStatusMessage('Terhubung ke Host melalui BroadcastChannel tab browser yang sama.');
   };
 
   const handleCopyPairingToken = () => {
@@ -423,6 +478,8 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
         ) : (
           <Play className={className} />
         );
+      case 'SkipBack':
+        return <SkipBack className={className} />;
       case 'SkipForward':
         return <SkipForward className={className} />;
       case 'ShieldAlert':
@@ -636,6 +693,8 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
           const isSuccess =
             lastActionStatus?.id === btn.id && lastActionStatus.status === 'success';
           const isLiveActiveToggle =
+            (btn.command === 'toggle_live' && telemetry.isStreaming) ||
+            (btn.command === 'toggle_overlay' && overlayActive) ||
             (btn.command === 'mute_mic' && telemetry.micMuted) ||
             (btn.command === 'mute_audio' && telemetry.audioMuted) ||
             (btn.command === 'music_play_pause' && telemetry.musicIsPlaying);
@@ -838,63 +897,90 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
       {/* REMOTE WORKSPACE */}
       {role === 'remote' && (
         <div className="space-y-3.5">
-          <div className="rounded-2xl bg-[var(--app-surface)] border border-[var(--app-border)] p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
-              <div
-                className="w-10 h-10 rounded-xl border flex items-center justify-center shrink-0"
-                style={
-                  remoteConnected
-                    ? {
-                        backgroundColor: 'var(--app-ok-soft)',
-                        borderColor: 'color-mix(in srgb, var(--app-ok) 40%, transparent)',
-                        color: 'var(--app-ok)',
-                      }
-                    : {
-                        backgroundColor: 'var(--app-warn-soft)',
-                        borderColor: 'color-mix(in srgb, var(--app-warn) 42%, transparent)',
-                        color: 'var(--app-warn)',
-                      }
-                }
-              >
-                {remoteConnected ? <Wifi className="w-5 h-5" /> : <WifiOff className="w-5 h-5" />}
-              </div>
-              <div className="min-w-0">
-                <div className="text-xs font-bold text-[var(--app-text)] flex flex-wrap items-center gap-1.5">
-                  <span>Status Remote:</span>
-                  <span style={{ color: remoteConnected ? 'var(--app-ok)' : 'var(--app-warn)' }}>
-                    {remoteConnected ? 'TERHUBUNG KE HOST' : 'MENUNGGU KONEKSI'}
-                  </span>
-                </div>
-                <div className="text-[11px] text-[var(--app-text-muted)] truncate">
-                  {remoteStatusMessage ||
-                    'Hubungkan ke Host untuk mengirim perintah kontrol secara nirkabel.'}
-                </div>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0">
-              {!remoteConnected ? (
-                <button
-                  type="button"
-                  onClick={handleConnectRemoteDirect}
-                  className="btn-press w-full sm:w-auto min-h-[44px] px-4 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] text-[var(--app-accent-ink)] text-xs font-bold inline-flex items-center justify-center gap-2"
+          <div className="rounded-2xl bg-[var(--app-surface)] border border-[var(--app-border)] p-3.5 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div
+                  className="w-10 h-10 rounded-xl border flex items-center justify-center shrink-0"
+                  style={
+                    remoteConnected
+                      ? {
+                          backgroundColor: 'var(--app-ok-soft)',
+                          borderColor: 'color-mix(in srgb, var(--app-ok) 40%, transparent)',
+                          color: 'var(--app-ok)',
+                        }
+                      : {
+                          backgroundColor: 'var(--app-warn-soft)',
+                          borderColor: 'color-mix(in srgb, var(--app-warn) 42%, transparent)',
+                          color: 'var(--app-warn)',
+                        }
+                  }
                 >
-                  <RefreshCw className="w-4 h-4" />
-                  <span>Hubungkan ke Host Ini</span>
-                </button>
-              ) : (
+                  {remoteConnected ? <Wifi className="w-5 h-5" /> : <WifiOff className="w-5 h-5" />}
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-[var(--app-text)] flex flex-wrap items-center gap-1.5">
+                    <span>Status Remote:</span>
+                    <span style={{ color: remoteConnected ? 'var(--app-ok)' : 'var(--app-warn)' }}>
+                      {remoteConnected ? 'TERHUBUNG KE HOST' : 'MENUNGGU PAIRING'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-[var(--app-text-muted)]">
+                    {remoteStatusMessage ||
+                      'Masukkan Token Pairing dari tab Host pada browser yang sama.'}
+                  </div>
+                </div>
+              </div>
+
+              {remoteConnected && (
                 <button
                   type="button"
                   onClick={() => {
+                    streamDeckService.disconnectRemote();
                     setRemoteConnected(false);
                     setRemoteStatusMessage('Koneksi remote diputus.');
                   }}
-                  className="btn-press w-full sm:w-auto min-h-[44px] px-4 rounded-xl bg-rose-950/60 hover:bg-rose-900 border border-rose-700/70 text-rose-200 text-xs font-bold"
+                  className="btn-press w-full sm:w-auto min-h-[44px] px-4 rounded-xl bg-rose-950/60 hover:bg-rose-900 border border-rose-700/70 text-rose-200 text-xs font-bold shrink-0"
                 >
                   Putus Koneksi
                 </button>
               )}
             </div>
+
+            {!remoteConnected && (
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1 border-t border-[var(--app-border)]">
+                <input
+                  type="text"
+                  value={remoteTokenDraft}
+                  onChange={(e) => setRemoteTokenDraft(e.target.value)}
+                  placeholder="Tempel Token Pairing (tok_...) dari tab Host"
+                  aria-label="Token Pairing Stream Deck"
+                  className="flex-1 min-h-[44px] px-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs font-mono-num text-[var(--app-text)] placeholder-[var(--app-text-muted)] focus:outline-none focus:border-[var(--app-accent)]"
+                />
+                <div className="flex items-center gap-2 shrink-0">
+                  {pairingData?.pairingToken && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRemoteTokenDraft(pairingData.pairingToken);
+                        handleConnectRemoteDirect(pairingData.pairingToken);
+                      }}
+                      className="btn-press min-h-[44px] px-3 rounded-xl bg-[var(--app-surface-muted)] hover:bg-[var(--app-surface-hover)] border border-[var(--app-border)] text-xs font-semibold text-[var(--app-text)]"
+                    >
+                      Pakai Token Tab Ini
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleConnectRemoteDirect()}
+                    className="btn-press min-h-[44px] px-4 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] text-[var(--app-accent-ink)] text-xs font-bold inline-flex items-center justify-center gap-2"
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                    <span>Hubungkan</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {renderKeycapGrid(true)}

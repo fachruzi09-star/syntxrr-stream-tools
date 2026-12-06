@@ -409,6 +409,10 @@ export const StudioView: React.FC<StudioViewProps> = ({
   const [selectedLayerElementIds, setSelectedLayerElementIds] = useState<string[]>([]);
   const [selectedLayerGroupIds, setSelectedLayerGroupIds] = useState<string[]>([]);
   const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
+  const [renamingGroupId, setRenamingGroupId] = useState<string | null>(null);
+  const [groupNameDraft, setGroupNameDraft] = useState<string>('');
+  const [renamingSuperGroupId, setRenamingSuperGroupId] = useState<string | null>(null);
+  const [superGroupNameDraft, setSuperGroupNameDraft] = useState<string>('');
 
   // Studio Sub-Sections: 'properties' | 'elements' | 'sources' | 'presets' | 'media' | 'layers' | 'simulator' | 'marketplace'
   const [activeSidePanel, setActiveSidePanel] = useState<
@@ -964,6 +968,32 @@ export const StudioView: React.FC<StudioViewProps> = ({
         group.id === superGroupId ? { ...group, locked } : group,
       ),
     );
+  };
+
+  const handleRenamePresetGroup = (groupId: string, nextName: string) => {
+    const trimmed = nextName.trim();
+    if (!trimmed) return;
+    updatePresetStructure(
+      activeGroups.map((group) =>
+        group.id === groupId ? { ...group, name: trimmed } : group,
+      ),
+      activeSuperGroups,
+    );
+    setRenamingGroupId(null);
+    setGroupNameDraft('');
+  };
+
+  const handleRenamePresetSuperGroup = (superGroupId: string, nextName: string) => {
+    const trimmed = nextName.trim();
+    if (!trimmed) return;
+    updatePresetStructure(
+      activeGroups,
+      activeSuperGroups.map((group) =>
+        group.id === superGroupId ? { ...group, name: trimmed } : group,
+      ),
+    );
+    setRenamingSuperGroupId(null);
+    setSuperGroupNameDraft('');
   };
 
   const effectiveElements = applyPresetGroupStateToElements({
@@ -8562,20 +8592,67 @@ export const StudioView: React.FC<StudioViewProps> = ({
                   <div className="divide-y divide-[var(--app-border)]">
                     {activeSuperGroups.map((superGroup) => {
                       const childGroups = activeGroups.filter((group) => superGroup.groupIds.includes(group.id));
+                      const isRenamingSuper = renamingSuperGroupId === superGroup.id;
                       return (
                         <div key={superGroup.id} className="py-2.5 space-y-1.5 pl-2.5 border-l-2 border-l-[var(--app-accent)]">
-                          <div className="flex items-center gap-1.5">
-                            <span className="min-w-0 flex-1 text-xs font-bold text-[var(--app-text)] truncate">{superGroup.name}</span>
-                            <button type="button" disabled={isStrictModeBLocked} onClick={() => handleSetSuperGroupVisibility(superGroup.id, !superGroup.visible)} className="btn-press min-h-[44px] min-w-[44px] rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-[var(--app-text-secondary)] flex items-center justify-center disabled:opacity-40" title={superGroup.visible ? 'Sembunyikan supergroup' : 'Tampilkan supergroup'}>
-                              {superGroup.visible ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
-                            </button>
-                            <button type="button" disabled={isStrictModeBLocked} onClick={() => handleSetSuperGroupLocked(superGroup.id, !superGroup.locked)} className={`btn-press min-h-[44px] min-w-[44px] rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] flex items-center justify-center disabled:opacity-40 ${superGroup.locked ? 'text-[var(--app-warn)]' : 'text-[var(--app-text-secondary)]'}`} title={superGroup.locked ? 'Buka kunci supergroup' : 'Kunci supergroup'}>
-                              {superGroup.locked ? <Lock className="w-4 h-4" /> : <Unlock className="w-4 h-4" />}
-                            </button>
-                            <button type="button" disabled={isStrictModeBLocked} onClick={() => handleUngroupPresetSuperGroup(superGroup.id)} className="btn-press min-h-[44px] min-w-[44px] rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-[var(--app-text-muted)] hover:text-[var(--app-error)] flex items-center justify-center disabled:opacity-40" title="Lepas supergroup">
-                              <X className="w-4 h-4" />
-                            </button>
-                          </div>
+                          {isRenamingSuper ? (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={superGroupNameDraft}
+                                onChange={(e) => setSuperGroupNameDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') handleRenamePresetSuperGroup(superGroup.id, superGroupNameDraft);
+                                  if (e.key === 'Escape') setRenamingSuperGroupId(null);
+                                }}
+                                aria-label={`Nama baru supergroup ${superGroup.name}`}
+                                className="flex-1 min-w-[110px] min-h-[40px] bg-[var(--app-surface-muted)] border border-[var(--app-accent)] rounded-xl px-2.5 text-xs text-[var(--app-text)] focus:outline-none font-bold"
+                                autoFocus
+                              />
+                              <button
+                                type="button"
+                                disabled={!superGroupNameDraft.trim() || isStrictModeBLocked}
+                                onClick={() => handleRenamePresetSuperGroup(superGroup.id, superGroupNameDraft)}
+                                className="btn-press min-h-[40px] px-2.5 rounded-xl bg-[var(--app-accent)] text-[var(--app-accent-ink)] text-xs font-bold disabled:opacity-40"
+                                title="Simpan nama supergroup"
+                              >
+                                <Check className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setRenamingSuperGroupId(null)}
+                                className="btn-press min-h-[40px] px-2.5 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-[var(--app-text-secondary)] text-xs"
+                                title="Batal ubah nama supergroup"
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex items-center gap-1.5">
+                              <span className="min-w-0 flex-1 text-xs font-bold text-[var(--app-text)] truncate">{superGroup.name}</span>
+                              <button
+                                type="button"
+                                disabled={isStrictModeBLocked}
+                                onClick={() => {
+                                  setRenamingSuperGroupId(superGroup.id);
+                                  setSuperGroupNameDraft(superGroup.name);
+                                }}
+                                className="btn-press min-h-[44px] min-w-[44px] rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-[var(--app-text-secondary)] hover:text-[var(--app-accent-text)] flex items-center justify-center disabled:opacity-40"
+                                title="Ganti nama supergroup"
+                              >
+                                <Edit2 className="w-3.5 h-3.5" />
+                              </button>
+                              <button type="button" disabled={isStrictModeBLocked} onClick={() => handleSetSuperGroupVisibility(superGroup.id, !superGroup.visible)} className="btn-press min-h-[44px] min-w-[44px] rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-[var(--app-text-secondary)] flex items-center justify-center disabled:opacity-40" title={superGroup.visible ? 'Sembunyikan supergroup' : 'Tampilkan supergroup'}>
+                                {superGroup.visible ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
+                              </button>
+                              <button type="button" disabled={isStrictModeBLocked} onClick={() => handleSetSuperGroupLocked(superGroup.id, !superGroup.locked)} className={`btn-press min-h-[44px] min-w-[44px] rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] flex items-center justify-center disabled:opacity-40 ${superGroup.locked ? 'text-[var(--app-warn)]' : 'text-[var(--app-text-secondary)]'}`} title={superGroup.locked ? 'Buka kunci supergroup' : 'Kunci supergroup'}>
+                                {superGroup.locked ? <Lock className="w-4 h-4" /> : <Unlock className="w-4 h-4" />}
+                              </button>
+                              <button type="button" disabled={isStrictModeBLocked} onClick={() => handleUngroupPresetSuperGroup(superGroup.id)} className="btn-press min-h-[44px] min-w-[44px] rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-[var(--app-text-muted)] hover:text-[var(--app-error)] flex items-center justify-center disabled:opacity-40" title="Lepas supergroup">
+                                <X className="w-4 h-4" />
+                              </button>
+                            </div>
+                          )}
                           <div className="text-[11px] text-[var(--app-text-secondary)] tabular-metrics">
                             {childGroups.length > 0
                               ? childGroups.map((group) => `${group.name} (${group.elementIds.length})`).join(' · ')
@@ -8595,35 +8672,82 @@ export const StudioView: React.FC<StudioViewProps> = ({
                     {activeGroups.map((group) => {
                       const childElements = group.elementIds.map((id) => elements.find((element) => element.id === id)).filter((element): element is StudioElement => Boolean(element));
                       const isSelectedForSuperGroup = selectedLayerGroupIds.includes(group.id);
+                      const isRenamingGroup = renamingGroupId === group.id;
                       return (
                         <div key={group.id} className="rounded-xl border border-[var(--app-border)] bg-[var(--app-surface-muted)]/60 overflow-hidden">
-                          <div className="p-2 flex items-center gap-1.5">
-                            <input
-                              type="checkbox"
-                              checked={isSelectedForSuperGroup}
-                              onChange={() => toggleLayerGroupSelection(group.id)}
-                              aria-label={`Pilih ${group.name} untuk supergroup`}
-                              className="w-4 h-4 accent-[var(--app-accent)] shrink-0 ml-1"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => { setSelectedGroupId(group.id); setSelectedId(null); }}
-                              className={`min-w-0 min-h-[44px] flex-1 text-left rounded-lg px-2 py-1 transition-colors ${selectedGroupId === group.id ? 'bg-[var(--app-accent-soft)] ring-1 ring-[var(--app-accent-border)]' : 'hover:bg-[var(--app-surface)]'}`}
-                              title="Pilih grup di canvas untuk memindahkan atau mengubah ukurannya"
-                            >
-                              <span className={`block text-xs font-bold truncate ${selectedGroupId === group.id ? 'text-[var(--app-accent-text)]' : 'text-[var(--app-text)]'}`}>{group.name}</span>
-                              <span className="block text-[10px] text-[var(--app-text-secondary)] tabular-metrics">{childElements.length} elemen · {group.elementIds.length} referensi</span>
-                            </button>
-                            <button type="button" disabled={isStrictModeBLocked} onClick={() => handleSetGroupVisibility(group.id, !group.visible)} className="btn-press min-h-[44px] min-w-[44px] rounded-xl bg-[var(--app-surface)] border border-[var(--app-border)] text-[var(--app-text-secondary)] flex items-center justify-center disabled:opacity-40" title={group.visible ? 'Sembunyikan grup' : 'Tampilkan grup'}>
-                              {group.visible ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
-                            </button>
-                            <button type="button" disabled={isStrictModeBLocked} onClick={() => handleSetGroupLocked(group.id, !group.locked)} className={`btn-press min-h-[44px] min-w-[44px] rounded-xl bg-[var(--app-surface)] border border-[var(--app-border)] flex items-center justify-center disabled:opacity-40 ${group.locked ? 'text-[var(--app-warn)]' : 'text-[var(--app-text-secondary)]'}`} title={group.locked ? 'Buka kunci grup' : 'Kunci grup'}>
-                              {group.locked ? <Lock className="w-4 h-4" /> : <Unlock className="w-4 h-4" />}
-                            </button>
-                            <button type="button" disabled={isStrictModeBLocked} onClick={() => handleUngroupPresetGroup(group.id)} className="btn-press min-h-[44px] min-w-[44px] rounded-xl bg-[var(--app-surface)] border border-[var(--app-border)] text-[var(--app-text-muted)] hover:text-[var(--app-error)] flex items-center justify-center disabled:opacity-40" title="Ungroup, elemen tetap ada">
-                              <X className="w-4 h-4" />
-                            </button>
-                          </div>
+                          {isRenamingGroup ? (
+                            <div className="p-2 flex flex-wrap items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={groupNameDraft}
+                                onChange={(e) => setGroupNameDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') handleRenamePresetGroup(group.id, groupNameDraft);
+                                  if (e.key === 'Escape') setRenamingGroupId(null);
+                                }}
+                                aria-label={`Nama baru grup ${group.name}`}
+                                className="flex-1 min-w-[110px] min-h-[40px] bg-[var(--app-surface)] border border-[var(--app-accent)] rounded-xl px-2.5 text-xs text-[var(--app-text)] focus:outline-none font-bold"
+                                autoFocus
+                              />
+                              <button
+                                type="button"
+                                disabled={!groupNameDraft.trim() || isStrictModeBLocked}
+                                onClick={() => handleRenamePresetGroup(group.id, groupNameDraft)}
+                                className="btn-press min-h-[40px] px-2.5 rounded-xl bg-[var(--app-accent)] text-[var(--app-accent-ink)] text-xs font-bold disabled:opacity-40"
+                                title="Simpan nama grup"
+                              >
+                                <Check className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setRenamingGroupId(null)}
+                                className="btn-press min-h-[40px] px-2.5 rounded-xl bg-[var(--app-surface)] border border-[var(--app-border)] text-[var(--app-text-secondary)] text-xs"
+                                title="Batal ubah nama grup"
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="p-2 flex items-center gap-1.5">
+                              <input
+                                type="checkbox"
+                                checked={isSelectedForSuperGroup}
+                                onChange={() => toggleLayerGroupSelection(group.id)}
+                                aria-label={`Pilih ${group.name} untuk supergroup`}
+                                className="w-4 h-4 accent-[var(--app-accent)] shrink-0 ml-1"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => { setSelectedGroupId(group.id); setSelectedId(null); }}
+                                className={`min-w-0 min-h-[44px] flex-1 text-left rounded-lg px-2 py-1 transition-colors ${selectedGroupId === group.id ? 'bg-[var(--app-accent-soft)] ring-1 ring-[var(--app-accent-border)]' : 'hover:bg-[var(--app-surface)]'}`}
+                                title="Pilih grup di canvas untuk memindahkan atau mengubah ukurannya"
+                              >
+                                <span className={`block text-xs font-bold truncate ${selectedGroupId === group.id ? 'text-[var(--app-accent-text)]' : 'text-[var(--app-text)]'}`}>{group.name}</span>
+                                <span className="block text-[10px] text-[var(--app-text-secondary)] tabular-metrics">{childElements.length} elemen · {group.elementIds.length} referensi</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isStrictModeBLocked}
+                                onClick={() => {
+                                  setRenamingGroupId(group.id);
+                                  setGroupNameDraft(group.name);
+                                }}
+                                className="btn-press min-h-[44px] min-w-[44px] rounded-xl bg-[var(--app-surface)] border border-[var(--app-border)] text-[var(--app-text-secondary)] hover:text-[var(--app-accent-text)] flex items-center justify-center disabled:opacity-40"
+                                title="Ganti nama grup"
+                              >
+                                <Edit2 className="w-3.5 h-3.5" />
+                              </button>
+                              <button type="button" disabled={isStrictModeBLocked} onClick={() => handleSetGroupVisibility(group.id, !group.visible)} className="btn-press min-h-[44px] min-w-[44px] rounded-xl bg-[var(--app-surface)] border border-[var(--app-border)] text-[var(--app-text-secondary)] flex items-center justify-center disabled:opacity-40" title={group.visible ? 'Sembunyikan grup' : 'Tampilkan grup'}>
+                                {group.visible ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
+                              </button>
+                              <button type="button" disabled={isStrictModeBLocked} onClick={() => handleSetGroupLocked(group.id, !group.locked)} className={`btn-press min-h-[44px] min-w-[44px] rounded-xl bg-[var(--app-surface)] border border-[var(--app-border)] flex items-center justify-center disabled:opacity-40 ${group.locked ? 'text-[var(--app-warn)]' : 'text-[var(--app-text-secondary)]'}`} title={group.locked ? 'Buka kunci grup' : 'Kunci grup'}>
+                                {group.locked ? <Lock className="w-4 h-4" /> : <Unlock className="w-4 h-4" />}
+                              </button>
+                              <button type="button" disabled={isStrictModeBLocked} onClick={() => handleUngroupPresetGroup(group.id)} className="btn-press min-h-[44px] min-w-[44px] rounded-xl bg-[var(--app-surface)] border border-[var(--app-border)] text-[var(--app-text-muted)] hover:text-[var(--app-error)] flex items-center justify-center disabled:opacity-40" title="Ungroup, elemen tetap ada">
+                                <X className="w-4 h-4" />
+                              </button>
+                            </div>
+                          )}
                           <div className="border-t border-[var(--app-border)] px-2.5 py-1 divide-y divide-[var(--app-border)]">
                             {childElements.map((elem) => (
                               <div key={elem.id} className="flex items-center gap-2 py-1">

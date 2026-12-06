@@ -23,6 +23,7 @@ import {
   Heart,
   UserPlus,
   ListMusic,
+  SkipBack,
   SkipForward,
   Disc3,
 } from 'lucide-react';
@@ -53,6 +54,7 @@ export interface FloatingHudPanelProps {
   nowPlaying: SongRequest | null;
   isPlayingMusic: boolean;
   onTogglePlayMusic: () => void;
+  onPrevTrack?: () => void;
   onNextTrack?: () => void;
   musicMuted?: boolean;
   onToggleMusicMute?: () => void;
@@ -107,6 +109,7 @@ export const FloatingHudPanel: React.FC<FloatingHudPanelProps> = ({
   nowPlaying,
   isPlayingMusic,
   onTogglePlayMusic,
+  onPrevTrack,
   onNextTrack,
   musicMuted = false,
   onToggleMusicMute,
@@ -322,7 +325,18 @@ export const FloatingHudPanel: React.FC<FloatingHudPanelProps> = ({
               </p>
             )}
 
-            <div className="grid grid-cols-3 gap-1.5">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+              <button
+                type="button"
+                onClick={() => onPrevTrack?.()}
+                disabled={!onPrevTrack}
+                className="min-h-[38px] px-2 rounded-xl bg-[var(--app-surface-muted)] hover:bg-[var(--app-surface-hover)] disabled:opacity-50 border border-[var(--app-border)] text-[var(--app-text)] text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors"
+                aria-label="Lagu sebelumnya"
+              >
+                <SkipBack className="w-3.5 h-3.5" />
+                <span>Prev</span>
+              </button>
+
               <button
                 type="button"
                 onClick={onTogglePlayMusic}

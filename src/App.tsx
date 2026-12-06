@@ -74,6 +74,12 @@ import {
   handleTikTokAuthCallbackUrl,
   startTikTokOAuthLogin,
 } from './services/tiktokAuthService';
+import {
+  clearExpectedSpotifyOAuthState,
+  getExpectedSpotifyOAuthState,
+  parseSpotifyOAuthCallbackUrl,
+} from './services/spotifyService';
+import { appendAlertHistory } from './services/alertHistory';
 import { Header } from './components/Header';
 import { BottomNav } from './components/BottomNav';
 import { AlertBannerOverlay } from './components/AlertBannerOverlay';
@@ -103,6 +109,7 @@ import {
   onHudPanelChanged,
   onHudResync,
   pushHudState,
+  showFloatingHud,
   syncHudCustomSoundsNative,
   syncSongRequestStateNative,
   updateFloatingHud,
@@ -369,16 +376,23 @@ export default function App() {
   const lastPersistedSrHistoryJsonRef = useRef<string>('');
   const [unifiedQueue, setUnifiedQueue] = useState<UnifiedQueueItem[]>([]);
   const [localTracksMeta, setLocalTracksMeta] = useState<LocalAudioTrackMeta[]>([]);
+  const localTracksMetaRef = useRef<LocalAudioTrackMeta[]>([]);
+  localTracksMetaRef.current = localTracksMeta;
   const [localFilesMap, setLocalFilesMap] = useState<Map<string, File>>(new Map());
   const localFilesMapRef = useRef<Map<string, File>>(new Map());
   localFilesMapRef.current = localFilesMap;
+  const handleNextTrackRef = useRef<() => Promise<void>>(async () => {});
 
   // Alerts & Scenes Backwards-Compatibility State
   const [scenes, setScenes] = useState<Scene[]>(DEFAULT_SCENES);
   const [activeSceneId, setActiveSceneId] = useState<string>(DEFAULT_SCENES[0].id);
   const [alertSettings, setAlertSettings] = useState<AlertSettings>(DEFAULT_ALERT_SETTINGS);
   const [alertHistory, setAlertHistory] = useState<AlertEvent[]>([]);
+  const alertHistoryRef = useRef<AlertEvent[]>([]);
+  alertHistoryRef.current = alertHistory;
   const [activeFloatingAlert, setActiveFloatingAlert] = useState<AlertEvent | null>(null);
+  const [deckMicMuted, setDeckMicMuted] = useState(false);
+  const [streamDurationSec, setStreamDurationSec] = useState(0);
 
   // Load from IndexedDB on startup
   useEffect(() => {
@@ -484,11 +498,37 @@ export default function App() {
         ttsService.updateConfig(savedTTSConfig);
         setUnifiedQueue(savedQueue);
         setLocalTracksMeta(savedLocalMeta);
+        localTracksMetaRef.current = savedLocalMeta;
+
+        const hydratedLocalFiles = new Map<string, File>();
+        await Promise.all(
+          savedLocalMeta.map(async (meta) => {
+            try {
+              const blob = await StorageService.getLocalAudioBlob(meta.id);
+              if (!blob) return;
+              const restoredFile = new File(
+                [blob],
+                meta.filename || `${meta.title || meta.id}.mp3`,
+                {
+                  type: meta.mimeType || blob.type || 'audio/mpeg',
+                  lastModified: meta.addedAt || Date.now(),
+                },
+              );
+              hydratedLocalFiles.set(meta.id, restoredFile);
+            } catch {
+              // Ignore per-track IDB read errors safely
+            }
+          }),
+        );
+        localFilesMapRef.current = hydratedLocalFiles;
+        setLocalFilesMap(hydratedLocalFiles);
+
         setSongRequests(savedRequests);
         setScenes(savedScenes);
         setActiveSceneId(savedActiveSceneId);
         setAlertSettings(savedAlertSettings);
         setAlertHistory(savedAlertHistory);
+        alertHistoryRef.current = savedAlertHistory;
 
         // Apply audio volumes (canonical 0.0-1.0)
         const initialVolumeUnit = normalizeUnitVolume(savedSettings.audioVolume, 0.85);
@@ -720,13 +760,13 @@ export default function App() {
       setAudioEngineState(state);
     });
     audioEngine.setOnEnded(() => {
-      void handleNextTrack();
+      void handleNextTrackRef.current();
     });
     return () => {
       unsub();
       audioEngine.setOnEnded(null);
     };
-  }, [unifiedQueue, srState.currentTrack, srState.queue]);
+  }, []);
 
   // Synchronize live Song Request & Lyrics widget state into native Mode B overlay compositor
   const [modeBLyricsLookup, setModeBLyricsLookup] = useState<{
@@ -938,6 +978,10 @@ export default function App() {
         timestamp: streamEvent.timestamp,
         formattedTime: new Date(streamEvent.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       };
+      const nextHistory = appendAlertHistory(alertHistoryRef.current, alert);
+      alertHistoryRef.current = nextHistory;
+      setAlertHistory(nextHistory);
+      void StorageService.saveAlertHistory(nextHistory).catch(() => {});
       setActiveFloatingAlert(alert);
     });
 
@@ -1897,10 +1941,48 @@ export default function App() {
     setTiktokAccount(failedAccount);
   }, []);
 
+  const processSpotifyOAuthCallback = useCallback(async (callbackUrl: string) => {
+    const expectedState = getExpectedSpotifyOAuthState();
+    const result = parseSpotifyOAuthCallbackUrl(callbackUrl, expectedState);
+    clearExpectedSpotifyOAuthState();
+
+    if (!result.success) {
+      showInAppNotice({
+        tone: 'warn',
+        title: 'Otorisasi Spotify Gagal',
+        message: result.message,
+      });
+      return;
+    }
+
+    const updatedSettings: AppSettings = {
+      ...settingsRef.current,
+      spotifyAccessToken: result.accessToken,
+      spotifyTokenExpiry: result.expiresAtMs,
+    };
+    settingsRef.current = updatedSettings;
+    setSettings(updatedSettings);
+    await StorageService.saveSettings(updatedSettings);
+    showInAppNotice({
+      tone: 'success',
+      title: 'Spotify Terhubung',
+      message: 'Token otorisasi Spotify berhasil disimpan.',
+    });
+  }, []);
+
   useEffect(() => {
     let disposed = false;
+    const isSpotifyCallbackUrl = (url: string) =>
+      url.includes('access_token=') ||
+      url.includes('state=sp_') ||
+      (url.includes('/auth/callback') && url.includes('#'));
+
     const urlListenerPromise = CapApp.addListener('appUrlOpen', ({ url }) => {
       if (disposed || !url) return;
+      if (isSpotifyCallbackUrl(url)) {
+        void processSpotifyOAuthCallback(url);
+        return;
+      }
       if (url.includes('state=') && (url.includes('code=') || url.includes('error='))) {
         void processTikTokOAuthCallback(url);
       }
@@ -1914,18 +1996,44 @@ export default function App() {
         event.origin.startsWith('http://localhost');
       if (!isAllowedOrigin) return;
       const payload = event.data as { type?: string; url?: string } | null;
-      if (payload?.type === 'TIKTOK_OAUTH_CALLBACK' && typeof payload.url === 'string') {
+      if (payload?.type === 'SPOTIFY_OAUTH_CALLBACK' && typeof payload.url === 'string') {
+        void processSpotifyOAuthCallback(payload.url);
+      } else if (payload?.type === 'TIKTOK_OAUTH_CALLBACK' && typeof payload.url === 'string') {
         void processTikTokOAuthCallback(payload.url);
       }
     };
     window.addEventListener('message', handleWindowMessage);
+
+    if (typeof window !== 'undefined') {
+      const currentHref = window.location.href;
+      if (isSpotifyCallbackUrl(currentHref)) {
+        void processSpotifyOAuthCallback(currentHref).finally(() => {
+          try {
+            window.history.replaceState(null, '', '/');
+          } catch {
+            // ignore history API errors
+          }
+        });
+      } else if (
+        window.location.search.includes('state=') &&
+        (window.location.search.includes('code=') || window.location.search.includes('error='))
+      ) {
+        void processTikTokOAuthCallback(currentHref).finally(() => {
+          try {
+            window.history.replaceState(null, '', '/');
+          } catch {
+            // ignore history API errors
+          }
+        });
+      }
+    }
 
     return () => {
       disposed = true;
       void urlListenerPromise.then((handle) => handle.remove()).catch(() => {});
       window.removeEventListener('message', handleWindowMessage);
     };
-  }, [processTikTokOAuthCallback]);
+  }, [processSpotifyOAuthCallback, processTikTokOAuthCallback]);
 
   const handleLoginTikTok = async () => {
     setTiktokAccount((prev) => ({
@@ -2174,6 +2282,33 @@ export default function App() {
     ? srState.isPlaying
     : audioEngineState.isPlaying;
 
+  const resolveLocalAudioFile = useCallback(async (trackId: string): Promise<File | null> => {
+    if (!trackId) return null;
+    const cached = localFilesMapRef.current.get(trackId);
+    if (cached) return cached;
+
+    try {
+      const blob = await StorageService.getLocalAudioBlob(trackId);
+      if (!blob) return null;
+      const meta = localTracksMetaRef.current.find((item) => item.id === trackId);
+      const restored = new File(
+        [blob],
+        meta?.filename || `${meta?.title || trackId}.mp3`,
+        {
+          type: meta?.mimeType || blob.type || 'audio/mpeg',
+          lastModified: meta?.addedAt || Date.now(),
+        },
+      );
+      const nextMap = new Map(localFilesMapRef.current);
+      nextMap.set(trackId, restored);
+      localFilesMapRef.current = nextMap;
+      setLocalFilesMap(nextMap);
+      return restored;
+    } catch {
+      return null;
+    }
+  }, []);
+
   // Music Player Controls (Mode A SongRequestEngine + HTML5 LocalAudioEngine)
   const handleTogglePlayMusic = () => {
     if (srState.currentTrack || srState.queue.length > 0) {
@@ -2192,10 +2327,12 @@ export default function App() {
     } else {
       const activeSong = unifiedQueue.find((s) => s.status === 'playing') || unifiedQueue[0];
       if (activeSong?.localFileKey) {
-        const file = localFilesMap.get(activeSong.localFileKey);
-        if (file) {
-          void audioEngine.loadAndPlayFile(activeSong.id, activeSong.title, activeSong.artist, file);
-        }
+        const localKey = activeSong.localFileKey;
+        void resolveLocalAudioFile(localKey).then((file) => {
+          if (file) {
+            void audioEngine.loadAndPlayFile(activeSong.id, activeSong.title, activeSong.artist, file);
+          }
+        });
       } else if (activeSong?.externalUrl && activeSong.source === 'local') {
         void audioEngine.loadAndPlayUrl(activeSong.id, activeSong.title, activeSong.artist, activeSong.externalUrl);
       }
@@ -2230,9 +2367,11 @@ export default function App() {
         requestedAt: nextItem.addedAt,
       };
       setNowPlayingSong(legacyItem);
-      if (nextItem.localFileKey && localFilesMap.has(nextItem.localFileKey)) {
-        const file = localFilesMap.get(nextItem.localFileKey)!;
-        await audioEngine.loadAndPlayFile(nextItem.id, nextItem.title, nextItem.artist, file);
+      if (nextItem.localFileKey) {
+        const file = await resolveLocalAudioFile(nextItem.localFileKey);
+        if (file) {
+          await audioEngine.loadAndPlayFile(nextItem.id, nextItem.title, nextItem.artist, file);
+        }
       } else if (nextItem.externalUrl && nextItem.source === 'local') {
         await audioEngine.loadAndPlayUrl(nextItem.id, nextItem.title, nextItem.artist, nextItem.externalUrl);
       }
@@ -2241,6 +2380,7 @@ export default function App() {
       setNowPlayingSong(null);
     }
   };
+  handleNextTrackRef.current = handleNextTrack;
 
   const handlePrevTrack = async () => {
     if (srState.currentTrack) {
@@ -2270,9 +2410,11 @@ export default function App() {
         requestedAt: prevItem.addedAt,
       };
       setNowPlayingSong(legacyItem);
-      if (prevItem.localFileKey && localFilesMap.has(prevItem.localFileKey)) {
-        const file = localFilesMap.get(prevItem.localFileKey)!;
-        await audioEngine.loadAndPlayFile(prevItem.id, prevItem.title, prevItem.artist, file);
+      if (prevItem.localFileKey) {
+        const file = await resolveLocalAudioFile(prevItem.localFileKey);
+        if (file) {
+          await audioEngine.loadAndPlayFile(prevItem.id, prevItem.title, prevItem.artist, file);
+        }
       } else if (prevItem.externalUrl && prevItem.source === 'local') {
         await audioEngine.loadAndPlayUrl(prevItem.id, prevItem.title, prevItem.artist, prevItem.externalUrl);
       }
@@ -2389,26 +2531,66 @@ export default function App() {
   };
 
   const handleLoadPresetPack = async (packName: string) => {
-    let newTracks: SongRequest[] = [];
-    if (packName === 'synthwave') {
-      newTracks = [
-        { id: `req_${Date.now()}_1`, title: 'Cyber City Run', artist: 'Outrun 84', duration: 198, requesterName: 'NeonKnight', platform: 'Twitch', status: 'queued', requestedAt: Date.now(), source: 'viewer_request' },
-        { id: `req_${Date.now()}_2`, title: 'Laser Grid Odyssey', artist: 'Megadrive Dreams', duration: 210, requesterName: 'SynthAddict', platform: 'TikTok', status: 'queued', requestedAt: Date.now(), source: 'viewer_request' },
-      ];
-    } else {
-      newTracks = [
-        { id: `req_${Date.now()}_1`, title: 'Tokyo Rain Walk', artist: 'Tea Garden', duration: 154, requesterName: 'CoffeeLover', platform: 'YouTube', status: 'queued', requestedAt: Date.now(), source: 'youtube', externalUrl: 'https://youtube.com' },
-      ];
-    }
+    const queryMap: Record<string, string> = {
+      synthwave: 'synthwave',
+      lofi: 'lofi chill',
+      gaming: 'electronic',
+    };
+    const query = queryMap[packName] || packName || 'instrumental';
+    const labelMap: Record<string, string> = {
+      synthwave: 'Synthwave',
+      lofi: 'Lo-Fi',
+      gaming: 'Esports / Gaming',
+    };
+    const packLabel = labelMap[packName] || packName;
 
-    const merged = [...songRequests, ...newTracks];
-    setSongRequests(merged);
-    await StorageService.saveSongRequests(merged);
+    try {
+      const res = await songRequestEngine.searchCatalogTracks(query, 'Streamer');
+      const playableTracks = res.items.filter((item) => item.playable);
+      if (playableTracks.length === 0) {
+        showInAppNotice({
+          tone: 'warn',
+          title: `Paket ${packLabel} Tidak Tersedia`,
+          message:
+            res.error ||
+            'Tidak ditemukan trek CC berizin yang dapat diputar untuk paket ini. Periksa koneksi internet atau coba lagi.',
+        });
+        return;
+      }
+
+      let addedCount = 0;
+      for (const candidate of playableTracks.slice(0, 2)) {
+        const ok = await songRequestEngine.enqueueAndPlayItem(candidate);
+        if (ok) addedCount += 1;
+      }
+
+      if (addedCount > 0) {
+        showInAppNotice({
+          tone: 'success',
+          title: `Paket ${packLabel} Dimuat`,
+          message: `${addedCount} trek berizin dari katalog aktif ditambahkan ke pemutar.`,
+        });
+      } else {
+        showInAppNotice({
+          tone: 'warn',
+          title: `Paket ${packLabel} Gagal Dimuat`,
+          message:
+            songRequestEngine.getState().lastError ||
+            'Antrean penuh atau trek tidak dapat diputar saat ini.',
+        });
+      }
+    } catch (err) {
+      showInAppNotice({
+        tone: 'error',
+        title: `Paket ${packLabel} Gagal`,
+        message: err instanceof Error ? err.message : 'Gagal memuat paket musik dari katalog.',
+      });
+    }
   };
 
   const handleAddLocalFiles = async (files: File[]) => {
     const newMetaList: LocalAudioTrackMeta[] = [];
-    const newFilesMap = new Map(localFilesMap);
+    const newFilesMap = new Map(localFilesMapRef.current);
 
     for (const file of files) {
       const trackId = `track_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
@@ -2443,23 +2625,32 @@ export default function App() {
         addedAt: Date.now(),
       };
 
+      await StorageService.saveLocalAudioBlob(trackId, file);
       newMetaList.push(meta);
       newFilesMap.set(trackId, file);
     }
 
-    const mergedMeta = [...localTracksMeta, ...newMetaList];
+    const mergedMeta = [...localTracksMetaRef.current, ...newMetaList];
+    localTracksMetaRef.current = mergedMeta;
     setLocalTracksMeta(mergedMeta);
+    localFilesMapRef.current = newFilesMap;
     setLocalFilesMap(newFilesMap);
     await StorageService.saveLocalTracksMeta(mergedMeta);
   };
 
   const handleRemoveLocalTrack = async (id: string) => {
-    const updated = localTracksMeta.filter((t) => t.id !== id);
+    if (audioEngine.getState().currentTrackId === id) {
+      audioEngine.pause();
+    }
+    const updated = localTracksMetaRef.current.filter((t) => t.id !== id);
+    localTracksMetaRef.current = updated;
     setLocalTracksMeta(updated);
-    const updatedMap = new Map(localFilesMap);
+    const updatedMap = new Map(localFilesMapRef.current);
     updatedMap.delete(id);
+    localFilesMapRef.current = updatedMap;
     setLocalFilesMap(updatedMap);
     await StorageService.saveLocalTracksMeta(updated);
+    await StorageService.deleteLocalAudioBlob(id);
   };
 
   const handleUpdateUnifiedQueue = async (nextQueue: UnifiedQueueItem[]) => {
@@ -2489,8 +2680,13 @@ export default function App() {
     await StorageService.saveUnifiedQueue(manualQueue);
   };
 
-  const handleUpdateSpotifyToken = async (token: string) => {
-    const updated = { ...settings, spotifyAccessToken: token };
+  const handleUpdateSpotifyToken = async (token: string, expiryMs?: number) => {
+    const updated: AppSettings = {
+      ...settingsRef.current,
+      spotifyAccessToken: token,
+      spotifyTokenExpiry: token ? expiryMs : undefined,
+    };
+    settingsRef.current = updated;
     setSettings(updated);
     await StorageService.saveSettings(updated);
   };
@@ -3096,7 +3292,13 @@ export default function App() {
         setIntegrations(DEFAULT_INTEGRATIONS);
         setTTSConfig(DEFAULT_TTS_CONFIG);
         setUnifiedQueue([]);
+        localTracksMetaRef.current = [];
         setLocalTracksMeta([]);
+        const clearedLocalMap = new Map<string, File>();
+        localFilesMapRef.current = clearedLocalMap;
+        setLocalFilesMap(clearedLocalMap);
+        alertHistoryRef.current = [];
+        setAlertHistory([]);
         showInAppNotice({
           tone: 'success',
           title: 'Pengaturan Direset',
@@ -3159,6 +3361,87 @@ export default function App() {
       tone: 'warn',
       title: 'Soundboard Tidak Ditemukan',
       message: `ID efek suara "${normalized || '-'}" tidak terdaftar di Soundboard.`,
+    });
+  };
+
+  const isLiveForDeck = isModeBOperatingMode(settings.operatingMode)
+    ? modeBStatus.isStreaming
+    : companionRunning;
+
+  useEffect(() => {
+    if (!isLiveForDeck) {
+      setStreamDurationSec(0);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setStreamDurationSec((prev) => prev + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isLiveForDeck]);
+
+  const handleDeckToggleLive = async () => {
+    if (isModeBOperatingMode(settingsRef.current.operatingMode)) {
+      if (modeBStatusRef.current.isStreaming) {
+        await handleStopModeBStream();
+      } else {
+        await handleStartModeBStream();
+      }
+      return;
+    }
+    await handleToggleCompanion();
+  };
+
+  const handleDeckToggleMicMute = () => {
+    const nextMuted = !deckMicMuted;
+    setDeckMicMuted(nextMuted);
+    if (isModeBOperatingMode(settingsRef.current.operatingMode) && modeBStatusRef.current.isStreaming) {
+      showInAppNotice({
+        tone: 'warn',
+        title: nextMuted ? 'Status Mic Deck: Mute' : 'Status Mic Deck: Aktif',
+        message: 'Sumber audio encoder RTMP Mode B ditetapkan saat mulai siaran; status Deck dicatat secara lokal.',
+      });
+    }
+  };
+
+  const handleDeckToggleOverlayHud = async () => {
+    if (isNativeAndroidPlatform) {
+      if (isHudVisible) {
+        await hideFloatingHud().catch(() => {});
+        setIsHudVisible(false);
+      } else {
+        const res = await showFloatingHud(resolveFloatingHudOptionsFromSettings(settingsRef.current));
+        if (res?.isVisible) {
+          setIsHudVisible(true);
+        } else {
+          showInAppNotice({
+            tone: 'warn',
+            title: 'Floating HUD Gagal Dibuka',
+            message: res?.message || 'Pastikan izin Overlay Android telah diberikan.',
+          });
+        }
+      }
+      return;
+    }
+    setIsHudPanelOpen((prev) => !prev);
+  };
+
+  const handleDeckEmergencyBlank = async () => {
+    if (
+      isModeBOperatingMode(settingsRef.current.operatingMode) &&
+      isModeBSessionActive(modeBStatusRef.current)
+    ) {
+      await handleToggleModeBHostWait();
+      return;
+    }
+    const blankPreset = presetsRef.current.find((p) => p.id === 'preset_blank');
+    if (blankPreset) {
+      await handleSelectPreset(blankPreset.id);
+      return;
+    }
+    showInAppNotice({
+      tone: 'warn',
+      title: 'Blackout Darurat',
+      message: 'Gunakan Layar Tunggu Host saat siaran Mode B aktif atau siapkan preset Kanvas Polos.',
     });
   };
 
@@ -3350,7 +3633,9 @@ export default function App() {
           handlers.musicVolume(Number(value) || 0);
           return;
         case 'mic.mute':
-          // Dieksekusi langsung oleh FloatingCompanionPlugin + NativeMicMonitor di sisi native.
+          setDeckMicMuted((prev) =>
+            typeof value === 'number' ? value > 0 : !prev
+          );
           return;
         default:
           return;
@@ -4148,6 +4433,7 @@ export default function App() {
               localFilesMap={localFilesMap}
               onAddLocalFiles={handleAddLocalFiles}
               onRemoveLocalTrack={handleRemoveLocalTrack}
+              onResolveLocalFile={resolveLocalAudioFile}
               settings={settings}
               onNavigateToSettings={() => handleNavigate('settings')}
               onUpdateSpotifyToken={handleUpdateSpotifyToken}
@@ -4213,14 +4499,22 @@ export default function App() {
               operatingMode={settings.operatingMode}
               onSelectPreset={handleSelectPreset}
               onSelectMode={handleSelectMode}
+              onToggleLive={handleDeckToggleLive}
+              onToggleMicMute={handleDeckToggleMicMute}
+              onToggleAudioMute={handleHudToggleMusicMute}
+              onToggleOverlayHud={handleDeckToggleOverlayHud}
+              onTriggerEmergencyBlank={handleDeckEmergencyBlank}
               onTriggerEvent={handleSimulateEventFromDeck}
               onPlaySound={handlePlaySoundFromDeck}
               onToggleMusic={handleTogglePlayMusic}
               onSkipMusic={handleNextTrack}
               onPrevMusic={handlePrevTrack}
-              isStreaming={modeBStatus.isStreaming}
+              isStreaming={isLiveForDeck}
+              streamDurationSec={streamDurationSec}
               liveBitrateKbps={modeBStatus.bitrateKbps || undefined}
               viewerCount={tiktokStatus.viewerCount}
+              micMuted={deckMicMuted}
+              overlayActive={isNativeAndroidPlatform ? isHudVisible : isHudPanelOpen}
               musicMuted={musicMuted || srState.muted}
               musicNowPlaying={
                 effectiveNowPlayingSong
@@ -4255,6 +4549,9 @@ export default function App() {
         nowPlaying={effectiveNowPlayingSong}
         isPlayingMusic={effectiveIsPlayingMusic}
         onTogglePlayMusic={handleTogglePlayMusic}
+        onPrevTrack={() => {
+          void handlePrevTrack();
+        }}
         onNextTrack={() => {
           void handleNextTrack();
         }}

@@ -27,7 +27,6 @@ import { isNativeAndroid } from '../services/nativeCompanionBridge';
 import {
   Check,
   Settings,
-  X,
   Lock,
   Search,
   Zap,
@@ -505,8 +504,6 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
   const [activeTab, setActiveTab] = useState<'all' | 'companion' | 'streaming' | 'donation'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [isTikTokSettingsOpen, setIsTikTokSettingsOpen] = useState(false);
-  const [editingProvider, setEditingProvider] = useState<IntegrationProvider | null>(null);
-  const [inputValues, setInputValues] = useState<Record<string, string>>({});
   const [eulerApiKeyDraft, setEulerApiKeyDraft] = useState('');
   const [eulerJwtKeyDraft, setEulerJwtKeyDraft] = useState('');
   const [eulerAuthMode, setEulerAuthMode] = useState<'api_key' | 'jwt'>(() =>
@@ -660,11 +657,6 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
     }
     const item = integrations.find((i) => i.id === providerId);
     showToast(`Integrasi ${item?.name || providerId} belum memiliki konektor runtime nyata.`);
-  };
-
-  const handleSaveConfig = (e: React.FormEvent) => {
-    e.preventDefault();
-    setEditingProvider(null);
   };
 
   const handleSaveConnectionPrefs = async (next: {
@@ -1475,85 +1467,6 @@ export const IntegrationsView: React.FC<IntegrationsViewProps> = ({
             Tidak ada platform yang cocok
           </p>
           <p className="text-xs mt-1">Coba kata kunci atau kategori lain.</p>
-        </div>
-      )}
-
-      {/* Modal: Konfigurasi Provider Non-TikTok */}
-      {editingProvider && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
-        >
-          <div className="bg-[var(--app-surface)] border border-[var(--app-border-strong)] rounded-2xl max-w-md w-full p-5 sm:p-6 shadow-[var(--app-shadow)] space-y-4 anim-pop-in">
-            <div className="flex items-center justify-between pb-3 border-b border-[var(--app-border)]">
-              <div className="flex items-center gap-2.5">
-                <span className="text-xl">{editingProvider.logo}</span>
-                <h3 className="font-display text-base font-bold text-[var(--app-text)]">
-                  Konfigurasi {editingProvider.name}
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setEditingProvider(null)}
-                aria-label="Tutup konfigurasi"
-                className="btn-press min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl text-[var(--app-text-muted)] hover:text-[var(--app-text)] hover:bg-[var(--app-surface-elevated)]"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <form onSubmit={handleSaveConfig} className="space-y-4">
-              <div className="space-y-1.5">
-                <label className="block text-xs font-semibold text-[var(--app-text-secondary)]">
-                  Nama Pengguna / Channel ID
-                </label>
-                <input
-                  type="text"
-                  value={inputValues.username || ''}
-                  onChange={(e) => setInputValues({ ...inputValues, username: e.target.value })}
-                  placeholder="Misal: username_live atau ID Channel"
-                  className="w-full min-h-[44px] bg-[var(--app-surface-muted)] border border-[var(--app-border)] focus:border-[var(--app-accent)] rounded-xl px-3.5 text-xs text-[var(--app-text)] placeholder-[var(--app-text-muted)] focus:outline-none"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="block text-xs font-semibold text-[var(--app-text-secondary)]">
-                  Stream Key / Webhook Secret Token (Opsional)
-                </label>
-                <div className="relative">
-                  <input
-                    type="password"
-                    value={inputValues.key || ''}
-                    onChange={(e) => setInputValues({ ...inputValues, key: e.target.value })}
-                    placeholder="Disimpan lokal di IndexedDB..."
-                    className="w-full min-h-[44px] bg-[var(--app-surface-muted)] border border-[var(--app-border)] focus:border-[var(--app-accent)] rounded-xl pl-3.5 pr-10 text-xs text-[var(--app-text)] placeholder-[var(--app-text-muted)] focus:outline-none"
-                  />
-                  <Lock className="w-4 h-4 text-[var(--app-text-muted)] absolute right-3 top-1/2 -translate-y-1/2" />
-                </div>
-              </div>
-
-              <p className="text-[11px] text-[var(--app-text-muted)] leading-relaxed pt-1">
-                Masukkan kredensial layanan untuk sinkronisasi lokal, atau uji alur event langsung melalui Live Center.
-              </p>
-
-              <div className="pt-2 flex items-center justify-end gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setEditingProvider(null)}
-                  className="btn-press min-h-[44px] px-4 rounded-xl bg-[var(--app-surface-muted)] hover:bg-[var(--app-surface-hover)] border border-[var(--app-border)] text-[var(--app-text-secondary)] text-xs font-semibold"
-                >
-                  Batal
-                </button>
-                <button
-                  type="submit"
-                  className="btn-press min-h-[44px] px-5 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] text-[var(--app-accent-ink)] text-xs font-bold"
-                >
-                  Simpan Kredensial
-                </button>
-              </div>
-            </form>
-          </div>
         </div>
       )}
     </div>

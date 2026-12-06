@@ -409,11 +409,15 @@ async function runTests(): Promise<void> {
     assertEqual(hudOpts.enabledPanels?.join(','), 'chat,music', 'P1-03 enabledPanels respects settings toggles');
   }
 
-  // P1-06: StreamDeck rejects unsupported commands & removes fake host IP / hardware telemetry
+  // P1-06: StreamDeck enforces host capability allowlist & removes fake host IP / hardware telemetry
   {
-    assertEqual(isDeckCommandSupportedOnHost('toggle_live'), false, 'P1-06 toggle_live unsupported on Deck');
-    assertEqual(isDeckCommandSupportedOnHost('emergency_blank'), false, 'P1-06 emergency_blank unsupported');
-    assertEqual(isDeckCommandSupportedOnHost('mute_mic'), false, 'P1-06 mute_mic unsupported');
+    assertEqual(isDeckCommandSupportedOnHost('start_live'), false, 'P1-06 start_live unsupported on Deck');
+    assertEqual(isDeckCommandSupportedOnHost('stop_live'), false, 'P1-06 stop_live unsupported on Deck');
+    assertEqual(isDeckCommandSupportedOnHost('toggle_live'), true, 'Deck toggle_live supported on host');
+    assertEqual(isDeckCommandSupportedOnHost('emergency_blank'), true, 'Deck emergency_blank supported on host');
+    assertEqual(isDeckCommandSupportedOnHost('mute_mic'), true, 'Deck mute_mic supported on host');
+    assertEqual(isDeckCommandSupportedOnHost('mute_audio'), true, 'Deck mute_audio supported on host');
+    assertEqual(isDeckCommandSupportedOnHost('toggle_overlay'), true, 'Deck toggle_overlay supported on host');
     assertEqual(isDeckCommandSupportedOnHost('music_play_pause'), true, 'P1-06 music_play_pause supported');
     assertEqual(isDeckCommandSupportedOnHost('switch_scene'), true, 'P1-06 switch_scene supported');
 

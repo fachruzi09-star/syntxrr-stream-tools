@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OAuth Callback — SYNTXRR STREAM</title>
+    <style>
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #0b0e14;
+        color: #f3f4f6;
+        font-family: system-ui, -apple-system, sans-serif;
+        padding: 24px;
+      }
+      .card {
+        max-width: 380px;
+        width: 100%;
+        padding: 24px;
+        border-radius: 16px;
+        background: #141923;
+        border: 1px solid #263042;
+        text-align: center;
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 16px;
+      }
+      p {
+        margin: 0 0 16px;
+        font-size: 13px;
+        color: #9ca3af;
+        line-height: 1.5;
+      }
+      a {
+        display: inline-block;
+        padding: 10px 16px;
+        border-radius: 10px;
+        background: #38bdf8;
+        color: #082f49;
+        font-size: 13px;
+        font-weight: 700;
+        text-decoration: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>Menyelesaikan Otorisasi...</h1>
+      <p id="status">Mengirim hasil otorisasi kembali ke aplikasi utama.</p>
+      <a id="return-link" href="/">Kembali ke Aplikasi</a>
+    </div>
+    <script>
+      (function () {
+        var href = window.location.href;
+        var hash = window.location.hash || '';
+        var search = window.location.search || '';
+        var statusEl = document.getElementById('status');
+        var returnEl = document.getElementById('return-link');
+
+        var isSpotify =
+          hash.indexOf('access_token=') !== -1 ||
+          (hash.indexOf('error=') !== -1 && hash.indexOf('state=sp_') !== -1) ||
+          search.indexOf('state=sp_') !== -1;
+
+        var isTikTok =
+          search.indexOf('code=') !== -1 ||
+          (search.indexOf('error=') !== -1 && !isSpotify);
+
+        var messageType = isSpotify
+          ? 'SPOTIFY_OAUTH_CALLBACK'
+          : isTikTok
+            ? 'TIKTOK_OAUTH_CALLBACK'
+            : null;
+
+        if (messageType && window.opener && !window.opener.closed) {
+          try {
+            window.opener.postMessage({ type: messageType, url: href }, window.location.origin);
+            if (statusEl) {
+              statusEl.textContent = 'Otorisasi berhasil diteruskan. Jendela ini akan tertutup otomatis.';
+            }
+            window.setTimeout(function () {
+              window.close();
+            }, 250);
+            return;
+          } catch (e) {
+            // Fall through to redirect link
+          }
+        }
+
+        if (messageType) {
+          if (statusEl) {
+            statusEl.textContent = 'Mengembalikan ke aplikasi utama untuk memproses otorisasi...';
+          }
+          var nextTarget = '/' + search + hash;
+          if (returnEl) {
+            returnEl.setAttribute('href', nextTarget);
+          }
+          window.location.replace(nextTarget);
+        } else if (statusEl) {
+          statusEl.textContent = 'Tidak ada parameter OAuth pada halaman ini.';
+        }
+      })();
+    </script>
+  </body>
+</html>
