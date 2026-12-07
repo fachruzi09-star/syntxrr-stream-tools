@@ -1,3 +1,4 @@
+import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import {
   DeckCommandPacket,
   DeckCommandAck,
@@ -8,6 +9,76 @@ import {
   DeckPairingData,
   ConnectedRemoteDevice,
 } from '../types';
+
+export interface StreamDeckNativePlugin {
+  startLanHost(options: {
+    port?: number;
+    hostDeviceName?: string;
+    pages?: DeckPage[];
+    buttons?: DeckButton[];
+    telemetry?: DeckTelemetry;
+  }): Promise<DeckPairingData>;
+  stopLanHost(): Promise<{ stopped: boolean }>;
+  updateLanTelemetry(options: { telemetry: DeckTelemetry }): Promise<{ updated: boolean }>;
+  setLanCatalog(options: { pages?: DeckPage[]; buttons?: DeckButton[] }): Promise<{ updated: boolean }>;
+  acknowledgeCommand(options: DeckCommandAck): Promise<{ matched: boolean }>;
+  revokeLanDevice(options: { deviceId: string }): Promise<{ removed: boolean }>;
+  pairRemoteLan(options: {
+    hostIp: string;
+    port: number;
+    pin?: string;
+    token?: string;
+    deviceId?: string;
+    deviceName?: string;
+  }): Promise<Record<string, any>>;
+  pollRemoteLanTelemetry(options: {
+    hostIp: string;
+    port: number;
+    token: string;
+  }): Promise<Record<string, any>>;
+  sendRemoteLanCommand(options: {
+    hostIp: string;
+    port: number;
+    token: string;
+    packet: Record<string, any>;
+  }): Promise<Record<string, any>>;
+  disconnectRemoteLan(options: {
+    hostIp: string;
+    port: number;
+    token: string;
+  }): Promise<{ disconnected: boolean }>;
+  addListener(
+    eventName: 'deckCommand',
+    listenerFunc: (packet: DeckCommandPacket) => void,
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'remoteDevicesChanged',
+    listenerFunc: (event: { devices: ConnectedRemoteDevice[] }) => void,
+  ): Promise<PluginListenerHandle>;
+}
+
+const StreamDeckNative = registerPlugin<StreamDeckNativePlugin>('StreamDeck');
+
+export function isNativeAndroidLanHostSupported(): boolean {
+  try {
+    return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+  } catch {
+    return false;
+  }
+}
+
+export interface LanRemoteSessionState {
+  connected: boolean;
+  reconnecting?: boolean;
+  hostIp?: string;
+  port?: number;
+  hostDeviceName?: string;
+  sessionToken?: string;
+  deviceId?: string;
+  error?: string;
+  pages?: DeckPage[];
+  buttons?: DeckButton[];
+}
 
 export const DEFAULT_DECK_PAGES: DeckPage[] = [
   {
@@ -292,9 +363,17 @@ class StreamDeckService {
   private telemetryListeners: Set<(telemetry: DeckTelemetry) => void> = new Set();
   private ackListeners: Set<(ack: DeckCommandAck) => void> = new Set();
   private remoteDeviceListListeners: Set<(devices: ConnectedRemoteDevice[]) => void> = new Set();
+  private remoteStateListeners: Set<(state: LanRemoteSessionState) => void> = new Set();
+
   private heartbeatInterval: any = null;
+  private lanPollInterval: any = null;
   private currentRole: 'idle' | 'host' | 'remote' = 'idle';
+  private remoteTransport: 'none' | 'local_channel' | 'lan_native' | 'lan_http' = 'none';
   private remotePairingToken: string = '';
+  private lanRemoteState: LanRemoteSessionState = { connected: false };
+  private nativeListeners: PluginListenerHandle[] = [];
+  private nativeHostActive = false;
+
   private currentTelemetry: DeckTelemetry = {
     isStreaming: false,
     streamDurationSec: 0,
@@ -333,7 +412,7 @@ class StreamDeckService {
 
     switch (data.type) {
       case 'DECK_COMMAND':
-        this.onReceiveCommand(data.packet as DeckCommandPacket);
+        this.onReceiveCommand(data.packet as DeckCommandPacket, 'local_channel');
         break;
       case 'DECK_ACK':
         this.ackListeners.forEach((fn) => fn(data.ack as DeckCommandAck));
@@ -353,6 +432,7 @@ class StreamDeckService {
   // --- HOST ROLE METHODS ---
   public startHost(hostDeviceName = 'Android Streaming Phone'): DeckPairingData {
     this.currentRole = 'host';
+    this.nativeHostActive = false;
     const pairingPin = Math.floor(100000 + Math.random() * 900000).toString();
     const token = `tok_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
     const sessionId = `ses_${Date.now()}`;
@@ -370,9 +450,10 @@ class StreamDeckService {
       sessionId,
       hostDeviceName,
       createdAt: Date.now(),
+      lanReachable: false,
+      transportMode: 'browser_local_channel',
     };
 
-    // Start Telemetry Broadcast Heartbeat
     if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
     this.heartbeatInterval = setInterval(() => {
       this.broadcastTelemetry(this.currentTelemetry);
@@ -381,14 +462,89 @@ class StreamDeckService {
     return this.pairingData;
   }
 
+  public async startHostSession(
+    hostDeviceName = 'Android Streaming Master',
+    catalog?: { pages?: DeckPage[]; buttons?: DeckButton[] },
+  ): Promise<DeckPairingData> {
+    if (!isNativeAndroidLanHostSupported()) {
+      return this.startHost(hostDeviceName);
+    }
+
+    await this.cleanupNativeListeners();
+    this.currentRole = 'host';
+    try {
+      const cmdHandle = await StreamDeckNative.addListener('deckCommand', (packet) => {
+        this.onReceiveCommand(packet, 'native_lan');
+      });
+      const devHandle = await StreamDeckNative.addListener('remoteDevicesChanged', (event) => {
+        const nextMap = new Map<string, ConnectedRemoteDevice>();
+        for (const dev of event?.devices || []) {
+          if (dev?.deviceId) {
+            nextMap.set(dev.deviceId, dev);
+          }
+        }
+        this.connectedRemotes = nextMap;
+        this.notifyRemoteListChange();
+      });
+      this.nativeListeners.push(cmdHandle, devHandle);
+
+      const info = await StreamDeckNative.startLanHost({
+        port: 38420,
+        hostDeviceName,
+        pages: catalog?.pages || DEFAULT_DECK_PAGES,
+        buttons: catalog?.buttons || DEFAULT_DECK_BUTTONS,
+        telemetry: this.currentTelemetry,
+      });
+
+      this.nativeHostActive = true;
+      this.pairingData = {
+        ...info,
+        transportMode: 'native_android_lan',
+      };
+
+      if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
+      this.heartbeatInterval = setInterval(() => {
+        this.broadcastTelemetry(this.currentTelemetry);
+        void StreamDeckNative.updateLanTelemetry({ telemetry: this.currentTelemetry }).catch(() => {});
+      }, 1500);
+
+      return this.pairingData;
+    } catch (err) {
+      console.warn('Native LAN Stream Deck host failed to start, falling back to local channel:', err);
+      await this.cleanupNativeListeners();
+      return this.startHost(hostDeviceName);
+    }
+  }
+
+  private async cleanupNativeListeners() {
+    const handles = this.nativeListeners.splice(0, this.nativeListeners.length);
+    for (const handle of handles) {
+      try {
+        await handle.remove();
+      } catch {
+        // ignore listener cleanup errors
+      }
+    }
+  }
+
   public stopHost() {
     this.currentRole = 'idle';
     if (this.heartbeatInterval) {
       clearInterval(this.heartbeatInterval);
       this.heartbeatInterval = null;
     }
+    if (this.nativeHostActive) {
+      this.nativeHostActive = false;
+      void StreamDeckNative.stopLanHost().catch(() => {});
+      void this.cleanupNativeListeners();
+    }
     this.connectedRemotes.clear();
     this.notifyRemoteListChange();
+  }
+
+  public async stopHostSession(): Promise<void> {
+    this.stopHost();
+    await this.cleanupNativeListeners();
   }
 
   public getPairingData(): DeckPairingData | null {
@@ -399,6 +555,15 @@ class StreamDeckService {
     this.currentTelemetry = { ...this.currentTelemetry, ...partial };
     if (this.currentRole === 'host') {
       this.broadcastTelemetry(this.currentTelemetry);
+      if (this.nativeHostActive) {
+        void StreamDeckNative.updateLanTelemetry({ telemetry: this.currentTelemetry }).catch(() => {});
+      }
+    }
+  }
+
+  public updateDeckCatalog(pages: DeckPage[], buttons: DeckButton[]) {
+    if (this.nativeHostActive) {
+      void StreamDeckNative.setLanCatalog({ pages, buttons }).catch(() => {});
     }
   }
 
@@ -433,6 +598,9 @@ class StreamDeckService {
   }
 
   public revokeDevice(deviceId: string) {
+    if (this.nativeHostActive) {
+      void StreamDeckNative.revokeLanDevice({ deviceId }).catch(() => {});
+    }
     this.connectedRemotes.delete(deviceId);
     this.notifyRemoteListChange();
   }
@@ -442,47 +610,70 @@ class StreamDeckService {
     this.remoteDeviceListListeners.forEach((fn) => fn(list));
   }
 
+  private notifyRemoteStateChange() {
+    this.remoteStateListeners.forEach((fn) => fn({ ...this.lanRemoteState }));
+  }
+
   public onCommand(callback: (packet: DeckCommandPacket, reply: (ack: DeckCommandAck) => void) => void) {
     this.commandListeners.add(callback);
     return () => this.commandListeners.delete(callback);
   }
 
-  private onReceiveCommand(packet: DeckCommandPacket) {
+  private onReceiveCommand(packet: DeckCommandPacket, via: 'local_channel' | 'native_lan') {
     if (this.currentRole !== 'host') return;
 
-    // Validate Allowlist
-    if (!DECK_COMMAND_ALLOWLIST.has(packet.command)) {
-      this.sendAck({
+    const sendFinalAck = (ack: DeckCommandAck) => {
+      if (via === 'native_lan') {
+        void StreamDeckNative.acknowledgeCommand({
+          ...ack,
+          hostTelemetry: this.currentTelemetry,
+        }).catch(() => {});
+      } else {
+        this.sendAck(ack);
+      }
+    };
+
+    // Enforce Host command allowlist + supported command policy
+    if (!DECK_COMMAND_ALLOWLIST.has(packet.command) || !isDeckCommandSupportedOnHost(packet.command)) {
+      sendFinalAck({
         messageId: packet.messageId,
         status: 'REJECTED',
         timestamp: Date.now(),
-        error: `Perintah '${packet.command}' tidak masuk dalam daftar yang diizinkan (Allowlist).`,
+        error: `Perintah '${packet.command}' tidak diizinkan melalui remote Stream Deck.`,
       });
       return;
     }
 
-    // Validate Token if host configured
-    if (this.pairingData && packet.token !== this.pairingData.pairingToken) {
+    if (via === 'local_channel') {
+      if (this.pairingData && packet.token !== this.pairingData.pairingToken) {
+        sendFinalAck({
+          messageId: packet.messageId,
+          status: 'REJECTED',
+          timestamp: Date.now(),
+          error: 'Token otentikasi remote tidak cocok dengan Host.',
+        });
+        return;
+      }
       this.sendAck({
         messageId: packet.messageId,
-        status: 'REJECTED',
+        status: 'RECEIVED',
         timestamp: Date.now(),
-        error: 'Token otentikasi remote tidak cocok dengan Host.',
+      });
+    }
+
+    if (this.commandListeners.size === 0) {
+      sendFinalAck({
+        messageId: packet.messageId,
+        status: 'FAILED',
+        timestamp: Date.now(),
+        error: 'Belum ada handler kontrol Host yang aktif.',
       });
       return;
     }
 
-    // Send RECEIVED ACK
-    this.sendAck({
-      messageId: packet.messageId,
-      status: 'RECEIVED',
-      timestamp: Date.now(),
-    });
-
-    // Dispatch to registered host command listeners
     this.commandListeners.forEach((listener) => {
       listener(packet, (ack) => {
-        this.sendAck(ack);
+        sendFinalAck(ack);
       });
     });
   }
@@ -501,7 +692,9 @@ class StreamDeckService {
 
   // --- REMOTE ROLE METHODS ---
   public connectAsRemote(token: string, deviceName = 'Remote Phone HP2') {
+    this.disconnectRemote();
     this.currentRole = 'remote';
+    this.remoteTransport = 'local_channel';
     this.remotePairingToken = token;
     const deviceId = `remote_${Math.random().toString(36).substring(2, 8)}`;
 
@@ -517,35 +710,277 @@ class StreamDeckService {
     };
 
     sendPing();
-    // Send Ping every 2 seconds
-    if (this.heartbeatInterval) clearInterval(this.heartbeatInterval);
     this.heartbeatInterval = setInterval(sendPing, 2000);
+    this.lanRemoteState = {
+      connected: true,
+      reconnecting: false,
+      deviceId,
+      sessionToken: token,
+      hostDeviceName: 'Host Tab Browser Lokal',
+    };
+    this.notifyRemoteStateChange();
   }
 
-  public disconnectRemote() {
+  public async connectLanRemote(options: {
+    hostIp: string;
+    port?: number;
+    pin?: string;
+    token?: string;
+    deviceName?: string;
+  }): Promise<LanRemoteSessionState> {
+    const cleanHost = options.hostIp.trim();
+    const port = Number(options.port || 38420);
+    const pin = options.pin?.trim() || '';
+    const token = options.token?.trim() || '';
+    const deviceName = options.deviceName?.trim() || 'SYNTXRR Remote';
+
+    if (!cleanHost) {
+      throw new Error('Masukkan IP Address Host LAN (contoh: 192.168.1.25).');
+    }
+    if (!Number.isFinite(port) || port <= 0 || port > 65535) {
+      throw new Error('Port server LAN Host tidak valid (1–65535).');
+    }
+    if (!pin && !token) {
+      throw new Error('Masukkan 6-digit PIN atau Token Pairing dari layar Host Android.');
+    }
+
+    this.disconnectRemote();
+    const useNativeSocket = isNativeAndroidLanHostSupported();
+
+    if (!useNativeSocket && typeof window !== 'undefined' && window.location?.protocol === 'https:') {
+      const isLocalLoopback = cleanHost === 'localhost' || cleanHost === '127.0.0.1';
+      if (!isLocalLoopback) {
+        throw new Error(
+          `Browser membuka aplikasi melalui HTTPS sehingga memblokir permintaan langsung ke http://${cleanHost}:${port}. Buka http://${cleanHost}:${port} langsung di browser perangkat kedua atau gunakan APK Android sebagai Remote.`,
+        );
+      }
+    }
+
+    const deviceId = `remote_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    let resp: Record<string, any>;
+
+    if (useNativeSocket) {
+      resp = await StreamDeckNative.pairRemoteLan({
+        hostIp: cleanHost,
+        port,
+        pin: pin || undefined,
+        token: token || undefined,
+        deviceId,
+        deviceName,
+      });
+    } else {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 4500);
+      try {
+        const httpRes = await fetch(`http://${cleanHost}:${port}/api/deck/pair`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...(pin ? { pin } : {}),
+            ...(token ? { token } : {}),
+            deviceId,
+            deviceName,
+          }),
+          signal: controller.signal,
+        });
+        resp = await httpRes.json().catch(() => ({}));
+        resp.httpStatus = httpRes.status;
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+
+    if (!resp?.success || !resp?.sessionToken) {
+      throw new Error(resp?.error || `Pairing LAN ditolak Host (HTTP ${resp?.httpStatus || 401}).`);
+    }
+
+    this.currentRole = 'remote';
+    this.remoteTransport = useNativeSocket ? 'lan_native' : 'lan_http';
+    this.remotePairingToken = String(resp.sessionToken);
+    if (resp.telemetry) {
+      this.currentTelemetry = resp.telemetry as DeckTelemetry;
+      this.telemetryListeners.forEach((fn) => fn(this.currentTelemetry));
+    }
+
+    this.lanRemoteState = {
+      connected: true,
+      reconnecting: false,
+      hostIp: cleanHost,
+      port,
+      hostDeviceName: resp.hostDeviceName || 'SYNTXRR Android Host',
+      sessionToken: String(resp.sessionToken),
+      deviceId: String(resp.deviceId || deviceId),
+      pages: Array.isArray(resp.pages) ? resp.pages : undefined,
+      buttons: Array.isArray(resp.buttons) ? resp.buttons : undefined,
+    };
+    this.notifyRemoteStateChange();
+
+    if (this.lanPollInterval) clearInterval(this.lanPollInterval);
+    this.lanPollInterval = setInterval(() => {
+      void this.pollLanHostOnce();
+    }, 1500);
+
+    return { ...this.lanRemoteState };
+  }
+
+  private async pollLanHostOnce(): Promise<void> {
+    if (this.currentRole !== 'remote') return;
+    if (this.remoteTransport !== 'lan_native' && this.remoteTransport !== 'lan_http') return;
+    const { hostIp, port, sessionToken } = this.lanRemoteState;
+    if (!hostIp || !port || !sessionToken) return;
+
+    try {
+      let resp: Record<string, any>;
+      if (this.remoteTransport === 'lan_native') {
+        resp = await StreamDeckNative.pollRemoteLanTelemetry({
+          hostIp,
+          port,
+          token: sessionToken,
+        });
+      } else {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 3500);
+        try {
+          const httpRes = await fetch(`http://${hostIp}:${port}/api/deck/telemetry`, {
+            headers: { Authorization: `Bearer ${sessionToken}` },
+            signal: controller.signal,
+          });
+          resp = await httpRes.json().catch(() => ({}));
+          resp.httpStatus = httpRes.status;
+        } finally {
+          clearTimeout(timeout);
+        }
+      }
+
+      if (resp?.httpStatus === 401 || resp?.httpStatus === 403) {
+        const errMsg = resp?.error || 'Sesi remote diputus atau dicabut oleh Host.';
+        this.disconnectRemote(false);
+        this.lanRemoteState = { connected: false, reconnecting: false, error: errMsg };
+        this.notifyRemoteStateChange();
+        return;
+      }
+
+      if (resp?.telemetry) {
+        this.currentTelemetry = resp.telemetry as DeckTelemetry;
+        this.telemetryListeners.forEach((fn) => fn(this.currentTelemetry));
+      }
+
+      if (this.lanRemoteState.reconnecting || !this.lanRemoteState.connected) {
+        this.lanRemoteState = {
+          ...this.lanRemoteState,
+          connected: true,
+          reconnecting: false,
+          error: undefined,
+        };
+        this.notifyRemoteStateChange();
+      }
+    } catch {
+      this.lanRemoteState = {
+        ...this.lanRemoteState,
+        reconnecting: true,
+        error: 'Koneksi ke Host LAN terputus sementara — mencoba menyambung ulang...',
+      };
+      this.notifyRemoteStateChange();
+    }
+  }
+
+  public disconnectRemote(notifyHost = true) {
+    const prevTransport = this.remoteTransport;
+    const { hostIp, port, sessionToken } = this.lanRemoteState;
+
+    if (notifyHost && hostIp && port && sessionToken) {
+      if (prevTransport === 'lan_native') {
+        void StreamDeckNative.disconnectRemoteLan({ hostIp, port, token: sessionToken }).catch(() => {});
+      } else if (prevTransport === 'lan_http') {
+        void fetch(`http://${hostIp}:${port}/api/deck/disconnect`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${sessionToken}` },
+        }).catch(() => {});
+      }
+    }
+
     this.currentRole = 'idle';
+    this.remoteTransport = 'none';
+    this.remotePairingToken = '';
     if (this.heartbeatInterval) {
       clearInterval(this.heartbeatInterval);
       this.heartbeatInterval = null;
     }
+    if (this.lanPollInterval) {
+      clearInterval(this.lanPollInterval);
+      this.lanPollInterval = null;
+    }
+    this.lanRemoteState = { connected: false };
+    this.notifyRemoteStateChange();
   }
 
-  public sendCommand(command: DeckCommandType, payload?: any): Promise<DeckCommandAck> {
-    return new Promise((resolve, reject) => {
-      const messageId = `msg_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-      const packet: DeckCommandPacket = {
-        messageId,
-        command,
-        payload,
-        timestamp: Date.now(),
-        sessionId: 'syntxrr_session',
-        senderDeviceId: 'remote_client',
-        token: this.remotePairingToken,
-      };
+  public async sendCommand(command: DeckCommandType, payload?: any): Promise<DeckCommandAck> {
+    const messageId = `msg_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+    const packet: DeckCommandPacket = {
+      messageId,
+      command,
+      payload,
+      timestamp: Date.now(),
+      sessionId: 'syntxrr_session',
+      senderDeviceId: this.lanRemoteState.deviceId || 'remote_client',
+      token: this.remotePairingToken,
+    };
 
+    if (this.remoteTransport === 'lan_native' || this.remoteTransport === 'lan_http') {
+      const { hostIp, port, sessionToken } = this.lanRemoteState;
+      if (!hostIp || !port || !sessionToken) {
+        throw new Error('Remote LAN belum terhubung ke Host.');
+      }
+
+      let resp: Record<string, any>;
+      if (this.remoteTransport === 'lan_native') {
+        resp = await StreamDeckNative.sendRemoteLanCommand({
+          hostIp,
+          port,
+          token: sessionToken,
+          packet,
+        });
+      } else {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 5000);
+        try {
+          const httpRes = await fetch(`http://${hostIp}:${port}/api/deck/command`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${sessionToken}`,
+            },
+            body: JSON.stringify(packet),
+            signal: controller.signal,
+          });
+          resp = await httpRes.json().catch(() => ({}));
+          resp.httpStatus = httpRes.status;
+        } finally {
+          clearTimeout(timeout);
+        }
+      }
+
+      if (resp?.httpStatus === 401) {
+        this.disconnectRemote(false);
+        throw new Error(resp?.error || 'Sesi remote dicabut oleh Host. Lakukan pairing ulang.');
+      }
+      if (resp?.hostTelemetry) {
+        this.currentTelemetry = resp.hostTelemetry as DeckTelemetry;
+        this.telemetryListeners.forEach((fn) => fn(this.currentTelemetry));
+      }
+      return {
+        messageId: String(resp?.messageId || messageId),
+        status: (resp?.status || 'FAILED') as DeckCommandAck['status'],
+        timestamp: Number(resp?.timestamp || Date.now()),
+        error: resp?.error,
+        hostTelemetry: resp?.hostTelemetry,
+      };
+    }
+
+    return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
         cleanup();
-        reject(new Error('Waktu tunggu balasan dari Host habis (Timeout 4s). Pastikan Host aktif di jaringan LAN yang sama.'));
+        reject(new Error('Waktu tunggu balasan dari Host habis (Timeout 4s). Pastikan Host aktif di tab yang sama.'));
       }, 4000);
 
       const cleanup = () => {
@@ -586,6 +1021,12 @@ class StreamDeckService {
     this.remoteDeviceListListeners.add(callback);
     callback(Array.from(this.connectedRemotes.values()));
     return () => this.remoteDeviceListListeners.delete(callback);
+  }
+
+  public onRemoteConnectionChange(callback: (state: LanRemoteSessionState) => void) {
+    this.remoteStateListeners.add(callback);
+    callback({ ...this.lanRemoteState });
+    return () => this.remoteStateListeners.delete(callback);
   }
 }
 

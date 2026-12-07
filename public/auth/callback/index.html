@@ -61,14 +61,16 @@
         var statusEl = document.getElementById('status');
         var returnEl = document.getElementById('return-link');
 
-        var isSpotify =
-          hash.indexOf('access_token=') !== -1 ||
-          (hash.indexOf('error=') !== -1 && hash.indexOf('state=sp_') !== -1) ||
-          search.indexOf('state=sp_') !== -1;
+        var queryParams = new URLSearchParams(search);
+        var hashParams = new URLSearchParams(hash.charAt(0) === '#' ? hash.slice(1) : hash);
+        var stateParam = queryParams.get('state') || hashParams.get('state') || '';
+        var hasCode = queryParams.has('code');
+        var hasError = queryParams.has('error') || hashParams.has('error');
 
-        var isTikTok =
-          search.indexOf('code=') !== -1 ||
-          (search.indexOf('error=') !== -1 && !isSpotify);
+        // Spotify PKCE uses query params (?code=...&state=sp_... or ?error=...&state=sp_...).
+        var isSpotify = stateParam.indexOf('sp_') === 0;
+        // TikTok Login Kit uses non-sp_ state with ?code=... or ?error=...
+        var isTikTok = !isSpotify && (hasCode || hasError);
 
         var messageType = isSpotify
           ? 'SPOTIFY_OAUTH_CALLBACK'

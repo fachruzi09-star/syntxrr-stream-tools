@@ -83,6 +83,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   youtubeApiKey: '',
   spotifyClientId: '',
   spotifyAccessToken: '',
+  spotifyRefreshToken: '',
   spotifyTokenExpiry: 0,
   audioVolume: 0.85,
   audioAutoplayNext: true,
@@ -670,12 +671,17 @@ async function idbSet<T>(key: string, value: T): Promise<void> {
   const isBlob = isBlobValue(value);
   try {
     const db = await openDB();
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction('store', 'readwrite');
-      const store = tx.objectStore('store');
-      const request = store.put(value, key);
-      request.onsuccess = () => {
-        db.close();
+    return await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const closeSafely = () => {
+        try {
+          db.close();
+        } catch {}
+      };
+      const finishResolve = () => {
+        if (settled) return;
+        settled = true;
+        closeSafely();
         if (!isBlob && typeof localStorage !== 'undefined') {
           try {
             localStorage.setItem(`syntxrr_${key}`, JSON.stringify(value));
@@ -683,10 +689,27 @@ async function idbSet<T>(key: string, value: T): Promise<void> {
         }
         resolve();
       };
-      request.onerror = () => {
-        db.close();
-        reject(request.error);
+      const finishReject = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        closeSafely();
+        reject(
+          err instanceof Error
+            ? err
+            : new Error(String(err || 'Gagal menulis data ke IndexedDB.')),
+        );
       };
+
+      const tx = db.transaction('store', 'readwrite');
+      const store = tx.objectStore('store');
+      const request = store.put(value, key);
+      request.onsuccess = () => finishResolve();
+      request.onerror = () => finishReject(request.error);
+      tx.onerror = () => finishReject(tx.error || request.error);
+      tx.onabort = () =>
+        finishReject(
+          tx.error || new Error('Transaksi penyimpanan IndexedDB dibatalkan (kuota/akses).'),
+        );
     });
   } catch (error) {
     if (isBlob) {
@@ -735,6 +758,7 @@ export const CREDENTIAL_SETTING_KEYS = [
   'streamKey',
   'youtubeApiKey',
   'spotifyAccessToken',
+  'spotifyRefreshToken',
   'eulerStreamApiKey',
   'eulerStreamJwtKey',
 ] as const;
@@ -1639,25 +1663,129 @@ export const StorageService = {
   },
 
   async saveLocalAudioBlob(trackId: string, blob: Blob): Promise<void> {
-    if (!trackId) return;
+    if (!trackId || !trackId.trim()) return;
+    if (!isBlobValue(blob) || blob.size <= 0) {
+      throw new Error('Berkas audio lokal kosong atau tidak valid untuk disimpan.');
+    }
     await idbSet(`local_audio_blob:${trackId}`, blob);
   },
 
   async getLocalAudioBlob(trackId: string): Promise<Blob | null> {
-    if (!trackId) return null;
-    return await idbGet<Blob>(`local_audio_blob:${trackId}`);
+    if (!trackId || !trackId.trim()) return null;
+    try {
+      const stored = await idbGet<unknown>(`local_audio_blob:${trackId}`);
+      if (!isBlobValue(stored) || stored.size <= 0) {
+        return null;
+      }
+      return stored;
+    } catch {
+      return null;
+    }
   },
 
   async deleteLocalAudioBlob(trackId: string): Promise<void> {
-    if (!trackId) return;
+    if (!trackId || !trackId.trim()) return;
     await idbDelete(`local_audio_blob:${trackId}`);
   },
 
   async deleteAllLocalAudioBlobs(): Promise<void> {
-    const metas = await this.getLocalTracksMeta();
-    await Promise.all(
-      metas.map((meta) => (meta?.id ? idbDelete(`local_audio_blob:${meta.id}`) : Promise.resolve()))
-    );
+    const prefix = 'local_audio_blob:';
+    let cleanedViaDbScan = false;
+
+    try {
+      const db = await openDB();
+      try {
+        await new Promise<void>((resolve, reject) => {
+          let settled = false;
+          const finishResolve = () => {
+            if (settled) return;
+            settled = true;
+            resolve();
+          };
+          const finishReject = (err: unknown) => {
+            if (settled) return;
+            settled = true;
+            reject(err);
+          };
+
+          const tx = db.transaction('store', 'readwrite');
+          const store = tx.objectStore('store');
+
+          tx.oncomplete = () => finishResolve();
+          tx.onerror = () =>
+            finishReject(tx.error || new Error('Gagal menghapus seluruh blob audio lokal.'));
+          tx.onabort = () =>
+            finishReject(tx.error || new Error('Transaksi penghapusan audio lokal dibatalkan.'));
+
+          if (typeof store.getAllKeys === 'function') {
+            const keysReq = store.getAllKeys();
+            keysReq.onsuccess = () => {
+              const keys = Array.isArray(keysReq.result) ? keysReq.result : [];
+              const targetKeys = keys.filter(
+                (key): key is string => typeof key === 'string' && key.startsWith(prefix),
+              );
+              if (targetKeys.length === 0) {
+                cleanedViaDbScan = true;
+                return;
+              }
+              let pendingDeletes = targetKeys.length;
+              for (const key of targetKeys) {
+                const delReq = store.delete(key);
+                delReq.onsuccess = () => {
+                  pendingDeletes -= 1;
+                  if (pendingDeletes === 0) {
+                    cleanedViaDbScan = true;
+                  }
+                };
+                delReq.onerror = () => finishReject(delReq.error);
+              }
+            };
+            keysReq.onerror = () => finishReject(keysReq.error);
+          } else {
+            const cursorReq = store.openCursor();
+            cursorReq.onsuccess = () => {
+              const cursor = cursorReq.result;
+              if (!cursor) {
+                cleanedViaDbScan = true;
+                return;
+              }
+              if (typeof cursor.key === 'string' && cursor.key.startsWith(prefix)) {
+                cursor.delete();
+              }
+              cursor.continue();
+            };
+            cursorReq.onerror = () => finishReject(cursorReq.error);
+          }
+        });
+      } finally {
+        try {
+          db.close();
+        } catch {}
+      }
+    } catch {
+      cleanedViaDbScan = false;
+    }
+
+    if (!cleanedViaDbScan) {
+      const metas = await this.getLocalTracksMeta().catch(() => []);
+      await Promise.all(
+        metas.map((meta) => (meta?.id ? idbDelete(`${prefix}${meta.id}`) : Promise.resolve())),
+      );
+    }
+
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const lsPrefix = `syntxrr_${prefix}`;
+        const toRemove: string[] = [];
+        for (let i = 0; i < localStorage.length; i += 1) {
+          const k = localStorage.key(i);
+          if (k?.startsWith(lsPrefix)) {
+            toRemove.push(k);
+          }
+        }
+        toRemove.forEach((k) => localStorage.removeItem(k));
+      }
+    } catch {}
   },
 
   // STAGE 1 PRESERVED METHODS

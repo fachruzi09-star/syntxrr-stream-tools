@@ -75,11 +75,14 @@ import {
   startTikTokOAuthLogin,
 } from './services/tiktokAuthService';
 import {
-  clearExpectedSpotifyOAuthState,
-  getExpectedSpotifyOAuthState,
-  parseSpotifyOAuthCallbackUrl,
+  completeSpotifyPkceCallback,
+  ensureValidSpotifySession,
 } from './services/spotifyService';
 import { appendAlertHistory } from './services/alertHistory';
+import {
+  buildLocalSongRequestView,
+  stepLocalPlaylistTrack,
+} from './services/musicTransportHelper';
 import { Header } from './components/Header';
 import { BottomNav } from './components/BottomNav';
 import { AlertBannerOverlay } from './components/AlertBannerOverlay';
@@ -595,6 +598,46 @@ export default function App() {
 
         // Apply saved theme immediately on startup
         applyTheme(savedSettings.theme || DEFAULT_APP_THEME);
+
+        if (
+          savedSettings.spotifyClientId?.trim() &&
+          savedSettings.spotifyRefreshToken?.trim() &&
+          savedSettings.spotifyAccessToken?.trim()
+        ) {
+          void ensureValidSpotifySession({
+            clientId: savedSettings.spotifyClientId,
+            accessToken: savedSettings.spotifyAccessToken,
+            refreshToken: savedSettings.spotifyRefreshToken,
+            tokenExpiry: savedSettings.spotifyTokenExpiry,
+          }).then((ensured) => {
+            if (ensured.status === 'refreshed') {
+              const refreshedSettings: AppSettings = {
+                ...settingsRef.current,
+                spotifyAccessToken: ensured.accessToken,
+                spotifyRefreshToken:
+                  ensured.refreshToken ?? settingsRef.current.spotifyRefreshToken,
+                spotifyTokenExpiry: ensured.tokenExpiry,
+              };
+              settingsRef.current = refreshedSettings;
+              setSettings(refreshedSettings);
+              songRequestEngine.configureContext({
+                spotifyAccessToken: ensured.accessToken,
+              });
+              void StorageService.saveSettings(refreshedSettings).catch(() => {});
+            } else if (ensured.status === 'reauth_required') {
+              const clearedSettings: AppSettings = {
+                ...settingsRef.current,
+                spotifyAccessToken: '',
+                spotifyRefreshToken: '',
+                spotifyTokenExpiry: undefined,
+              };
+              settingsRef.current = clearedSettings;
+              setSettings(clearedSettings);
+              songRequestEngine.configureContext({ spotifyAccessToken: '' });
+              void StorageService.saveSettings(clearedSettings).catch(() => {});
+            }
+          }).catch(() => {});
+        }
 
         // Initial honest permission check + first-launch permission setup gate
         const initialCameraNeeded = isCameraPermissionNeededForConfig({
@@ -1942,9 +1985,7 @@ export default function App() {
   }, []);
 
   const processSpotifyOAuthCallback = useCallback(async (callbackUrl: string) => {
-    const expectedState = getExpectedSpotifyOAuthState();
-    const result = parseSpotifyOAuthCallbackUrl(callbackUrl, expectedState);
-    clearExpectedSpotifyOAuthState();
+    const result = await completeSpotifyPkceCallback({ callbackUrl });
 
     if (!result.success) {
       showInAppNotice({
@@ -1958,24 +1999,36 @@ export default function App() {
     const updatedSettings: AppSettings = {
       ...settingsRef.current,
       spotifyAccessToken: result.accessToken,
+      ...(result.refreshToken ? { spotifyRefreshToken: result.refreshToken } : {}),
       spotifyTokenExpiry: result.expiresAtMs,
     };
     settingsRef.current = updatedSettings;
     setSettings(updatedSettings);
+    songRequestEngine.configureContext({
+      spotifyAccessToken: result.accessToken,
+    });
     await StorageService.saveSettings(updatedSettings);
     showInAppNotice({
       tone: 'success',
-      title: 'Spotify Terhubung',
-      message: 'Token otorisasi Spotify berhasil disimpan.',
+      title: 'Spotify Terhubung (PKCE)',
+      message: 'Access token dan sesi PKCE Spotify berhasil disimpan.',
     });
   }, []);
 
   useEffect(() => {
     let disposed = false;
-    const isSpotifyCallbackUrl = (url: string) =>
-      url.includes('access_token=') ||
-      url.includes('state=sp_') ||
-      (url.includes('/auth/callback') && url.includes('#'));
+    const isSpotifyCallbackUrl = (url: string) => {
+      try {
+        const base = typeof window !== 'undefined' ? window.location.origin : 'https://localhost';
+        const parsed = new URL(url, base);
+        const rawHash = parsed.hash.startsWith('#') ? parsed.hash.slice(1) : parsed.hash;
+        const hashParams = new URLSearchParams(rawHash);
+        const state = parsed.searchParams.get('state') || hashParams.get('state') || '';
+        return state.startsWith('sp_');
+      } catch {
+        return url.includes('state=sp_');
+      }
+    };
 
     const urlListenerPromise = CapApp.addListener('appUrlOpen', ({ url }) => {
       if (disposed || !url) return;
@@ -2339,6 +2392,21 @@ export default function App() {
     }
   };
 
+  const playLocalTrackFromMeta = async (target: LocalAudioTrackMeta): Promise<boolean> => {
+    const file = await resolveLocalAudioFile(target.id);
+    if (!file) {
+      showInAppNotice({
+        tone: 'warn',
+        title: 'Berkas Audio Tidak Ditemukan',
+        message: `File "${target.filename || target.title}" tidak ditemukan di IndexedDB dan perlu dipilih ulang.`,
+      });
+      return false;
+    }
+    setNowPlayingSong(buildLocalSongRequestView(target, 'playing'));
+    await audioEngine.loadAndPlayFile(target.id, target.title, target.artist, file);
+    return true;
+  };
+
   const handleNextTrack = async () => {
     if (srState.currentTrack || srState.queue.length > 0) {
       await songRequestEngine.skipTrack('Streamer');
@@ -2375,10 +2443,18 @@ export default function App() {
       } else if (nextItem.externalUrl && nextItem.source === 'local') {
         await audioEngine.loadAndPlayUrl(nextItem.id, nextItem.title, nextItem.artist, nextItem.externalUrl);
       }
-    } else {
-      audioEngine.pause();
-      setNowPlayingSong(null);
+      return;
     }
+
+    const activeLocalTrackId = audioEngine.getState().currentTrackId || nowPlayingSong?.id;
+    const nextLocal = stepLocalPlaylistTrack(localTracksMetaRef.current, activeLocalTrackId, 'next');
+    if (nextLocal) {
+      const played = await playLocalTrackFromMeta(nextLocal);
+      if (played) return;
+    }
+
+    audioEngine.pause();
+    setNowPlayingSong(null);
   };
   handleNextTrackRef.current = handleNextTrack;
 
@@ -2421,7 +2497,25 @@ export default function App() {
       return;
     }
 
-    await songRequestEngine.playPreviousFromHistory();
+    const activeLocalTrackId = audioEngine.getState().currentTrackId || nowPlayingSong?.id;
+    const isPlayingFromLocal =
+      Boolean(activeLocalTrackId) &&
+      localTracksMetaRef.current.some((track) => track.id === activeLocalTrackId);
+
+    if (isPlayingFromLocal) {
+      const prevLocal = stepLocalPlaylistTrack(localTracksMetaRef.current, activeLocalTrackId, 'prev');
+      if (prevLocal && (await playLocalTrackFromMeta(prevLocal))) {
+        return;
+      }
+    }
+
+    const playedFromHistory = await songRequestEngine.playPreviousFromHistory();
+    if (playedFromHistory) return;
+
+    const fallbackPrevLocal = stepLocalPlaylistTrack(localTracksMetaRef.current, activeLocalTrackId, 'prev');
+    if (fallbackPrevLocal) {
+      await playLocalTrackFromMeta(fallbackPrevLocal);
+    }
   };
 
   const handleAddSongRequest = async (newRequest: Omit<SongRequest, 'id' | 'requestedAt'>) => {
@@ -2591,8 +2685,13 @@ export default function App() {
   const handleAddLocalFiles = async (files: File[]) => {
     const newMetaList: LocalAudioTrackMeta[] = [];
     const newFilesMap = new Map(localFilesMapRef.current);
+    const failedFiles: string[] = [];
 
     for (const file of files) {
+      if (!file || file.size <= 0) {
+        failedFiles.push(file?.name || 'berkas kosong');
+        continue;
+      }
       const trackId = `track_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
       const cleanName = file.name.replace(/\.[^/.]+$/, '');
       const parts = cleanName.split('-');
@@ -2625,17 +2724,44 @@ export default function App() {
         addedAt: Date.now(),
       };
 
-      await StorageService.saveLocalAudioBlob(trackId, file);
-      newMetaList.push(meta);
-      newFilesMap.set(trackId, file);
+      try {
+        await StorageService.saveLocalAudioBlob(trackId, file);
+        newMetaList.push(meta);
+        newFilesMap.set(trackId, file);
+      } catch (err) {
+        console.error('[LocalAudio] Gagal menyimpan blob audio lokal:', err);
+        failedFiles.push(file.name);
+      }
     }
 
-    const mergedMeta = [...localTracksMetaRef.current, ...newMetaList];
-    localTracksMetaRef.current = mergedMeta;
-    setLocalTracksMeta(mergedMeta);
-    localFilesMapRef.current = newFilesMap;
-    setLocalFilesMap(newFilesMap);
-    await StorageService.saveLocalTracksMeta(mergedMeta);
+    if (newMetaList.length > 0) {
+      const mergedMeta = [...localTracksMetaRef.current, ...newMetaList];
+      localTracksMetaRef.current = mergedMeta;
+      setLocalTracksMeta(mergedMeta);
+      localFilesMapRef.current = newFilesMap;
+      setLocalFilesMap(newFilesMap);
+      try {
+        await StorageService.saveLocalTracksMeta(mergedMeta);
+      } catch (err) {
+        console.error('[LocalAudio] Gagal menyimpan metadata audio lokal:', err);
+        showInAppNotice({
+          tone: 'error',
+          title: 'Gagal Menyimpan Metadata Audio',
+          message:
+            err instanceof Error
+              ? err.message
+              : 'Penyimpanan lokal penuh atau tidak dapat diakses.',
+        });
+      }
+    }
+
+    if (failedFiles.length > 0) {
+      showInAppNotice({
+        tone: 'error',
+        title: 'Gagal Menyimpan Audio Lokal',
+        message: `Tidak dapat menyimpan ${failedFiles.join(', ')}. Kuota IndexedDB penuh atau penyimpanan tidak tersedia.`,
+      });
+    }
   };
 
   const handleRemoveLocalTrack = async (id: string) => {
@@ -2680,10 +2806,20 @@ export default function App() {
     await StorageService.saveUnifiedQueue(manualQueue);
   };
 
-  const handleUpdateSpotifyToken = async (token: string, expiryMs?: number) => {
+  const handleUpdateSpotifyToken = async (
+    token: string,
+    expiryMs?: number,
+    refreshToken?: string,
+  ) => {
     const updated: AppSettings = {
       ...settingsRef.current,
       spotifyAccessToken: token,
+      spotifyRefreshToken:
+        refreshToken !== undefined
+          ? refreshToken
+          : token
+            ? settingsRef.current.spotifyRefreshToken || ''
+            : '',
       spotifyTokenExpiry: token ? expiryMs : undefined,
     };
     settingsRef.current = updated;

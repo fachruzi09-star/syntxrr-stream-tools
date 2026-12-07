@@ -63,7 +63,7 @@ interface MusicCenterViewProps {
   onResolveLocalFile?: (trackId: string) => Promise<File | null>;
   settings: AppSettings;
   onNavigateToSettings: () => void;
-  onUpdateSpotifyToken: (token: string, expiryMs?: number) => void;
+  onUpdateSpotifyToken: (token: string, expiryMs?: number, refreshToken?: string) => void;
   songRequestState?: SongRequestState;
   onRequeueHistoryItem?: (
     historyEntryId: string
@@ -969,6 +969,7 @@ export const MusicCenterView: React.FC<MusicCenterViewProps> = ({
           <SpotifyConnector
             clientId={settings.spotifyClientId}
             accessToken={settings.spotifyAccessToken}
+            refreshToken={settings.spotifyRefreshToken}
             tokenExpiry={settings.spotifyTokenExpiry}
             onUpdateSpotifyToken={onUpdateSpotifyToken}
             onAddToQueue={handleAddSpotifyResult}

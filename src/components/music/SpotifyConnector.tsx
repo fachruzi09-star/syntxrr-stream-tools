@@ -2,8 +2,11 @@ import React, { useState } from 'react';
 import { SpotifySearchResult } from '../../types';
 import {
   SpotifyService,
-  createSpotifyOAuthState,
+  clearPendingSpotifyPkceSession,
+  ensureValidSpotifySession,
   isSpotifyTokenActive,
+  refreshSpotifyAccessToken,
+  resolveSpotifyRedirectUri,
 } from '../../services/spotifyService';
 import { showInAppNotice } from '../../services/uiNotice';
 import {
@@ -17,13 +20,15 @@ import {
   Disc3,
   LogIn,
   LogOut,
+  RefreshCw,
 } from 'lucide-react';
 
 interface SpotifyConnectorProps {
   clientId?: string;
   accessToken?: string;
+  refreshToken?: string;
   tokenExpiry?: number;
-  onUpdateSpotifyToken: (token: string, expiryMs?: number) => void;
+  onUpdateSpotifyToken: (token: string, expiryMs?: number, refreshToken?: string) => void;
   onAddToQueue: (result: SpotifySearchResult) => void;
   onNavigateToSettings: () => void;
 }
@@ -31,6 +36,7 @@ interface SpotifyConnectorProps {
 export const SpotifyConnector: React.FC<SpotifyConnectorProps> = ({
   clientId,
   accessToken,
+  refreshToken,
   tokenExpiry,
   onUpdateSpotifyToken,
   onAddToQueue,
@@ -38,14 +44,51 @@ export const SpotifyConnector: React.FC<SpotifyConnectorProps> = ({
 }) => {
   const [query, setQuery] = useState('');
   const [isSearching, setIsSearching] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isConnecting, setIsConnecting] = useState(false);
   const [results, setResults] = useState<SpotifySearchResult[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [addedIds, setAddedIds] = useState<Set<string>>(new Set());
 
   const hasStoredToken = Boolean(accessToken && accessToken.trim().length > 10);
+  const hasRefreshToken = Boolean(refreshToken && refreshToken.trim().length > 10);
   const isExpired = hasStoredToken && !isSpotifyTokenActive(accessToken, tokenExpiry);
-  const isAuthorized = hasStoredToken && !isExpired;
+  const isAuthorized = (hasStoredToken && !isExpired) || (isExpired && hasRefreshToken);
   const isClientIdConfigured = Boolean(clientId && clientId.trim().length > 5);
+  const redirectUriPreview = resolveSpotifyRedirectUri();
+
+  const handleRefreshTokenNow = async () => {
+    if (!clientId?.trim() || !refreshToken?.trim()) {
+      setErrorMessage('Refresh token atau Client ID Spotify tidak tersedia. Silakan hubungkan ulang.');
+      return;
+    }
+    setIsRefreshing(true);
+    setErrorMessage(null);
+    const refreshed = await refreshSpotifyAccessToken({
+      clientId,
+      refreshToken,
+    });
+    setIsRefreshing(false);
+
+    if (refreshed.success) {
+      onUpdateSpotifyToken(
+        refreshed.accessToken,
+        refreshed.expiresAtMs,
+        refreshed.refreshToken || refreshToken,
+      );
+      showInAppNotice({
+        tone: 'success',
+        title: 'Sesi Spotify Diperbarui',
+        message: 'Access token Spotify berhasil diperbarui melalui PKCE refresh token.',
+      });
+      return;
+    }
+
+    if (refreshed.requiresReauth) {
+      onUpdateSpotifyToken('', 0, '');
+    }
+    setErrorMessage(refreshed.message);
+  };
 
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -54,7 +97,56 @@ export const SpotifyConnector: React.FC<SpotifyConnectorProps> = ({
     setIsSearching(true);
     setErrorMessage(null);
 
-    const response = await SpotifyService.searchCatalog(query, accessToken);
+    const ensured = await ensureValidSpotifySession({
+      clientId,
+      accessToken,
+      refreshToken,
+      tokenExpiry,
+    });
+
+    if (ensured.status === 'reauth_required') {
+      setIsSearching(false);
+      onUpdateSpotifyToken('', 0, '');
+      setResults([]);
+      setErrorMessage(ensured.error);
+      return;
+    }
+
+    if (ensured.status === 'error') {
+      setIsSearching(false);
+      setResults([]);
+      setErrorMessage(ensured.error);
+      return;
+    }
+
+    let tokenToUse = ensured.accessToken;
+    if (ensured.status === 'refreshed') {
+      onUpdateSpotifyToken(ensured.accessToken, ensured.tokenExpiry, ensured.refreshToken);
+    }
+
+    let response = await SpotifyService.searchCatalog(query, tokenToUse);
+
+    if (!response.success && response.isAuthRequired && refreshToken?.trim() && clientId?.trim()) {
+      const forced = await ensureValidSpotifySession({
+        clientId,
+        accessToken: tokenToUse,
+        refreshToken,
+        tokenExpiry,
+        forceRefresh: true,
+      });
+      if (forced.status === 'refreshed') {
+        tokenToUse = forced.accessToken;
+        onUpdateSpotifyToken(forced.accessToken, forced.tokenExpiry, forced.refreshToken);
+        response = await SpotifyService.searchCatalog(query, tokenToUse);
+      } else if (forced.status === 'reauth_required') {
+        onUpdateSpotifyToken('', 0, '');
+        setIsSearching(false);
+        setResults([]);
+        setErrorMessage(forced.error);
+        return;
+      }
+    }
+
     setIsSearching(false);
 
     if (response.success) {
@@ -68,26 +160,45 @@ export const SpotifyConnector: React.FC<SpotifyConnectorProps> = ({
     }
   };
 
-  const handleStartOAuthConnect = () => {
+  const handleStartOAuthConnect = async () => {
     if (!clientId?.trim()) {
       onNavigateToSettings();
       return;
     }
 
-    const redirectUri = typeof window !== 'undefined' ? `${window.location.origin}/auth/callback` : '';
-    const state = createSpotifyOAuthState();
-    const authUrl = SpotifyService.getAuthUrl(clientId, redirectUri, state);
+    setErrorMessage(null);
+    setIsConnecting(true);
+    try {
+      const authReq = await SpotifyService.createAuthorizationRequest({
+        clientId,
+      });
 
-    // Open official Spotify OAuth authorization window
-    const popup = window.open(authUrl, 'spotify_oauth_popup', 'width=600,height=700');
-    if (!popup) {
-      const msg = 'Popup blocker mencegah pembukaan jendela login Spotify. Izinkan popup untuk melanjutkan.';
+      const popup = window.open(authReq.authUrl, 'spotify_oauth_popup', 'width=600,height=700');
+      if (!popup) {
+        clearPendingSpotifyPkceSession();
+        const msg =
+          'Popup blocker mencegah pembukaan jendela login Spotify. Izinkan popup untuk melanjutkan.';
+        setErrorMessage(msg);
+        showInAppNotice({
+          tone: 'warn',
+          title: 'Popup Diblokir',
+          message: msg,
+        });
+      }
+    } catch (err: unknown) {
+      clearPendingSpotifyPkceSession();
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Gagal memulai otorisasi PKCE Spotify pada perangkat ini.';
       setErrorMessage(msg);
       showInAppNotice({
-        tone: 'warn',
-        title: 'Popup Diblokir',
+        tone: 'error',
+        title: 'Otorisasi Spotify Gagal Dimulai',
         message: msg,
       });
+    } finally {
+      setIsConnecting(false);
     }
   };
 
@@ -116,14 +227,14 @@ export const SpotifyConnector: React.FC<SpotifyConnectorProps> = ({
               Spotify Developer Catalog Connector
             </h3>
             <p className="text-xs text-[var(--app-text-secondary)]">
-              Official Spotify Web API search for viewer track requests and overlay artwork display
+              Official Spotify Web API (Authorization Code + PKCE) for track requests and overlay artwork metadata
             </p>
           </div>
 
           <div className="flex items-center gap-2 self-start sm:self-auto">
             {isAuthorized ? (
               <span className="text-[11px] font-semibold text-[var(--app-ok)] bg-[var(--app-ok-soft)] border border-emerald-500/30 px-2.5 py-1 rounded-md flex items-center gap-1">
-                <Check className="w-3 h-3" /> Spotify Connected
+                <Check className="w-3 h-3" /> Spotify Connected (PKCE)
               </span>
             ) : (
               <span className="text-[11px] font-semibold text-[var(--app-warn)] bg-[var(--app-warn-soft)] border border-amber-500/30 px-2.5 py-1 rounded-md">
@@ -146,18 +257,29 @@ export const SpotifyConnector: React.FC<SpotifyConnectorProps> = ({
             </div>
             <p className="leading-relaxed text-[var(--app-text-secondary)]">
               {isExpired
-                ? 'Token sesi Spotify Anda telah kedaluwarsa. Sambungkan ulang melalui Spotify OAuth untuk melanjutkan pencarian katalog.'
-                : 'Spotify requires an active OAuth access token or registered Client ID to search track catalog metadata. Client secrets are never embedded in the frontend code.'}
+                ? 'Token sesi Spotify Anda telah kedaluwarsa dan tidak memiliki refresh token aktif. Sambungkan ulang melalui Authorization Code + PKCE.'
+                : 'Spotify menggunakan Authorization Code with PKCE (SHA-256). Client secret tidak pernah disematkan di aplikasi frontend atau Android.'}
             </p>
+            {redirectUriPreview && (
+              <div className="text-[11px] text-[var(--app-text-muted)] font-mono-num break-all bg-[var(--app-surface)]/60 px-2.5 py-1.5 rounded-lg border border-[var(--app-border)]">
+                Redirect URI: {redirectUriPreview}
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center gap-2 pt-1">
               {isClientIdConfigured ? (
                 <button
                   type="button"
-                  onClick={handleStartOAuthConnect}
-                  className="min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center gap-1.5 transition-colors"
+                  onClick={() => void handleStartOAuthConnect()}
+                  disabled={isConnecting}
+                  className="min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-xs flex items-center gap-1.5 transition-colors"
                 >
-                  <LogIn className="w-4 h-4" /> {isExpired ? 'Reconnect Spotify OAuth' : 'Connect with Spotify OAuth'}
+                  <LogIn className="w-4 h-4" />{' '}
+                  {isConnecting
+                    ? 'Preparing PKCE...'
+                    : isExpired
+                      ? 'Reconnect Spotify PKCE'
+                      : 'Connect with Spotify PKCE'}
                 </button>
               ) : (
                 <button
@@ -171,7 +293,7 @@ export const SpotifyConnector: React.FC<SpotifyConnectorProps> = ({
               {isExpired && (
                 <button
                   type="button"
-                  onClick={() => onUpdateSpotifyToken('', 0)}
+                  onClick={() => onUpdateSpotifyToken('', 0, '')}
                   className="min-h-[44px] px-3 rounded-xl border border-[var(--app-border)] text-[var(--app-text-secondary)] hover:text-[var(--app-text)] text-xs font-semibold"
                 >
                   Clear Token
@@ -180,20 +302,34 @@ export const SpotifyConnector: React.FC<SpotifyConnectorProps> = ({
             </div>
           </div>
         ) : (
-          <div className="flex items-center justify-between text-xs text-[var(--app-text-secondary)] bg-[var(--app-surface-muted)] px-3.5 py-1.5 rounded-xl border border-[var(--app-border)]">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--app-text-secondary)] bg-[var(--app-surface-muted)] px-3.5 py-1.5 rounded-xl border border-[var(--app-border)]">
             <span className="text-[var(--app-ok)] font-semibold">
-              Session token active
-              {typeof tokenExpiry === 'number' && tokenExpiry > Date.now()
+              {isExpired && hasRefreshToken
+                ? 'Access token expired (auto-refresh via PKCE ready)'
+                : 'PKCE session active'}
+              {!isExpired && typeof tokenExpiry === 'number' && tokenExpiry > Date.now()
                 ? ` · expires ${new Date(tokenExpiry).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
                 : ''}
             </span>
-            <button
-              type="button"
-              onClick={() => onUpdateSpotifyToken('', 0)}
-              className="min-h-[44px] px-2 -mr-1 text-[var(--app-text-secondary)] hover:text-[var(--app-error)] transition-colors flex items-center gap-1.5 font-semibold"
-            >
-              <LogOut className="w-3.5 h-3.5" /> Disconnect
-            </button>
+            <div className="flex items-center gap-1.5">
+              {hasRefreshToken && isClientIdConfigured && (
+                <button
+                  type="button"
+                  onClick={() => void handleRefreshTokenNow()}
+                  disabled={isRefreshing}
+                  className="min-h-[44px] px-2.5 text-[var(--app-text-secondary)] hover:text-[var(--app-accent-text)] transition-colors flex items-center gap-1 font-semibold disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} /> Refresh
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onUpdateSpotifyToken('', 0, '')}
+                className="min-h-[44px] px-2 -mr-1 text-[var(--app-text-secondary)] hover:text-[var(--app-error)] transition-colors flex items-center gap-1.5 font-semibold"
+              >
+                <LogOut className="w-3.5 h-3.5" /> Disconnect
+              </button>
+            </div>
           </div>
         )}
 

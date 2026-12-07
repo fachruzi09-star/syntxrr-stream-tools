@@ -100,6 +100,7 @@ export interface AppSettings {
   youtubeApiKey?: string;
   spotifyClientId?: string;
   spotifyAccessToken?: string;
+  spotifyRefreshToken?: string;
   spotifyTokenExpiry?: number;
   audioVolume?: number;
   audioAutoplayNext?: boolean;
@@ -865,6 +866,9 @@ export interface DeckPairingData {
   sessionId: string;
   hostDeviceName: string;
   createdAt: number;
+  url?: string;
+  lanReachable?: boolean;
+  transportMode?: 'native_android_lan' | 'browser_local_channel';
 }
 
 export interface ConnectedRemoteDevice {
@@ -873,5 +877,6 @@ export interface ConnectedRemoteDevice {
   connectedAt: number;
   lastPing: number;
   isApproved: boolean;
+  remoteAddress?: string;
 }
 

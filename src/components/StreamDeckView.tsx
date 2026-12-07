@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   DeckTelemetry,
   DeckButton,
@@ -16,7 +16,9 @@ import {
   DEFAULT_DECK_BUTTONS,
   isDeckCommandSupportedOnHost,
   resolveAdjacentPresetId,
+  type LanRemoteSessionState,
 } from '../services/streamDeckService';
+import { generateQrCode } from '../services/qrCode';
 import { showInAppNotice } from '../services/uiNotice';
 import {
   Smartphone,
@@ -129,11 +131,19 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
     viewerCount,
   });
 
-  const [pages] = useState<DeckPage[]>(DEFAULT_DECK_PAGES);
+  const [pages, setPages] = useState<DeckPage[]>(DEFAULT_DECK_PAGES);
   const [activePageId, setActivePageId] = useState<string>('page_main');
-  const [buttons] = useState<DeckButton[]>(DEFAULT_DECK_BUTTONS);
+  const [buttons, setButtons] = useState<DeckButton[]>(DEFAULT_DECK_BUTTONS);
+
+  const [remoteMode, setRemoteMode] = useState<'lan' | 'local_tab'>('lan');
+  const [remoteHostIp, setRemoteHostIp] = useState('');
+  const [remotePort, setRemotePort] = useState('38420');
+  const [remotePinOrToken, setRemotePinOrToken] = useState('');
+  const [remoteDeviceName, setRemoteDeviceName] = useState('HP Remote Pengendali');
+  const [remoteConnecting, setRemoteConnecting] = useState(false);
 
   const [remoteConnected, setRemoteConnected] = useState(false);
+  const [remoteReconnecting, setRemoteReconnecting] = useState(false);
   const [remoteTokenDraft, setRemoteTokenDraft] = useState('');
   const [remoteStatusMessage, setRemoteStatusMessage] = useState<string | null>(null);
   const [lastActionStatus, setLastActionStatus] = useState<{
@@ -146,8 +156,22 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
     { id: string; time: string; text: string; success: boolean }[]
   >([]);
 
-  // Mobile sheet drawers so keycaps always appear right above the fold
   const [mobileSheet, setMobileSheet] = useState<'pairing' | 'logs' | null>(null);
+
+  const qrMatrix = useMemo(() => {
+    if (
+      pairingData?.transportMode === 'native_android_lan' &&
+      pairingData?.lanReachable &&
+      pairingData?.url
+    ) {
+      try {
+        return generateQrCode(pairingData.url);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }, [pairingData?.transportMode, pairingData?.lanReachable, pairingData?.url]);
 
   useEffect(() => {
     if (role !== 'host') return;
@@ -261,8 +285,18 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
 
   useEffect(() => {
     if (role === 'host') {
-      const data = streamDeckService.startHost('Android Streaming Master');
-      setPairingData(data);
+      let active = true;
+      setPages(DEFAULT_DECK_PAGES);
+      setButtons(DEFAULT_DECK_BUTTONS);
+
+      void streamDeckService
+        .startHostSession('Android Streaming Master', {
+          pages: DEFAULT_DECK_PAGES,
+          buttons: DEFAULT_DECK_BUTTONS,
+        })
+        .then((data) => {
+          if (active) setPairingData(data);
+        });
 
       const unsubDevices = streamDeckService.onRemoteDevicesChange((devices) => {
         setConnectedDevices(devices);
@@ -315,18 +349,35 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
       });
 
       return () => {
+        active = false;
         unsubDevices();
         unsubCommand();
-      };
-    } else {
-      const unsubTelemetry = streamDeckService.onTelemetry((t) => {
-        setTelemetry(t);
-      });
-      return () => {
-        unsubTelemetry();
-        streamDeckService.disconnectRemote();
+        streamDeckService.stopHost();
       };
     }
+
+    const unsubTelemetry = streamDeckService.onTelemetry((t) => {
+      setTelemetry(t);
+    });
+    const unsubRemoteState = streamDeckService.onRemoteConnectionChange((st: LanRemoteSessionState) => {
+      setRemoteConnected(st.connected);
+      setRemoteReconnecting(Boolean(st.reconnecting));
+      if (st.pages && st.pages.length > 0) setPages(st.pages);
+      if (st.buttons && st.buttons.length > 0) setButtons(st.buttons);
+      if (st.error) {
+        setRemoteStatusMessage(st.error);
+      } else if (st.connected && st.hostIp) {
+        setRemoteStatusMessage(
+          `Terhubung ke Host LAN ${st.hostDeviceName || ''} (${st.hostIp}:${st.port})`,
+        );
+      }
+    });
+
+    return () => {
+      unsubTelemetry();
+      unsubRemoteState();
+      streamDeckService.disconnectRemote();
+    };
   }, [
     role,
     operatingMode,
@@ -360,6 +411,11 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
           setLastActionStatus({ id: btn.id, status: 'success', label: btn.label });
         } else {
           setLastActionStatus({ id: btn.id, status: 'error', label: ack.error || 'Ditolak' });
+          showInAppNotice({
+            tone: 'warn',
+            title: 'Perintah Ditolak Host',
+            message: ack.error || `Status: ${ack.status}`,
+          });
         }
       } else {
         if (!isDeckCommandSupportedOnHost(btn.command)) {
@@ -408,6 +464,42 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
     }
   };
 
+  const handleConnectLanRemote = async () => {
+    setRemoteConnecting(true);
+    setRemoteStatusMessage(null);
+    try {
+      const rawPinOrToken = remotePinOrToken.trim();
+      const isToken = rawPinOrToken.toLowerCase().startsWith('tok_');
+      const state = await streamDeckService.connectLanRemote({
+        hostIp: remoteHostIp.trim(),
+        port: Number(remotePort || 38420),
+        ...(isToken ? { token: rawPinOrToken } : { pin: rawPinOrToken }),
+        deviceName: remoteDeviceName.trim() || 'HP Remote Pengendali',
+      });
+      setRemoteConnected(state.connected);
+      setRemoteStatusMessage(
+        `Terhubung ke Host LAN ${state.hostDeviceName} (${state.hostIp}:${state.port})`,
+      );
+      showInAppNotice({
+        tone: 'success',
+        title: 'Remote LAN Terhubung',
+        message: `Siap mengendalikan ${state.hostDeviceName} melalui Wi-Fi / LAN.`,
+      });
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error ? err.message : 'Gagal terhubung ke server LAN Host.';
+      setRemoteConnected(false);
+      setRemoteStatusMessage(message);
+      showInAppNotice({
+        tone: 'warn',
+        title: 'Pairing LAN Gagal',
+        message,
+      });
+    } finally {
+      setRemoteConnecting(false);
+    }
+  };
+
   const handleConnectRemoteDirect = (explicitToken?: string) => {
     const token = (explicitToken ?? remoteTokenDraft).trim();
     if (!token) {
@@ -425,36 +517,36 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
     setRemoteStatusMessage('Terhubung ke Host melalui BroadcastChannel tab browser yang sama.');
   };
 
-  const handleCopyPairingToken = () => {
-    const token = pairingData?.pairingToken;
-    if (!token) return;
+  const copyTextWithNotice = (value: string | undefined, label: string) => {
+    if (!value) return;
     if (navigator.clipboard?.writeText) {
       navigator.clipboard
-        .writeText(token)
+        .writeText(value)
         .then(() => {
           showInAppNotice({
             tone: 'success',
-            title: 'Token Disalin',
-            message: 'Token pairing berhasil disalin ke clipboard.',
+            title: `${label} Disalin`,
+            message: `${label} berhasil disalin ke clipboard.`,
           });
         })
         .catch(() => {
           showInAppNotice({
             tone: 'warn',
             title: 'Gagal Menyalin',
-            message: 'Browser menolak akses clipboard. Salin token secara manual.',
+            message: `Browser menolak akses clipboard. Salin ${label.toLowerCase()} secara manual.`,
           });
         });
     } else {
       showInAppNotice({
         tone: 'warn',
         title: 'Clipboard Tidak Tersedia',
-        message: 'Salin token pairing secara manual dari layar.',
+        message: `Salin ${label.toLowerCase()} secara manual dari layar.`,
       });
     }
   };
 
   const activePageButtons = buttons.filter((b) => b.pageId === activePageId);
+  const isNativeLanActive = pairingData?.transportMode === 'native_android_lan';
 
   const renderIcon = (iconName: string, className = 'w-5 h-5') => {
     switch (iconName) {
@@ -513,48 +605,84 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
 
   const renderPairingStationContent = () => (
     <div className="space-y-4">
-      {/* Crisp Vector QR Matrix */}
-      <div className="flex flex-col items-center justify-center p-4 bg-white rounded-2xl max-w-[220px] mx-auto">
-        <div className="relative w-40 h-40 bg-white flex flex-col justify-between p-1">
-          <div className="flex justify-between">
-            <div className="w-10 h-10 border-4 border-neutral-900 rounded-lg flex items-center justify-center">
-              <div className="w-4 h-4 bg-neutral-900 rounded-xs" />
-            </div>
-            <div className="w-10 h-10 border-4 border-neutral-900 rounded-lg flex items-center justify-center">
-              <div className="w-4 h-4 bg-neutral-900 rounded-xs" />
-            </div>
+      {qrMatrix && pairingData?.url ? (
+        <div className="flex flex-col items-center justify-center p-4 bg-white rounded-2xl max-w-[232px] mx-auto">
+          <svg
+            viewBox={`0 0 ${qrMatrix.size + 4} ${qrMatrix.size + 4}`}
+            className="w-40 h-40"
+            shapeRendering="crispEdges"
+            role="img"
+            aria-label={`QR Code URL LAN ${pairingData.url}`}
+          >
+            <rect width={qrMatrix.size + 4} height={qrMatrix.size + 4} fill="#ffffff" />
+            <g fill="#111827">
+              {qrMatrix.modules.flatMap((row, r) =>
+                row.map((cell, c) =>
+                  cell ? <rect key={`${r}_${c}`} x={c + 2} y={r + 2} width={1} height={1} /> : null,
+                ),
+              )}
+            </g>
+          </svg>
+          <div className="text-[11px] font-mono-num font-bold text-neutral-900 mt-1.5 text-center break-all">
+            {pairingData.url}
           </div>
-
-          <div className="my-auto mx-auto w-24 h-12 grid grid-cols-6 gap-1 p-1">
-            {Array.from({ length: 24 }).map((_, i) => (
-              <div
-                key={i}
-                className={`rounded-xs ${
-                  (i * 7 + 3) % 2 === 0 ? 'bg-neutral-900' : 'bg-transparent'
-                }`}
-              />
-            ))}
-          </div>
-
-          <div className="flex justify-between items-end">
-            <div className="w-10 h-10 border-4 border-neutral-900 rounded-lg flex items-center justify-center">
-              <div className="w-4 h-4 bg-neutral-900 rounded-xs" />
-            </div>
-            <div className="px-2 py-0.5 bg-[#14171D] rounded text-[9px] font-black text-[#F2C230] uppercase tracking-wider">
-              SYNTXRR
-            </div>
+          <div className="text-xs font-mono-num font-bold text-neutral-900 mt-0.5">
+            PIN: {pairingData.pairingPin}
           </div>
         </div>
-        <div className="text-xs font-mono-num font-bold text-neutral-900 mt-1.5">
-          PIN: {pairingData?.pairingPin || '689231'}
+      ) : (
+        <div className="p-3.5 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs space-y-2">
+          <div className="font-bold text-[var(--app-text)] flex items-center justify-between gap-2">
+            <span>
+              {isNativeLanActive
+                ? 'Alamat IP Wi-Fi / LAN Tidak Terdeteksi'
+                : 'Mode Browser Web (Tanpa Server TCP LAN)'}
+            </span>
+            <span className="font-mono-num text-[var(--app-accent-text)]">
+              PIN: {pairingData?.pairingPin || '—'}
+            </span>
+          </div>
+          <p className="text-[11px] text-[var(--app-text-muted)] leading-relaxed">
+            {isNativeLanActive
+              ? 'Aktifkan Wi-Fi atau Hotspot agar HP kedua dapat memindai QR Code dan terhubung lewat jaringan LAN.'
+              : 'Peramban web tidak dapat membuka server TCP LAN lintas perangkat. Gunakan APK Android sebagai Host untuk kontrol dari HP kedua via Wi-Fi; browser mendukung sinkronisasi antar-tab via BroadcastChannel.'}
+          </p>
         </div>
-      </div>
+      )}
 
       <div className="divide-y divide-[var(--app-border)] rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs">
+        {isNativeLanActive && pairingData?.url && (
+          <div className="flex items-center justify-between gap-2 pl-3 pr-1.5 py-1">
+            <span className="text-[var(--app-text-muted)]">Alamat LAN</span>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="font-mono-num text-[11px] font-bold text-[var(--app-accent-text)] truncate max-w-[165px]">
+                {pairingData.url}
+              </span>
+              <button
+                type="button"
+                onClick={() => copyTextWithNotice(pairingData.url, 'Alamat LAN')}
+                className="btn-press min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-[var(--app-text-muted)] hover:text-[var(--app-accent-text)] hover:bg-[var(--app-surface-hover)]"
+                aria-label="Salin alamat LAN"
+              >
+                <Copy className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
         <div className="flex items-center justify-between gap-2 px-3 py-2.5">
-          <span className="text-[var(--app-text-muted)]">Saluran Host</span>
-          <span className="font-mono-num font-bold text-[var(--app-accent-text)] truncate max-w-[190px]">
-            {pairingData?.hostIp || 'BroadcastChannel lokal'}
+          <span className="text-[var(--app-text-muted)]">Transport</span>
+          <span className="font-mono-num font-bold text-[var(--app-text)] truncate max-w-[190px]">
+            {isNativeLanActive
+              ? `LAN HTTP (${pairingData?.hostIp}:${pairingData?.port})`
+              : pairingData?.hostIp || 'BroadcastChannel lokal'}
+          </span>
+        </div>
+
+        <div className="flex items-center justify-between gap-2 px-3 py-2.5">
+          <span className="text-[var(--app-text-muted)]">PIN Pairing</span>
+          <span className="font-mono-num font-bold text-[var(--app-accent-text)]">
+            {pairingData?.pairingPin || '—'}
           </span>
         </div>
 
@@ -562,12 +690,13 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
           <span className="text-[var(--app-text-muted)]">Token Pairing</span>
           <div className="flex items-center gap-1.5 min-w-0">
             <span className="font-mono-num text-[11px] text-[var(--app-text)] truncate max-w-[130px]">
-              {pairingData?.pairingToken || 'tok_syn_99824'}
+              {pairingData?.pairingToken || '—'}
             </span>
             <button
               type="button"
-              onClick={handleCopyPairingToken}
-              className="btn-press min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-[var(--app-text-muted)] hover:text-[var(--app-accent-text)] hover:bg-[var(--app-surface-hover)]"
+              onClick={() => copyTextWithNotice(pairingData?.pairingToken, 'Token Pairing')}
+              disabled={!pairingData?.pairingToken}
+              className="btn-press min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-[var(--app-text-muted)] hover:text-[var(--app-accent-text)] hover:bg-[var(--app-surface-hover)] disabled:opacity-40"
               aria-label="Salin token pairing"
             >
               <Copy className="w-4 h-4" />
@@ -585,7 +714,9 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
 
         {connectedDevices.length === 0 ? (
           <div className="p-3 rounded-xl bg-[var(--app-surface-muted)] border border-dashed border-[var(--app-border-strong)] text-center text-[11px] text-[var(--app-text-muted)] leading-relaxed">
-            Belum ada remote terhubung. Pindai QR atau buka tab Remote Kontrol pada HP kedua.
+            {isNativeLanActive
+              ? 'Belum ada remote terhubung. Pindai QR atau buka alamat LAN di browser HP kedua, lalu masukkan PIN.'
+              : 'Belum ada tab remote terhubung via BroadcastChannel lokal.'}
           </div>
         ) : (
           <div className="space-y-1.5">
@@ -601,6 +732,7 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
                       {dev.deviceName}
                     </div>
                     <div className="text-[10px] font-mono-num text-[var(--app-text-muted)]">
+                      {dev.remoteAddress ? `${dev.remoteAddress} · ` : ''}
                       {new Date(dev.connectedAt).toLocaleTimeString('id-ID')}
                     </div>
                   </div>
@@ -800,7 +932,7 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
         </div>
       </div>
 
-      {/* Single-Line Telemetry Ribbon (replaces 6 stacked telemetry boxes so keypads stay immediately visible) */}
+      {/* Single-Line Telemetry Ribbon */}
       <div className="px-3 py-2 rounded-xl bg-[var(--app-surface)] border border-[var(--app-border)] flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] font-mono-num">
         <div className="flex flex-wrap items-center gap-2.5 text-[var(--app-text-secondary)] min-w-0">
           <span className="inline-flex items-center gap-1.5 font-bold text-[var(--app-text)]">
@@ -840,14 +972,12 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
         </div>
       </div>
 
-      {/* HOST WORKSPACE: Keypads FIRST on mobile, 7/5 Split on Desktop */}
+      {/* HOST WORKSPACE */}
       {role === 'host' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-          {/* LEFT/TOP: Tactile 4x2 Keycaps + Desktop ACK Log */}
           <div className="lg:col-span-7 space-y-4 min-w-0">
             {renderKeycapGrid(false)}
 
-            {/* Desktop ACK Log */}
             <section className="hidden lg:block rounded-2xl bg-[var(--app-surface)] border border-[var(--app-border)] p-4 space-y-3">
               <div className="flex items-center justify-between text-xs font-bold text-[var(--app-text)] border-b border-[var(--app-border)] pb-2">
                 <span className="flex items-center gap-2">
@@ -866,27 +996,32 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
             </section>
           </div>
 
-          {/* RIGHT (Desktop only — Mobile accesses via compact header sheet buttons): Pairing Station */}
           <div className="hidden lg:block lg:col-span-5 rounded-2xl bg-[var(--app-surface)] border border-[var(--app-border)] p-4 sm:p-5 space-y-4">
             <div className="flex items-center justify-between gap-2 border-b border-[var(--app-border)] pb-3">
               <div>
                 <h2 className="font-display text-sm font-bold text-[var(--app-text)] flex items-center gap-2">
                   <QrCode className="w-4 h-4 text-[var(--app-accent-text)]" />
-                  <span>Sinkronisasi Tab Lokal</span>
+                  <span>
+                    {isNativeLanActive ? 'Server LAN Stream Deck' : 'Sinkronisasi Tab Lokal'}
+                  </span>
                 </h2>
                 <p className="text-[11px] text-[var(--app-text-muted)] mt-0.5">
-                  BroadcastChannel pada browser yang sama (bukan server LAN lintas perangkat)
+                  {isNativeLanActive
+                    ? 'Terbuka di Wi-Fi lokal untuk HP kedua atau peramban eksternal'
+                    : 'BroadcastChannel pada browser yang sama (bukan server LAN lintas perangkat)'}
                 </p>
               </div>
               <span
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[10px] font-bold shrink-0"
                 style={{
-                  backgroundColor: 'var(--app-ok-soft)',
-                  borderColor: 'color-mix(in srgb, var(--app-ok) 40%, transparent)',
-                  color: 'var(--app-ok)',
+                  backgroundColor: isNativeLanActive ? 'var(--app-ok-soft)' : 'var(--app-warn-soft)',
+                  borderColor: isNativeLanActive
+                    ? 'color-mix(in srgb, var(--app-ok) 40%, transparent)'
+                    : 'color-mix(in srgb, var(--app-warn) 40%, transparent)',
+                  color: isNativeLanActive ? 'var(--app-ok)' : 'var(--app-warn)',
                 }}
               >
-                <Wifi className="w-3 h-3" /> Siap
+                <Wifi className="w-3 h-3" /> {isNativeLanActive ? 'Server LAN Aktif' : 'Tab Lokal'}
               </span>
             </div>
             {renderPairingStationContent()}
@@ -903,7 +1038,7 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
                 <div
                   className="w-10 h-10 rounded-xl border flex items-center justify-center shrink-0"
                   style={
-                    remoteConnected
+                    remoteConnected && !remoteReconnecting
                       ? {
                           backgroundColor: 'var(--app-ok-soft)',
                           borderColor: 'color-mix(in srgb, var(--app-ok) 40%, transparent)',
@@ -916,18 +1051,35 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
                         }
                   }
                 >
-                  {remoteConnected ? <Wifi className="w-5 h-5" /> : <WifiOff className="w-5 h-5" />}
+                  {remoteConnected && !remoteReconnecting ? (
+                    <Wifi className="w-5 h-5" />
+                  ) : (
+                    <WifiOff className="w-5 h-5" />
+                  )}
                 </div>
                 <div className="min-w-0">
                   <div className="text-xs font-bold text-[var(--app-text)] flex flex-wrap items-center gap-1.5">
                     <span>Status Remote:</span>
-                    <span style={{ color: remoteConnected ? 'var(--app-ok)' : 'var(--app-warn)' }}>
-                      {remoteConnected ? 'TERHUBUNG KE HOST' : 'MENUNGGU PAIRING'}
+                    <span
+                      style={{
+                        color:
+                          remoteConnected && !remoteReconnecting
+                            ? 'var(--app-ok)'
+                            : 'var(--app-warn)',
+                      }}
+                    >
+                      {remoteReconnecting
+                        ? 'MENYAMBUNG ULANG...'
+                        : remoteConnected
+                          ? 'TERHUBUNG KE HOST'
+                          : 'MENUNGGU PAIRING'}
                     </span>
                   </div>
                   <div className="text-[11px] text-[var(--app-text-muted)]">
                     {remoteStatusMessage ||
-                      'Masukkan Token Pairing dari tab Host pada browser yang sama.'}
+                      (remoteMode === 'lan'
+                        ? 'Masukkan IP, Port, dan PIN Host Android, atau pindai QR Host di browser perangkat kedua.'
+                        : 'Masukkan Token Pairing dari tab Host pada browser yang sama.')}
                   </div>
                 </div>
               </div>
@@ -938,6 +1090,7 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
                   onClick={() => {
                     streamDeckService.disconnectRemote();
                     setRemoteConnected(false);
+                    setRemoteReconnecting(false);
                     setRemoteStatusMessage('Koneksi remote diputus.');
                   }}
                   className="btn-press w-full sm:w-auto min-h-[44px] px-4 rounded-xl bg-rose-950/60 hover:bg-rose-900 border border-rose-700/70 text-rose-200 text-xs font-bold shrink-0"
@@ -948,37 +1101,100 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
             </div>
 
             {!remoteConnected && (
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1 border-t border-[var(--app-border)]">
-                <input
-                  type="text"
-                  value={remoteTokenDraft}
-                  onChange={(e) => setRemoteTokenDraft(e.target.value)}
-                  placeholder="Tempel Token Pairing (tok_...) dari tab Host"
-                  aria-label="Token Pairing Stream Deck"
-                  className="flex-1 min-h-[44px] px-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs font-mono-num text-[var(--app-text)] placeholder-[var(--app-text-muted)] focus:outline-none focus:border-[var(--app-accent)]"
-                />
-                <div className="flex items-center gap-2 shrink-0">
-                  {pairingData?.pairingToken && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setRemoteTokenDraft(pairingData.pairingToken);
-                        handleConnectRemoteDirect(pairingData.pairingToken);
-                      }}
-                      className="btn-press min-h-[44px] px-3 rounded-xl bg-[var(--app-surface-muted)] hover:bg-[var(--app-surface-hover)] border border-[var(--app-border)] text-xs font-semibold text-[var(--app-text)]"
-                    >
-                      Pakai Token Tab Ini
-                    </button>
-                  )}
+              <div className="space-y-3 pt-2 border-t border-[var(--app-border)]">
+                <div className="inline-flex p-0.5 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)]">
                   <button
                     type="button"
-                    onClick={() => handleConnectRemoteDirect()}
-                    className="btn-press min-h-[44px] px-4 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] text-[var(--app-accent-ink)] text-xs font-bold inline-flex items-center justify-center gap-2"
+                    onClick={() => setRemoteMode('lan')}
+                    className={`btn-press min-h-[36px] px-3 rounded-[9px] text-xs font-bold ${
+                      remoteMode === 'lan'
+                        ? 'bg-[var(--app-accent)] text-[var(--app-accent-ink)]'
+                        : 'text-[var(--app-text-secondary)]'
+                    }`}
                   >
-                    <RefreshCw className="w-4 h-4" />
-                    <span>Hubungkan</span>
+                    LAN Lintas Perangkat
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRemoteMode('local_tab')}
+                    className={`btn-press min-h-[36px] px-3 rounded-[9px] text-xs font-bold ${
+                      remoteMode === 'local_tab'
+                        ? 'bg-[var(--app-accent)] text-[var(--app-accent-ink)]'
+                        : 'text-[var(--app-text-secondary)]'
+                    }`}
+                  >
+                    Tab Browser Lokal
                   </button>
                 </div>
+
+                {remoteMode === 'lan' ? (
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <input
+                        type="text"
+                        value={remoteHostIp}
+                        onChange={(e) => setRemoteHostIp(e.target.value)}
+                        placeholder="IP Host LAN (mis. 192.168.1.25)"
+                        aria-label="IP Address Host LAN"
+                        className="sm:col-span-2 min-h-[44px] px-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs font-mono-num text-[var(--app-text)] placeholder-[var(--app-text-muted)] focus:outline-none focus:border-[var(--app-accent)]"
+                      />
+                      <input
+                        type="number"
+                        value={remotePort}
+                        onChange={(e) => setRemotePort(e.target.value)}
+                        placeholder="Port (38420)"
+                        aria-label="Port Server LAN Host"
+                        className="min-h-[44px] px-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs font-mono-num text-[var(--app-text)] placeholder-[var(--app-text-muted)] focus:outline-none focus:border-[var(--app-accent)]"
+                      />
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <input
+                        type="text"
+                        value={remotePinOrToken}
+                        onChange={(e) => setRemotePinOrToken(e.target.value)}
+                        placeholder="PIN 6-digit atau Token Pairing (tok_...)"
+                        aria-label="PIN atau Token Pairing LAN"
+                        className="min-h-[44px] px-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs font-mono-num text-[var(--app-text)] placeholder-[var(--app-text-muted)] focus:outline-none focus:border-[var(--app-accent)]"
+                      />
+                      <input
+                        type="text"
+                        value={remoteDeviceName}
+                        onChange={(e) => setRemoteDeviceName(e.target.value)}
+                        placeholder="Nama Perangkat Remote"
+                        aria-label="Nama Perangkat Remote"
+                        className="min-h-[44px] px-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs text-[var(--app-text)] placeholder-[var(--app-text-muted)] focus:outline-none focus:border-[var(--app-accent)]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleConnectLanRemote()}
+                        disabled={remoteConnecting}
+                        className="btn-press min-h-[44px] px-4 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] disabled:opacity-50 text-[var(--app-accent-ink)] text-xs font-bold inline-flex items-center justify-center gap-2"
+                      >
+                        <RefreshCw className={`w-4 h-4 ${remoteConnecting ? 'animate-spin' : ''}`} />
+                        <span>{remoteConnecting ? 'Menghubungkan...' : 'Hubungkan LAN'}</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                    <input
+                      type="text"
+                      value={remoteTokenDraft}
+                      onChange={(e) => setRemoteTokenDraft(e.target.value)}
+                      placeholder="Tempel Token Pairing (tok_...) dari tab Host"
+                      aria-label="Token Pairing Stream Deck"
+                      className="flex-1 min-h-[44px] px-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs font-mono-num text-[var(--app-text)] placeholder-[var(--app-text-muted)] focus:outline-none focus:border-[var(--app-accent)]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleConnectRemoteDirect()}
+                      className="btn-press min-h-[44px] px-4 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] text-[var(--app-accent-ink)] text-xs font-bold inline-flex items-center justify-center gap-2 shrink-0"
+                    >
+                      <RefreshCw className="w-4 h-4" />
+                      <span>Hubungkan Tab Lokal</span>
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -987,7 +1203,7 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
         </div>
       )}
 
-      {/* Mobile Bottom Sheet Drawer (Pairing QR / ACK Logs) */}
+      {/* Mobile Bottom Sheet Drawer */}
       {mobileSheet && (
         <div
           role="dialog"
