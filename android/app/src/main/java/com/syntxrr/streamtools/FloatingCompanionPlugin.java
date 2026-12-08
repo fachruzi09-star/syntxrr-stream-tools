@@ -230,7 +230,13 @@ public class FloatingCompanionPlugin extends Plugin {
             default:
                 break;
         }
+        try {
+            NativeSongRequestManager.getInstance(getContext().getApplicationContext())
+                    .setAudioVolumeUnit(player.getVolume(), player.isMuted());
+        } catch (Exception ignored) {
+        }
         if (hud != null) {
+            hud.syncMusicAudioControls(player.isMuted(), Math.round(player.getVolume() * 100f));
             hud.applyNativeMusicSnapshot(player.getStatus());
         }
         return applied;
@@ -884,9 +890,6 @@ public class FloatingCompanionPlugin extends Plugin {
                     }
                 } else if ("music.volume".equals(action) || "mixer.music".equals(action)) {
                     applyNativeMusicCommand(currentHud, "music.volume", value);
-                    if (currentHud != null) {
-                        currentHud.setMusicVolume(value);
-                    }
                     handledByNative = true;
                 } else if ("mixer.sfx".equals(action) || "soundboard.volume".equals(action)) {
                     float sfxUnit = Math.max(0, Math.min(100, value)) / 100.0f;
@@ -912,7 +915,20 @@ public class FloatingCompanionPlugin extends Plugin {
                         return;
                     }
                 } else if ("mic.mute".equals(action)) {
-                    if (plugin != null) {
+                    ModeBStreamStatusSnapshot modeBSnap = ModeBStreamService.getStatusSnapshot();
+                    if (isModeBSessionActiveSnapshot(modeBSnap)) {
+                        if ("microphone".equals(modeBSnap.activeAudioRoute)) {
+                            ModeBStreamService.SetMicConfigResult micRes =
+                                    ModeBStreamService.setRuntimeMicConfig(!modeBSnap.micMuted, modeBSnap.micGain);
+                            handledByNative = micRes.appliedToLiveEncoder;
+                            value = micRes.micMuted ? 1 : 0;
+                        }
+                        if (plugin != null) {
+                            plugin.syncHudMixerMicStatus();
+                        } else if (currentHud != null) {
+                            syncDetachedMixerMicStatus(appContext, currentHud);
+                        }
+                    } else if (plugin != null) {
                         plugin.handleHudMicMuteCommand();
                     }
                 }
@@ -971,31 +987,51 @@ public class FloatingCompanionPlugin extends Plugin {
                 || "reshare_waiting".equals(st);
     }
 
+    private static void applyModeBMixerMicStatus(
+            @NonNull FloatingHudManager hud,
+            @NonNull ModeBStreamStatusSnapshot modeBSnap) {
+        if ("internal".equals(modeBSnap.activeAudioRoute)) {
+            hud.updateMixerMicState(
+                    false,
+                    false,
+                    0,
+                    "Mode B: Internal",
+                    "off",
+                    "Siaran Mode B merekam audio internal perangkat (mikrofon nonaktif)."
+            );
+        } else if ("microphone".equals(modeBSnap.activeAudioRoute)) {
+            int displayLevel = modeBSnap.micMuted
+                    ? 0
+                    : Math.min(100, Math.round(modeBSnap.micGain / 2.0f));
+            hud.updateMixerMicState(
+                    true,
+                    modeBSnap.micMuted,
+                    displayLevel,
+                    modeBSnap.micMuted ? "Mode B: Mic Mute" : "Mode B: Mic " + modeBSnap.micGain + "%",
+                    modeBSnap.micMuted ? "warn" : "ok",
+                    modeBSnap.micMuted
+                            ? "Mikrofon encoder RTMP Mode B sedang di-mute."
+                            : "Mikrofon aktif pada encoder RTMP Mode B (gain " + modeBSnap.micGain + "%)."
+            );
+        } else {
+            hud.updateMixerMicState(
+                    false,
+                    false,
+                    0,
+                    "Mode B: Campuran",
+                    "ok",
+                    "Rute Campuran (mix) menggabungkan audio internal & mikrofon di mixer Android; mute mic independen hanya tersedia pada rute Mikrofon."
+            );
+        }
+    }
+
     private static void syncDetachedMixerMicStatus(@NonNull Context appContext, @NonNull FloatingHudManager hud) {
         if (!hud.isHudVisible() || !"mixer".equals(hud.getActivePanel())) {
             return;
         }
         ModeBStreamStatusSnapshot modeBSnap = ModeBStreamService.getStatusSnapshot();
         if (isModeBSessionActiveSnapshot(modeBSnap)) {
-            if ("internal".equals(modeBSnap.activeAudioRoute)) {
-                hud.updateMixerMicState(
-                        false,
-                        false,
-                        0,
-                        "Mode B: Internal",
-                        "off",
-                        "Siaran Mode B merekam audio internal perangkat (mikrofon nonaktif)."
-                );
-            } else {
-                hud.updateMixerMicState(
-                        false,
-                        false,
-                        0,
-                        "Dipakai Mode B",
-                        "ok",
-                        "Mikrofon aktif digunakan encoder RTMP Mode B (" + modeBSnap.activeAudioRoute + ")."
-                );
-            }
+            applyModeBMixerMicStatus(hud, modeBSnap);
             return;
         }
         NativeMicMonitor probe = new NativeMicMonitor(appContext);
@@ -1031,6 +1067,11 @@ public class FloatingCompanionPlugin extends Plugin {
         if (hud == null || !hud.isHudVisible() || !"mixer".equals(hud.getActivePanel())) {
             return;
         }
+        ModeBStreamStatusSnapshot modeBSnap = ModeBStreamService.getStatusSnapshot();
+        if (isModeBSessionActiveSnapshot(modeBSnap)) {
+            applyModeBMixerMicStatus(hud, modeBSnap);
+            return;
+        }
         final boolean muted;
         synchronized (mMicLock) {
             muted = mMicMuted;
@@ -1044,30 +1085,6 @@ public class FloatingCompanionPlugin extends Plugin {
                     "warn",
                     "Monitor lokal SYNTXRR dimute. Mikrofon TikTok LIVE dan Mode B tidak terpengaruh."
             );
-            return;
-        }
-
-        ModeBStreamStatusSnapshot modeBSnap = ModeBStreamService.getStatusSnapshot();
-        if (isModeBSessionActiveSnapshot(modeBSnap)) {
-            if ("internal".equals(modeBSnap.activeAudioRoute)) {
-                hud.updateMixerMicState(
-                        false,
-                        false,
-                        0,
-                        "Mode B: Internal",
-                        "off",
-                        "Siaran Mode B merekam audio internal perangkat (mikrofon nonaktif)."
-                );
-            } else {
-                hud.updateMixerMicState(
-                        false,
-                        false,
-                        0,
-                        "Dipakai Mode B",
-                        "ok",
-                        "Mikrofon aktif digunakan encoder RTMP Mode B (" + modeBSnap.activeAudioRoute + ")."
-                );
-            }
             return;
         }
 

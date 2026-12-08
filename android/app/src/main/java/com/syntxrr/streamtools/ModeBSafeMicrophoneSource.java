@@ -21,6 +21,8 @@ final class ModeBSafeMicrophoneSource extends AudioSource implements GetMicropho
     private final ModeBScreensaverAudioPcmQueue screensaverAudioQueue;
 
     private volatile GetMicrophoneData output;
+    private volatile boolean micMuted = false;
+    private volatile float micGainFactor = 1.0f;
     private boolean microphoneCreationAttempted;
 
     ModeBSafeMicrophoneSource() {
@@ -100,8 +102,23 @@ final class ModeBSafeMicrophoneSource extends AudioSource implements GetMicropho
         stop();
     }
 
+    void setMicConfig(boolean muted, int gainPercent) {
+        this.micMuted = muted;
+        int clampedPercent = Math.max(0, Math.min(200, gainPercent));
+        this.micGainFactor = clampedPercent / 100.0f;
+    }
+
+    boolean isMicMuted() {
+        return micMuted;
+    }
+
+    int getMicGainPercent() {
+        return Math.round(micGainFactor * 100.0f);
+    }
+
     @Override
     public void inputPCMData(Frame frame) {
-        ModeBAudioPcmFrameForwarder.forward(frame, output, screensaverAudioQueue, getSampleRate(), isStereo());
+        ModeBAudioPcmFrameForwarder.forward(
+                frame, output, screensaverAudioQueue, getSampleRate(), isStereo(), micMuted, micGainFactor);
     }
 }

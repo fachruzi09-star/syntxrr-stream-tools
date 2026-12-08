@@ -9,6 +9,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import type { PluginListenerHandle } from '@capacitor/core';
 import type { AlertEvent, LocalAudioTrackMeta, StudioElement, StudioPreset } from '../../types';
 import { appendAlertHistory } from '../alertHistory';
 import { streamEventBus } from '../eventBus';
@@ -16,6 +17,7 @@ import { buildMusicModel } from '../hudController';
 import { stepLocalPlaylistTrack } from '../musicTransportHelper';
 import { applyPresetGroupStateToElements, normalizeStudioPreset } from '../presetModel';
 import { generateQrCode } from '../qrCode';
+import { SongRequestEngine, type NativeAudioBridgeAdapter } from '../songRequestEngine';
 import {
   SPOTIFY_AUTHORIZE_ENDPOINT,
   SPOTIFY_TOKEN_ENDPOINT,
@@ -31,7 +33,15 @@ import {
   refreshSpotifyAccessToken,
   exchangeSpotifyAuthorizationCode,
 } from '../spotifyService';
-import { StorageService } from '../storage';
+import {
+  __resetNativeStreamingBridgeForTests,
+  __setNativeStreamingBridgeTestAdapter,
+  normalizeModeBStreamSnapshot,
+  setModeBMicConfig,
+  type NativeStreamingPluginInterface,
+} from '../nativeStreamingBridge';
+import { prepareAndStartModeBStream } from '../modeBController';
+import { DEFAULT_SETTINGS, DEFAULT_STUDIO_ELEMENTS, StorageService } from '../storage';
 import {
   DEFAULT_DECK_BUTTONS,
   DEFAULT_DECK_PAGES,
@@ -39,6 +49,20 @@ import {
   resolveAdjacentPresetId,
   streamDeckService,
 } from '../streamDeckService';
+import {
+  LAN_E2EE_PROTOCOL,
+  base64UrlDecode,
+  base64UrlEncode,
+  buildPairingSalt,
+  computeHostFingerprint,
+  derivePairingKeys,
+  deriveSessionKeys,
+  openAeadJson,
+  p256ComputeSharedSecret,
+  p256GenerateKeyPair,
+  sealAeadJson,
+  type EncryptedLanEnvelope,
+} from '../lanCrypto';
 
 let assertionCount = 0;
 
@@ -559,64 +583,137 @@ async function testQrAndStreamDeckLan(): Promise<void> {
   assertEqual(localPairing.port, 0, 'browser host port=0');
   streamDeckService.stopHost();
 
+  const hostKp = p256GenerateKeyPair();
+  const hostPubB64 = base64UrlEncode(hostKp.publicKey);
+  const hostFp = computeHostFingerprint(hostKp.publicKey);
+  const expectedPin = '654321';
+  const hostSessionId = 'ses_test_host';
+  const issuedChallenge = base64UrlEncode(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]));
+  let activeSessionKeys: ReturnType<typeof deriveSessionKeys> | null = null;
+  let hostRespSeq = 0;
+
   const originalFetch = globalThis.fetch;
   let revokedSession = false;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const body = init?.body ? JSON.parse(String(init.body)) : {};
-    if (url === 'http://192.168.1.55:38420/api/deck/pair') {
-      assertEqual(body.pin, '654321', 'LAN pair sends 6-digit PIN');
+    if (url === 'http://192.168.1.55:38420/api/deck/status') {
       return new Response(
         JSON.stringify({
-          success: true,
-          sessionToken: 'sd_lan_session_abc123',
-          deviceId: body.deviceId || 'rem_test',
+          protocol: LAN_E2EE_PROTOCOL,
           hostDeviceName: 'Android Host Pixel',
-          telemetry: {
-            isLive: true,
-            operatingMode: 'MODE_A_TIKTOK_COMPANION',
-            viewerCount: 42,
-            totalLikes: 900,
-            activeSceneName: 'Main Cam',
-            micMuted: false,
-            audioMuted: false,
-            overlayVisible: true,
-            fps: 60,
-            latencyMs: 12,
-            cpuPercent: null,
-            batteryPercent: null,
-            deviceTempC: null,
-            musicPlaying: false,
-            nowPlayingTitle: '',
-          },
-          buttons: DEFAULT_DECK_BUTTONS.slice(0, 2),
-          pages: DEFAULT_DECK_PAGES.slice(0, 1),
+          sessionId: hostSessionId,
+          requiresAuth: true,
+          port: 38420,
+          hostPublicKey: hostPubB64,
+          hostFingerprint: hostFp,
+          challengeNonce: issuedChallenge,
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       );
+    }
+    if (url === 'http://192.168.1.55:38420/api/deck/pair') {
+      assert(!('pin' in body), 'LAN pair must NEVER transmit PIN in cleartext JSON');
+      assertEqual(body.v, 1, 'LAN pair sends v=1 encrypted envelope');
+      const clientPubBytes = base64UrlDecode(body.clientPublicKey);
+      const sharedSecret = p256ComputeSharedSecret(hostKp.privateKey, clientPubBytes);
+      const pairSalt = buildPairingSalt(
+        hostSessionId,
+        base64UrlDecode(body.challengeNonce),
+        clientPubBytes,
+        hostKp.publicKey,
+      );
+      const pairKeys = derivePairingKeys(sharedSecret, expectedPin, pairSalt);
+      const reqAad = `POST|/api/deck/pair|${body.challengeNonce}|${body.clientPublicKey}`;
+      const innerPair = openAeadJson<Record<string, any>>(pairKeys, body as EncryptedLanEnvelope, reqAad);
+
+      const sid = 'sid_enc_abc';
+      const sessionToken = 'sd_lan_session_abc123';
+      activeSessionKeys = deriveSessionKeys(sharedSecret, sid, sessionToken);
+      const plainResp = {
+        success: true,
+        sid,
+        sessionToken,
+        deviceId: innerPair.deviceId || 'rem_test',
+        hostDeviceName: 'Android Host Pixel',
+        hostFingerprint: hostFp,
+        securityProtocol: LAN_E2EE_PROTOCOL,
+        sessionExpiresAt: Date.now() + 60_000,
+        telemetry: {
+          isStreaming: true,
+          streamDurationSec: 42,
+          viewerCount: 42,
+          activePresetName: 'Main Cam',
+          micMuted: false,
+          audioMuted: false,
+          fps: 60,
+          bitrateKbps: 4500,
+          cpuPercent: null,
+          batteryPercent: null,
+          deviceTempC: null,
+          musicNowPlaying: '',
+          musicIsPlaying: false,
+        },
+        buttons: DEFAULT_DECK_BUTTONS.slice(0, 2),
+        pages: DEFAULT_DECK_PAGES.slice(0, 1),
+      };
+      const respAad = `RESP|/api/deck/pair|${body.challengeNonce}|${body.clientPublicKey}`;
+      const sealedResp = sealAeadJson(pairKeys, sid, 1, Date.now(), respAad, plainResp);
+      return new Response(JSON.stringify(sealedResp), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
     }
     if (url === 'http://192.168.1.55:38420/api/deck/command') {
       if (revokedSession) {
         return new Response(JSON.stringify({ error: 'Sesi remote dicabut.' }), { status: 401 });
       }
-      if (body.command === 'start_live') {
-        return new Response(
-          JSON.stringify({ messageId: body.messageId, status: 'REJECTED', error: 'Forbidden' }),
-          { status: 200 },
-        );
-      }
-      return new Response(
-        JSON.stringify({
-          messageId: body.messageId,
-          status: 'SUCCESS',
+      assert(!init?.headers || !('Authorization' in (init.headers as Record<string, string>)), 'No Authorization Bearer header on LAN wire');
+      assert(Boolean(activeSessionKeys), 'Active session keys derived');
+      const reqAad = `REQ|/api/deck/command|${body.sid}|${body.seq}|${body.ts}`;
+      const innerCmd = openAeadJson<Record<string, any>>(activeSessionKeys!, body as EncryptedLanEnvelope, reqAad);
+      const respSeq = ++hostRespSeq;
+      const respTs = Date.now();
+      const respAad = `RESP|/api/deck/command|${body.sid}|${respSeq}|${respTs}`;
+      if (innerCmd.command === 'start_live') {
+        const rej = sealAeadJson(activeSessionKeys!, body.sid, respSeq, respTs, respAad, {
+          messageId: innerCmd.messageId,
+          status: 'REJECTED',
           timestamp: Date.now(),
-          hostTelemetry: { viewerCount: 45, isLive: true, operatingMode: 'MODE_A_TIKTOK_COMPANION', totalLikes: 910, activeSceneName: 'Main Cam', micMuted: true, audioMuted: false, overlayVisible: true, fps: 60, latencyMs: 10, cpuPercent: null, batteryPercent: null, deviceTempC: null, musicPlaying: false, nowPlayingTitle: '' },
-        }),
-        { status: 200 },
-      );
+          error: 'Forbidden',
+        });
+        return new Response(JSON.stringify(rej), { status: 403 });
+      }
+      const ok = sealAeadJson(activeSessionKeys!, body.sid, respSeq, respTs, respAad, {
+        messageId: innerCmd.messageId,
+        status: 'SUCCESS',
+        timestamp: Date.now(),
+        hostTelemetry: {
+          viewerCount: 45,
+          isStreaming: true,
+          streamDurationSec: 50,
+          activePresetName: 'Main Cam',
+          micMuted: true,
+          audioMuted: false,
+          fps: 60,
+          bitrateKbps: 4500,
+          cpuPercent: null,
+          batteryPercent: null,
+          deviceTempC: null,
+          musicNowPlaying: '',
+          musicIsPlaying: false,
+        },
+      });
+      return new Response(JSON.stringify(ok), { status: 200 });
     }
     if (url.startsWith('http://192.168.1.55:38420/api/deck/telemetry')) {
-      return new Response(JSON.stringify({ telemetry: { viewerCount: 45 } }), { status: 200 });
+      const respSeq = ++hostRespSeq;
+      const respTs = Date.now();
+      const respAad = `RESP|/api/deck/telemetry|${body.sid}|${respSeq}|${respTs}`;
+      const sealed = sealAeadJson(activeSessionKeys!, body.sid, respSeq, respTs, respAad, {
+        telemetry: { viewerCount: 45 },
+      });
+      return new Response(JSON.stringify(sealed), { status: 200 });
     }
     return new Response(JSON.stringify({}), { status: 200 });
   }) as unknown as typeof fetch;
@@ -625,11 +722,13 @@ async function testQrAndStreamDeckLan(): Promise<void> {
     const lanState = await streamDeckService.connectLanRemote({
       hostIp: '192.168.1.55',
       port: 38420,
-      pin: '654321',
+      pin: expectedPin,
+      expectedFingerprint: hostFp,
       deviceName: 'Test Remote Tablet',
     });
     assertEqual(lanState.connected, true, 'LAN remote paired successfully');
     assertEqual(lanState.hostDeviceName, 'Android Host Pixel', 'LAN host name populated');
+    assertEqual(lanState.fingerprintVerified, true, 'Host fingerprint verified via QR/expectedFingerprint');
 
     const ackOk = await streamDeckService.sendCommand('mute_mic');
     assertEqual(ackOk.status, 'SUCCESS', 'LAN command ACK returned SUCCESS');
@@ -971,11 +1070,371 @@ async function testP2Integrations(): Promise<void> {
   }
 }
 
+// ============================================================
+// Batch 2 (P0): Mode A, Song Request Reconciliation & Native/HUD Sync
+// ============================================================
+async function testBatch2ModeASongRequestAndHudSync(): Promise<void> {
+  const playedUrls: string[] = [];
+  let stateCb: ((ev: any) => void) | null = null;
+  let stopCalled = 0;
+
+  const mockBridge: NativeAudioBridgeAdapter = {
+    isNativeAndroid: () => true,
+    playMusicTrack: async (opts: any) => {
+      playedUrls.push(opts.sourceUri || opts.url || '');
+      setTimeout(() => {
+        stateCb?.({
+          trackId: opts.trackId,
+          status: 'playing',
+          durationMs: 210_000,
+          positionMs: 0,
+        });
+      }, 5);
+      return { success: true, status: 'preparing', isNative: true };
+    },
+    pauseMusicTrack: async () => ({
+      success: true,
+      isPlaying: false,
+      status: 'paused',
+      positionMs: 0,
+      durationMs: 0,
+      isNative: true,
+    }),
+    resumeMusicTrack: async () => ({
+      success: true,
+      isPlaying: true,
+      status: 'playing',
+      positionMs: 0,
+      durationMs: 0,
+      isNative: true,
+    }),
+    stopMusicTrack: async () => {
+      stopCalled += 1;
+      return { success: true, isNative: true };
+    },
+    setMusicVolume: async (volume: number) => ({ success: true, volume, isNative: true }),
+    getMusicStatus: async () => ({
+      trackId: '',
+      title: '',
+      artist: '',
+      status: 'idle',
+      isPlaying: false,
+      positionMs: 0,
+      durationMs: 0,
+      isNative: true,
+    }),
+    onMusicState: async (cb) => {
+      stateCb = cb;
+      return { remove: async () => {} } as PluginListenerHandle;
+    },
+    onMusicTransport: async () => ({ remove: async () => {} }) as PluginListenerHandle,
+  };
+
+  const engine = new SongRequestEngine(undefined, { nativeBridge: mockBridge });
+  try {
+    // 1. Even if dirty=false, differing active native player track + muted/volumeUnit syncs properly without stopping native playback
+    const reconciledDiff = engine.reconcileFromNativeBackgroundState({
+      dirty: false,
+      muted: true,
+      volumeUnit: 0.42,
+      currentTrack: {
+        id: 'sr_bg_active_1',
+        title: 'Night Drive',
+        artist: 'CC Collective',
+        provider: 'audius',
+        url: 'https://discoveryprovider.audius.co/v1/tracks/night_drive/stream',
+        mimeType: 'audio/mpeg',
+        durationSec: 205,
+        requester: 'viewer_1',
+      },
+      queue: [
+        {
+          id: 'sr_bg_queued_2',
+          title: 'Sunrise Walk',
+          artist: 'Jamendo Folk',
+          provider: 'jamendo',
+          url: 'https://mp3l.jamendo.com/track/sunrise.mp3',
+          mimeType: 'audio/mpeg',
+          durationSec: 195,
+          requester: 'viewer_2',
+        },
+      ],
+      player: {
+        trackId: 'sr_bg_active_1',
+        status: 'playing',
+        isPlaying: true,
+        positionMs: 12_000,
+        durationMs: 205_000,
+      },
+    });
+    assertEqual(reconciledDiff, true, 'reconcile updates even when dirty=false if nativeTrackDiffers/audio differs');
+    assertEqual(stopCalled, 0, 'reconcile must NEVER stop active native playback');
+    assertEqual(engine.getState().currentTrack?.id, 'sr_bg_active_1', 'currentTrack synced on nativeTrackDiffers');
+    assertEqual(engine.getState().isPlaying, true, 'isPlaying synced on nativeTrackDiffers');
+    assertEqual(engine.getState().muted, true, 'muted synced from native snapshot');
+    assertEqual(engine.getState().volume, 42, 'volume percentage synced from native volumeUnit');
+
+    // 2. Subsequent handleTrackEnded() advances to sr_bg_queued_2 cleanly (playbackGeneration/lastEndedPlaybackGen reset)
+    await engine.handleTrackEnded();
+    assertEqual(
+      playedUrls.includes('https://mp3l.jamendo.com/track/sunrise.mp3'),
+      true,
+      'handleTrackEnded after background reconciliation advances to queued track',
+    );
+    assertEqual(engine.getState().currentTrack?.id, 'sr_bg_queued_2', 'queued track became active track');
+
+    // 3. Mute-only/volume-only dirty delta updates without clobbering state
+    const volumeDeltaOk = engine.reconcileFromNativeBackgroundState({
+      dirty: false,
+      muted: false,
+      volumeUnit: 0.77,
+    });
+    assertEqual(volumeDeltaOk, true, 'mute/volume-only reconciliation accepted');
+    assertEqual(engine.getState().muted, false, 'muted cleared from native delta');
+    assertEqual(engine.getState().volume, 77, 'volume updated from native delta');
+
+    // 4. Native track completed during transition with pending queue triggers auto-advance microtask
+    const completedAdvance = engine.reconcileFromNativeBackgroundState({
+      dirty: true,
+      lastStatus: 'completed',
+      currentTrack: null,
+      queue: [
+        {
+          id: 'sr_bg_queued_3',
+          title: 'Final Horizon',
+          artist: 'Archive Synth',
+          provider: 'internet_archive',
+          url: 'https://archive.org/download/final/horizon.mp3',
+          mimeType: 'audio/mpeg',
+          durationSec: 220,
+          requester: 'viewer_3',
+        },
+      ],
+      player: {
+        trackId: '',
+        status: 'completed',
+        isPlaying: false,
+        positionMs: 0,
+        durationMs: 0,
+      },
+    });
+    assertEqual(completedAdvance, true, 'completed snapshot accepted');
+    await new Promise((r) => setTimeout(r, 30));
+    assertEqual(
+      playedUrls.includes('https://archive.org/download/final/horizon.mp3'),
+      true,
+      'completed native snapshot with queued item auto-advances next track',
+    );
+  } finally {
+    engine.destroy();
+  }
+
+  // 5. Native Java & App.tsx source contracts for Batch 2 fixes
+  const javaDir = resolve(process.cwd(), 'android/app/src/main/java/com/syntxrr/streamtools');
+  const nativeMusicSrc = readFileSync(resolve(javaDir, 'NativeMusicPlayer.java'), 'utf8');
+  const tiktokConnSrc = readFileSync(resolve(javaDir, 'TikTokLiveConnector.java'), 'utf8');
+  const hudMgrSrc = readFileSync(resolve(javaDir, 'FloatingHudManager.java'), 'utf8');
+  const pluginSrc = readFileSync(resolve(javaDir, 'FloatingCompanionPlugin.java'), 'utf8');
+  const nativeSrSrc = readFileSync(resolve(javaDir, 'NativeSongRequestManager.java'), 'utf8');
+  const appSrc = readFileSync(resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+
+  assert(
+    tiktokConnSrc.includes('public void refreshCompanionNotification()'),
+    'TikTokLiveConnector exposes refreshCompanionNotification()',
+  );
+  assert(
+    nativeMusicSrc.includes('connector.isSessionActive()') &&
+      nativeMusicSrc.includes('connector.refreshCompanionNotification()'),
+    'NativeMusicPlayer restores active TikTok notification when music pauses/stops',
+  );
+  assert(
+    hudMgrSrc.includes('public synchronized void syncMusicAudioControls('),
+    'FloatingHudManager implements syncMusicAudioControls',
+  );
+  assert(
+    pluginSrc.includes('.setAudioVolumeUnit(player.getVolume(), player.isMuted())') &&
+      pluginSrc.includes('hud.syncMusicAudioControls(player.isMuted()'),
+    'FloatingCompanionPlugin forwards native music mute/volume changes to SongRequestManager & HUD',
+  );
+  assert(
+    nativeSrSrc.includes('searchPlayableCandidates') &&
+      nativeSrSrc.includes('mPendingFallbacksByTrackId') &&
+      nativeSrSrc.includes('private int mMaxQueueSize = 5;') &&
+      nativeSrSrc.includes('private int mCooldownSec = 15;') &&
+      nativeSrSrc.includes('out.put("muted", mAudioMuted)') &&
+      nativeSrSrc.includes('out.put("volumeUnit", (double) mVolumeUnit)'),
+    'NativeSongRequestManager supports multi-candidate fallback, aligned defaults (5/15s), and mute/volume export',
+  );
+  assert(
+    appSrc.includes('reconcileNativeSongRequestFromResume'),
+    'App.tsx serializes native Song Request resume reconciliation',
+  );
+}
+
+// ============================================================
+// Batch 3: Mode B Live Mic Config + WakeLock/WifiLock + HUD Sync
+// ============================================================
+async function testBatch3ModeBMicConfigAndPowerLocks(): Promise<void> {
+  // 1. normalizeModeBStreamSnapshot normalizes mic fields cleanly
+  const micSnap = normalizeModeBStreamSnapshot({
+    status: 'live',
+    message: 'LIVE Mic',
+    isStreaming: true,
+    bitrateKbps: 3500,
+    requestedAudioSource: 'microphone',
+    activeAudioRoute: 'microphone',
+    micMuted: true,
+    micGain: 245,
+  });
+  assertEqual(micSnap.micMuted, true, 'normalizeModeBStreamSnapshot keeps micMuted=true');
+  assertEqual(micSnap.micGain, 200, 'normalizeModeBStreamSnapshot clamps micGain to 200');
+  assertEqual(micSnap.micControlSupported, true, 'microphone route implies micControlSupported=true');
+
+  // 2. prepareAndStartModeBStream forwards micMuted & clamped micGain to native startStream
+  let capturedStartArgs: Record<string, unknown> | null = null;
+  let capturedMicConfigArgs: { muted: boolean; gainPercent?: number } | null = null;
+
+  const mockPlugin: NativeStreamingPluginInterface = {
+    async clearOverlayAssets() {
+      return { success: true };
+    },
+    async clearOverlayAssetNamespace() {
+      return { success: true };
+    },
+    async uploadOverlayAsset() {
+      return { success: true, bytes: 4 };
+    },
+    async startStream(options) {
+      capturedStartArgs = options as unknown as Record<string, unknown>;
+      return { success: true, status: 'starting', message: 'Starting' };
+    },
+    async stopStream() {
+      return { success: true, status: 'stopping', canStartNewSession: false };
+    },
+    async requestScreenReshare() {
+      return { success: true, status: 'reshare_waiting', isStreaming: true };
+    },
+    async setHostWait() {
+      return { success: true, status: 'live', isStreaming: true };
+    },
+    async replaceLiveScene() {
+      return { success: true, status: 'live' };
+    },
+    async pushOverlayEvent() {
+      return { accepted: true };
+    },
+    async setMicConfig(options) {
+      capturedMicConfigArgs = options;
+      return {
+        success: true,
+        appliedToLiveEncoder: true,
+        sessionActive: true,
+        route: 'microphone',
+        micMuted: options.muted,
+        micGain: options.gainPercent ?? 100,
+        micControlSupported: true,
+        message: 'Mikrofon diperbarui',
+      };
+    },
+    async getStatus() {
+      return {
+        status: 'idle',
+        message: 'Ready',
+        isStreaming: false,
+        bitrateKbps: 0,
+        canStartNewSession: true,
+      };
+    },
+    async addListener() {
+      return { remove: async () => {} };
+    },
+  };
+
+  __setNativeStreamingBridgeTestAdapter({ isNativeAvailable: true, plugin: mockPlugin });
+  try {
+    const startRes = await prepareAndStartModeBStream({
+      settings: {
+        ...DEFAULT_SETTINGS,
+        operatingMode: 'MODE_B_STREAMING_ENCODER',
+        rtmpServer: 'rtmp://live.twitch.tv/app',
+        streamKey: 'stream_key_batch3',
+        modeBAudioSource: 'microphone',
+        micGain: 275,
+      },
+      elements: DEFAULT_STUDIO_ELEMENTS,
+      activePreset: null,
+      micMuted: true,
+      notificationAdapter: {
+        isNativeAndroid: () => true,
+        checkNotificationPermission: async () => ({ granted: true }),
+        requestNotificationPermission: async () => ({ granted: true }),
+      },
+      resolveAssets: async () => [],
+    });
+    assertEqual(startRes.snapshot.status, 'starting', 'Mode B start enters starting');
+    assert(Boolean(capturedStartArgs), 'startStream received Mode B payload');
+    assertEqual(capturedStartArgs!.micMuted, true, 'prepareAndStartModeBStream passes initial micMuted');
+    assertEqual(capturedStartArgs!.micGain, 200, 'prepareAndStartModeBStream clamps micGain to 200');
+
+    const micRes = await setModeBMicConfig({ muted: true, gainPercent: 165 });
+    const sentMicArgs = capturedMicConfigArgs as { muted: boolean; gainPercent?: number } | null;
+    assertEqual(micRes.appliedToLiveEncoder, true, 'setModeBMicConfig reports live encoder update');
+    assertEqual(micRes.micMuted, true, 'setModeBMicConfig reflects muted state');
+    assertEqual(micRes.micGain, 165, 'setModeBMicConfig reflects gain');
+    assertEqual(sentMicArgs?.muted, true, 'native setMicConfig invoked with muted=true');
+    assertEqual(sentMicArgs?.gainPercent, 165, 'native setMicConfig invoked with gainPercent=165');
+
+    __setNativeStreamingBridgeTestAdapter({ isNativeAvailable: false });
+    const webRes = await setModeBMicConfig({ muted: false, gainPercent: 100 });
+    assertEqual(webRes.appliedToLiveEncoder, false, 'setModeBMicConfig fails honestly off Android');
+  } finally {
+    await __resetNativeStreamingBridgeForTests();
+  }
+
+  // 3. Java & TypeScript runtime stability source contracts
+  const javaDir = resolve(process.cwd(), 'android/app/src/main/java/com/syntxrr/streamtools');
+  const serviceSrc = readFileSync(resolve(javaDir, 'ModeBStreamService.java'), 'utf8');
+  const streamingPluginSrc = readFileSync(resolve(javaDir, 'NativeStreamingPlugin.java'), 'utf8');
+  const hudPluginSrc = readFileSync(resolve(javaDir, 'FloatingCompanionPlugin.java'), 'utf8');
+  const forwarderSrc = readFileSync(resolve(javaDir, 'ModeBAudioPcmFrameForwarder.java'), 'utf8');
+  const appSrc = readFileSync(resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+
+  assert(
+    serviceSrc.includes('syntxrr:mode_b_stream') &&
+      serviceSrc.includes('syntxrr:mode_b_wifi') &&
+      serviceSrc.includes('acquireOrRenewStreamLocks();') &&
+      serviceSrc.includes('releaseStreamLocks();') &&
+      serviceSrc.includes('setRuntimeMicConfig'),
+    'ModeBStreamService acquires/renews bounded WakeLock + WifiLock, releases them on cleanup/destroy, and supports setRuntimeMicConfig',
+  );
+  assert(
+    streamingPluginSrc.includes('public void setMicConfig(PluginCall call)') &&
+      streamingPluginSrc.includes('EXTRA_MIC_MUTED') &&
+      streamingPluginSrc.includes('EXTRA_MIC_GAIN'),
+    'NativeStreamingPlugin exposes setMicConfig and forwards initial mic config',
+  );
+  assert(
+    hudPluginSrc.includes('applyModeBMixerMicStatus') &&
+      hudPluginSrc.includes('ModeBStreamService.setRuntimeMicConfig'),
+    'FloatingCompanionPlugin wires HUD mic.mute and Mixer status to active Mode B encoder',
+  );
+  assert(
+    forwarderSrc.includes('applyMuteAndGainInPlace'),
+    'ModeBAudioPcmFrameForwarder implements PCM16 mute and gain scaling',
+  );
+  assert(
+    appSrc.includes('setModeBMicConfig'),
+    'App.tsx wires live Mode B mic mute and micGain synchronization',
+  );
+}
+
 async function run(): Promise<void> {
   await testSpotifyOAuthPkce();
   await testQrAndStreamDeckLan();
   await testLocalAudioIndexedDbPersistence();
   await testP2Integrations();
+  await testBatch2ModeASongRequestAndHudSync();
+  await testBatch3ModeBMicConfigAndPowerLocks();
   console.log(`PASS remainingFunctionality.test.ts (${assertionCount} assertions)`);
 }
 

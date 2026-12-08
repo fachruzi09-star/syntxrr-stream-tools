@@ -967,6 +967,39 @@ public class FloatingHudManager {
         updatePanelSliderValueLocked("mixer", "mixer.music", volumePercent);
     }
 
+    public synchronized void syncMusicAudioControls(boolean muted, int volumePercent) {
+        setMusicVolume(volumePercent);
+        String musicJson = mPanelModels.get("music");
+        if (musicJson == null) return;
+        try {
+            JSONObject model = new JSONObject(musicJson);
+            JSONArray buttons = model.optJSONArray("buttons");
+            boolean changed = false;
+            if (buttons != null) {
+                for (int i = 0; i < buttons.length(); i++) {
+                    JSONObject b = buttons.optJSONObject(i);
+                    if (b != null && ("mute".equals(b.optString("id")) || "music.mute".equals(b.optString("action")))) {
+                        if (b.optBoolean("active", false) != muted) {
+                            b.put("active", muted);
+                            b.put("label", muted ? "Unmute" : "Mute");
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if (changed) {
+                String updated = model.toString();
+                mPanelModels.put("music", updated);
+                if ("music".equals(mActivePanel)) {
+                    mLastModelJson = updated;
+                }
+            }
+            if ("music".equals(mActivePanel)) {
+                renderLastKnownModel(false);
+            }
+        } catch (Exception ignored) {}
+    }
+
     public synchronized void setSfxVolume(int volumePercent) {
         updatePanelSliderValueLocked("soundboard", "soundboard.volume", volumePercent);
         updatePanelSliderValueLocked("mixer", "mixer.sfx", volumePercent);
@@ -1729,7 +1762,9 @@ public class FloatingHudManager {
             mMixerStatusText.setText(mNativeMicStatusText);
         }
         if (mMixerMuteButton != null) {
-            mMixerMuteButton.setText(mNativeMicMuted ? "Unmute monitor" : "Mute monitor");
+            String muteLabel = resolveMixerMuteButtonLabel(mNativeMicMuted);
+            mMixerMuteButton.setText(muteLabel);
+            mMixerMuteButton.setContentDescription(muteLabel);
             mMixerMuteButton.setTextColor(mNativeMicMuted ? C_TEXT : C_TEXT_DIM);
             mMixerMuteButton.setBackground(rounded(
                     dp(9),
@@ -1765,6 +1800,13 @@ public class FloatingHudManager {
                 }
             }
         }
+    }
+
+    private String resolveMixerMuteButtonLabel(boolean muted) {
+        if (mNativeMicStatusText != null && mNativeMicStatusText.startsWith("Mode B")) {
+            return muted ? "Unmute mic" : "Mute mic";
+        }
+        return muted ? "Unmute monitor" : "Mute monitor";
     }
 
     private void runOnUiThreadSafe(@NonNull Runnable task) {
@@ -2250,7 +2292,7 @@ public class FloatingHudManager {
             String label = button.optString("label", "");
             if (captureMixerRefs && "mic.mute".equals(action) && mNativeMicHasState) {
                 active = mNativeMicMuted;
-                label = mNativeMicMuted ? "Unmute monitor" : "Mute monitor";
+                label = resolveMixerMuteButtonLabel(mNativeMicMuted);
             }
 
             TextView view = text(label, 10f, active ? C_TEXT : C_TEXT_DIM, true);

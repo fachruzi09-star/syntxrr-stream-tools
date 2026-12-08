@@ -9,6 +9,23 @@ import {
   DeckPairingData,
   ConnectedRemoteDevice,
 } from '../types';
+import {
+  LAN_E2EE_PROTOCOL,
+  p256GenerateKeyPair,
+  p256ComputeSharedSecret,
+  computeHostFingerprint,
+  buildPairingSalt,
+  derivePairingKeys,
+  deriveSessionKeys,
+  sealAeadJson,
+  openAeadJson,
+  base64UrlDecode,
+  base64UrlEncode,
+  LanReplayGuard,
+  type DerivedAeadKeys,
+  type EncryptedLanEnvelope,
+  type LanHandshakeStatus,
+} from './lanCrypto';
 
 export interface StreamDeckNativePlugin {
   startLanHost(options: {
@@ -28,6 +45,7 @@ export interface StreamDeckNativePlugin {
     port: number;
     pin?: string;
     token?: string;
+    expectedFingerprint?: string;
     deviceId?: string;
     deviceName?: string;
   }): Promise<Record<string, any>>;
@@ -75,9 +93,56 @@ export interface LanRemoteSessionState {
   hostDeviceName?: string;
   sessionToken?: string;
   deviceId?: string;
+  hostFingerprint?: string;
+  fingerprintVerified?: boolean;
+  securityProtocol?: 'SYNTXRR-LAN-E2EE-v1' | 'LOCAL_TAB_ONLY';
+  sessionExpiresAt?: number;
   error?: string;
   pages?: DeckPage[];
   buttons?: DeckButton[];
+}
+
+export function parseLanHostTarget(
+  rawHost: string,
+  fallbackPort = 38420,
+  explicitFingerprint?: string,
+): {
+  hostIp: string;
+  port: number;
+  expectedFingerprint?: string;
+} {
+  const trimmed = rawHost.trim();
+  const cleanFp = explicitFingerprint?.trim() || undefined;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const parsedPort = parsed.port ? Number(parsed.port) : fallbackPort;
+      const fpFromQuery = parsed.searchParams.get('fp')?.trim() || undefined;
+      return {
+        hostIp: parsed.hostname.trim(),
+        port: Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : fallbackPort,
+        expectedFingerprint: cleanFp || fpFromQuery,
+      };
+    } catch {
+      // fall through to host:port parsing
+    }
+  }
+
+  const hostPortMatch = trimmed.match(/^([a-zA-Z0-9.-]+):(\d{1,5})$/);
+  if (hostPortMatch) {
+    const parsedPort = Number(hostPortMatch[2]);
+    return {
+      hostIp: hostPortMatch[1],
+      port: Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : fallbackPort,
+      expectedFingerprint: cleanFp,
+    };
+  }
+
+  return {
+    hostIp: trimmed,
+    port: fallbackPort,
+    expectedFingerprint: cleanFp,
+  };
 }
 
 export const DEFAULT_DECK_PAGES: DeckPage[] = [
@@ -373,6 +438,12 @@ class StreamDeckService {
   private lanRemoteState: LanRemoteSessionState = { connected: false };
   private nativeListeners: PluginListenerHandle[] = [];
   private nativeHostActive = false;
+
+  // In-memory encrypted LAN HTTP session state (ECDH P-256 + AES-256-CTR + HMAC-SHA256)
+  private httpSid: string = '';
+  private httpKeys: DerivedAeadKeys | null = null;
+  private httpOutboundSeq = 0;
+  private httpReplayGuard: LanReplayGuard = new LanReplayGuard();
 
   private currentTelemetry: DeckTelemetry = {
     isStreaming: false,
@@ -717,6 +788,8 @@ class StreamDeckService {
       deviceId,
       sessionToken: token,
       hostDeviceName: 'Host Tab Browser Lokal',
+      securityProtocol: 'LOCAL_TAB_ONLY',
+      fingerprintVerified: false,
     };
     this.notifyRemoteStateChange();
   }
@@ -726,10 +799,17 @@ class StreamDeckService {
     port?: number;
     pin?: string;
     token?: string;
+    expectedFingerprint?: string;
     deviceName?: string;
   }): Promise<LanRemoteSessionState> {
-    const cleanHost = options.hostIp.trim();
-    const port = Number(options.port || 38420);
+    const parsedTarget = parseLanHostTarget(
+      options.hostIp,
+      Number(options.port || 38420),
+      options.expectedFingerprint,
+    );
+    const cleanHost = parsedTarget.hostIp;
+    const port = parsedTarget.port;
+    const expectedFingerprint = parsedTarget.expectedFingerprint;
     const pin = options.pin?.trim() || '';
     const token = options.token?.trim() || '';
     const deviceName = options.deviceName?.trim() || 'SYNTXRR Remote';
@@ -765,32 +845,107 @@ class StreamDeckService {
         port,
         pin: pin || undefined,
         token: token || undefined,
+        expectedFingerprint,
         deviceId,
         deviceName,
       });
     } else {
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 4500);
+      const timeout = setTimeout(() => controller.abort(), 5000);
       try {
+        const statusRes = await fetch(`http://${cleanHost}:${port}/api/deck/status`, {
+          method: 'GET',
+          signal: controller.signal,
+        });
+        if (!statusRes.ok) {
+          throw new Error(`Handshake status Host LAN gagal (HTTP ${statusRes.status}).`);
+        }
+        const status = (await statusRes.json()) as LanHandshakeStatus;
+        if (!status?.hostPublicKey || !status?.hostFingerprint || !status?.challengeNonce) {
+          throw new Error('Handshake Host LAN tidak menyertakan kunci ECDH P-256 atau challengeNonce.');
+        }
+
+        const hostPubBytes = base64UrlDecode(status.hostPublicKey);
+        const computedFp = computeHostFingerprint(hostPubBytes);
+        if (computedFp !== status.hostFingerprint) {
+          throw new Error('Fingerprint kunci publik Host LAN tidak valid.');
+        }
+        if (expectedFingerprint && computedFp !== expectedFingerprint) {
+          throw new Error(
+            'Fingerprint Host LAN tidak cocok dengan target QR/Pairing. Koneksi dibatalkan untuk mencegah penyadapan.',
+          );
+        }
+
+        const clientKp = p256GenerateKeyPair();
+        const clientPubB64 = base64UrlEncode(clientKp.publicKey);
+        const sharedSecret = p256ComputeSharedSecret(clientKp.privateKey, hostPubBytes);
+        const challengeBytes = base64UrlDecode(status.challengeNonce);
+        const pairSalt = buildPairingSalt(
+          status.sessionId || '',
+          challengeBytes,
+          clientKp.publicKey,
+          hostPubBytes,
+        );
+        const pairKeys = derivePairingKeys(sharedSecret, pin || token, pairSalt);
+
+        const now = Date.now();
+        const reqAad = `POST|/api/deck/pair|${status.challengeNonce}|${clientPubB64}`;
+        const sealedReq = sealAeadJson(pairKeys, 'pair', 1, now, reqAad, {
+          deviceId,
+          deviceName,
+          ts: now,
+        });
+
         const httpRes = await fetch(`http://${cleanHost}:${port}/api/deck/pair`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            ...(pin ? { pin } : {}),
-            ...(token ? { token } : {}),
-            deviceId,
-            deviceName,
+            ...sealedReq,
+            challengeNonce: status.challengeNonce,
+            clientPublicKey: clientPubB64,
           }),
           signal: controller.signal,
         });
-        resp = await httpRes.json().catch(() => ({}));
-        resp.httpStatus = httpRes.status;
+
+        const rawJson = (await httpRes.json().catch(() => ({}))) as Record<string, any>;
+        if (!httpRes.ok || rawJson?.v !== 1) {
+          resp = {
+            ...rawJson,
+            success: false,
+            httpStatus: httpRes.status,
+          };
+        } else {
+          const respAad = `RESP|/api/deck/pair|${status.challengeNonce}|${clientPubB64}`;
+          const decrypted = openAeadJson<Record<string, any>>(
+            pairKeys,
+            rawJson as EncryptedLanEnvelope,
+            respAad,
+          );
+          const sid = String(decrypted.sid || '');
+          const sessionToken = String(decrypted.sessionToken || '');
+          if (!sid || !sessionToken) {
+            throw new Error('Respon pairing Host tidak menyertakan token sesi terenkripsi.');
+          }
+          this.httpSid = sid;
+          this.httpKeys = deriveSessionKeys(sharedSecret, sid, sessionToken);
+          this.httpOutboundSeq = 0;
+          this.httpReplayGuard = new LanReplayGuard();
+          resp = {
+            ...decrypted,
+            httpStatus: httpRes.status,
+            hostFingerprint: computedFp,
+            fingerprintVerified: Boolean(expectedFingerprint),
+            securityProtocol: decrypted.securityProtocol || LAN_E2EE_PROTOCOL,
+          };
+        }
       } finally {
         clearTimeout(timeout);
       }
     }
 
     if (!resp?.success || !resp?.sessionToken) {
+      this.httpSid = '';
+      this.httpKeys = null;
       throw new Error(resp?.error || `Pairing LAN ditolak Host (HTTP ${resp?.httpStatus || 401}).`);
     }
 
@@ -810,6 +965,12 @@ class StreamDeckService {
       hostDeviceName: resp.hostDeviceName || 'SYNTXRR Android Host',
       sessionToken: String(resp.sessionToken),
       deviceId: String(resp.deviceId || deviceId),
+      hostFingerprint: resp.hostFingerprint ? String(resp.hostFingerprint) : undefined,
+      fingerprintVerified: Boolean(resp.fingerprintVerified ?? expectedFingerprint),
+      securityProtocol:
+        resp.securityProtocol === LAN_E2EE_PROTOCOL ? LAN_E2EE_PROTOCOL : LAN_E2EE_PROTOCOL,
+      sessionExpiresAt:
+        typeof resp.sessionExpiresAt === 'number' ? resp.sessionExpiresAt : undefined,
       pages: Array.isArray(resp.pages) ? resp.pages : undefined,
       buttons: Array.isArray(resp.buttons) ? resp.buttons : undefined,
     };
@@ -821,6 +982,64 @@ class StreamDeckService {
     }, 1500);
 
     return { ...this.lanRemoteState };
+  }
+
+  private async sendHttpEncryptedRpc(
+    path: '/api/deck/telemetry' | '/api/deck/command' | '/api/deck/disconnect',
+    innerPayload: Record<string, any>,
+    timeoutMs = 4500,
+  ): Promise<Record<string, any>> {
+    const { hostIp, port, sessionToken } = this.lanRemoteState;
+    if (!hostIp || !port || !sessionToken || !this.httpSid || !this.httpKeys) {
+      throw new Error('Sesi terenkripsi LAN belum diinisialisasi.');
+    }
+
+    const seq = ++this.httpOutboundSeq;
+    const ts = Date.now();
+    const fullInner = {
+      ...innerPayload,
+      token: sessionToken,
+      seq,
+      ts,
+    };
+    const reqAad = `REQ|${path}|${this.httpSid}|${seq}|${ts}`;
+    const envelope = sealAeadJson(this.httpKeys, this.httpSid, seq, ts, reqAad, fullInner);
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const httpRes = await fetch(`http://${hostIp}:${port}${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(envelope),
+        signal: controller.signal,
+      });
+
+      const rawJson = (await httpRes.json().catch(() => ({}))) as Record<string, any>;
+      if (rawJson?.v === 1) {
+        const respSeq = Number(rawJson.seq);
+        const respTs = Number(rawJson.ts);
+        const respIv = String(rawJson.iv || '');
+        this.httpReplayGuard.validateInbound(respSeq, respTs, respIv);
+        const respAad = `RESP|${path}|${this.httpSid}|${respSeq}|${respTs}`;
+        const decrypted = openAeadJson<Record<string, any>>(
+          this.httpKeys,
+          rawJson as EncryptedLanEnvelope,
+          respAad,
+        );
+        return {
+          ...decrypted,
+          httpStatus: httpRes.status,
+        };
+      }
+
+      return {
+        ...rawJson,
+        httpStatus: httpRes.status,
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   private async pollLanHostOnce(): Promise<void> {
@@ -838,21 +1057,10 @@ class StreamDeckService {
           token: sessionToken,
         });
       } else {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 3500);
-        try {
-          const httpRes = await fetch(`http://${hostIp}:${port}/api/deck/telemetry`, {
-            headers: { Authorization: `Bearer ${sessionToken}` },
-            signal: controller.signal,
-          });
-          resp = await httpRes.json().catch(() => ({}));
-          resp.httpStatus = httpRes.status;
-        } finally {
-          clearTimeout(timeout);
-        }
+        resp = await this.sendHttpEncryptedRpc('/api/deck/telemetry', {}, 3500);
       }
 
-      if (resp?.httpStatus === 401 || resp?.httpStatus === 403) {
+      if (resp?.httpStatus === 401 || resp?.httpStatus === 403 || resp?.httpStatus === 426) {
         const errMsg = resp?.error || 'Sesi remote diputus atau dicabut oleh Host.';
         this.disconnectRemote(false);
         this.lanRemoteState = { connected: false, reconnecting: false, error: errMsg };
@@ -891,17 +1099,18 @@ class StreamDeckService {
     if (notifyHost && hostIp && port && sessionToken) {
       if (prevTransport === 'lan_native') {
         void StreamDeckNative.disconnectRemoteLan({ hostIp, port, token: sessionToken }).catch(() => {});
-      } else if (prevTransport === 'lan_http') {
-        void fetch(`http://${hostIp}:${port}/api/deck/disconnect`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${sessionToken}` },
-        }).catch(() => {});
+      } else if (prevTransport === 'lan_http' && this.httpSid && this.httpKeys) {
+        void this.sendHttpEncryptedRpc('/api/deck/disconnect', {}, 2000).catch(() => {});
       }
     }
 
     this.currentRole = 'idle';
     this.remoteTransport = 'none';
     this.remotePairingToken = '';
+    this.httpSid = '';
+    this.httpKeys = null;
+    this.httpOutboundSeq = 0;
+    this.httpReplayGuard = new LanReplayGuard();
     if (this.heartbeatInterval) {
       clearInterval(this.heartbeatInterval);
       this.heartbeatInterval = null;
@@ -941,26 +1150,10 @@ class StreamDeckService {
           packet,
         });
       } else {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 5000);
-        try {
-          const httpRes = await fetch(`http://${hostIp}:${port}/api/deck/command`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${sessionToken}`,
-            },
-            body: JSON.stringify(packet),
-            signal: controller.signal,
-          });
-          resp = await httpRes.json().catch(() => ({}));
-          resp.httpStatus = httpRes.status;
-        } finally {
-          clearTimeout(timeout);
-        }
+        resp = await this.sendHttpEncryptedRpc('/api/deck/command', packet, 5000);
       }
 
-      if (resp?.httpStatus === 401) {
+      if (resp?.httpStatus === 401 || resp?.httpStatus === 426) {
         this.disconnectRemote(false);
         throw new Error(resp?.error || 'Sesi remote dicabut oleh Host. Lakukan pairing ulang.');
       }

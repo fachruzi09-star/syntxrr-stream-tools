@@ -189,8 +189,8 @@ public class NativeSongRequestManager {
 
     // Policy & catalog config synced from JS
     private boolean mEnabled = true;
-    private int mMaxQueueSize = 10;
-    private int mCooldownSec = 10;
+    private int mMaxQueueSize = 5;
+    private int mCooldownSec = 15;
     private boolean mAllowHostOverride = true;
     private boolean mAudioMuted = false;
     private float mVolumeUnit = 0.85f;
@@ -206,6 +206,7 @@ public class NativeSongRequestManager {
     private NativeQueueItem mCurrentTrack;
     private final List<NativeQueueItem> mQueue = new ArrayList<>();
     private final List<NativeQueueItem> mPreviousTracks = new ArrayList<>();
+    private final Map<String, List<NativeQueueItem>> mPendingFallbacksByTrackId = new LinkedHashMap<>();
     private final List<JSONObject> mRecentNotices = new ArrayList<>();
     private final List<String> mAudiusCachedHosts = new ArrayList<>();
     private long mAudiusHostsFetchedAtMs = 0L;
@@ -350,6 +351,23 @@ public class NativeSongRequestManager {
         }
     }
 
+    public void setAudioVolumeUnit(float volumeUnit, boolean muted) {
+        synchronized (mLock) {
+            float clamped = Float.isNaN(volumeUnit) || Float.isInfinite(volumeUnit)
+                    ? mVolumeUnit
+                    : Math.max(0f, Math.min(1f, volumeUnit));
+            if (muted != mAudioMuted || Math.abs(clamped - mVolumeUnit) > 0.005f) {
+                mAudioMuted = muted;
+                if (!muted || clamped > 0f) {
+                    mVolumeUnit = clamped;
+                }
+                if (!FloatingCompanionPlugin.isJsRuntimeInteractive()) {
+                    mNativeStateDirtySinceSync = true;
+                }
+            }
+        }
+    }
+
     @NonNull
     public JSONObject exportAndResetDirtyState() {
         JSONObject out = new JSONObject();
@@ -357,6 +375,8 @@ public class NativeSongRequestManager {
             try {
                 out.put("dirty", mNativeStateDirtySinceSync);
                 out.put("lastStatus", mLastNativeStatus);
+                out.put("muted", mAudioMuted);
+                out.put("volumeUnit", (double) mVolumeUnit);
                 out.put("currentTrack", mCurrentTrack != null ? mCurrentTrack.toJson() : JSONObject.NULL);
                 JSONArray qArr = new JSONArray();
                 for (NativeQueueItem item : mQueue) {
@@ -404,6 +424,7 @@ public class NativeSongRequestManager {
         synchronized (mLock) {
             mQueue.clear();
             mPreviousTracks.clear();
+            mPendingFallbacksByTrackId.clear();
             mCurrentTrack = null;
             mSeenCommands.clear();
             mUserCooldowns.clear();
@@ -589,13 +610,18 @@ public class NativeSongRequestManager {
             @Nullable FloatingHudManager hud
     ) {
         try {
-            NativeQueueItem found = searchPlayableTrack(query, requester, requesterUserId);
-            if (found == null) {
+            List<NativeQueueItem> candidates = searchPlayableCandidates(query, requester, requesterUserId, 5);
+            if (candidates.isEmpty()) {
                 String msg = "Lagu \"" + query + "\" tidak ditemukan atau tidak memenuhi syarat CC/durasi >=45s.";
                 recordNotice(requester, msg);
                 pushHudMusicUpdate(hud, msg, "warn");
                 return;
             }
+
+            NativeQueueItem found = candidates.get(0);
+            List<NativeQueueItem> fallbacks = candidates.size() > 1
+                    ? new ArrayList<>(candidates.subList(1, candidates.size()))
+                    : null;
 
             boolean startImmediately;
             int queuePos;
@@ -605,6 +631,18 @@ public class NativeSongRequestManager {
                     recordNotice(requester, msg);
                     pushHudMusicUpdate(hud, msg, "warn");
                     return;
+                }
+                if (fallbacks != null && !fallbacks.isEmpty()) {
+                    mPendingFallbacksByTrackId.put(found.id, fallbacks);
+                    while (mPendingFallbacksByTrackId.size() > 24) {
+                        Iterator<String> it = mPendingFallbacksByTrackId.keySet().iterator();
+                        if (it.hasNext()) {
+                            it.next();
+                            it.remove();
+                        } else {
+                            break;
+                        }
+                    }
                 }
                 NativeMusicPlayer.MusicSnapshot snap = NativeMusicPlayer.getInstance(mAppContext).getStatus();
                 boolean playerBusy = snap != null && (snap.isPlaying || "preparing".equals(snap.status) || "buffering".equals(snap.status));
@@ -672,24 +710,46 @@ public class NativeSongRequestManager {
             @Nullable FloatingHudManager hud
     ) {
         NativeQueueItem nextItem = null;
+        NativeQueueItem fallbackReplacement = null;
+        String failedTitle = null;
         synchronized (mLock) {
             if (mCurrentTrack != null && !mCurrentTrack.id.equals(trackId)) {
                 return;
             }
-            if (mCurrentTrack != null) {
-                pushPreviousTrackLocked(mCurrentTrack);
-            }
-            if (!mQueue.isEmpty()) {
-                nextItem = mQueue.remove(0);
-                mCurrentTrack = nextItem;
+            List<NativeQueueItem> remainingFallbacks = mPendingFallbacksByTrackId.remove(trackId);
+            if (!completedNormally && remainingFallbacks != null && !remainingFallbacks.isEmpty()) {
+                fallbackReplacement = remainingFallbacks.remove(0);
+                if (!remainingFallbacks.isEmpty()) {
+                    mPendingFallbacksByTrackId.put(fallbackReplacement.id, remainingFallbacks);
+                }
+                failedTitle = mCurrentTrack != null ? mCurrentTrack.title : fallbackReplacement.title;
+                mCurrentTrack = fallbackReplacement;
                 mNativeStateDirtySinceSync = true;
             } else {
-                mCurrentTrack = null;
-                mLastNativeStatus = completedNormally
-                        ? "Antrean selesai."
-                        : (errorMessage != null ? errorMessage : "Pemutaran terhenti.");
-                mNativeStateDirtySinceSync = true;
+                if (mCurrentTrack != null) {
+                    if (completedNormally) {
+                        pushPreviousTrackLocked(mCurrentTrack);
+                    }
+                }
+                if (!mQueue.isEmpty()) {
+                    nextItem = mQueue.remove(0);
+                    mCurrentTrack = nextItem;
+                    mNativeStateDirtySinceSync = true;
+                } else {
+                    mCurrentTrack = null;
+                    mLastNativeStatus = completedNormally
+                            ? "Antrean selesai."
+                            : (errorMessage != null ? errorMessage : "Pemutaran terhenti.");
+                    mNativeStateDirtySinceSync = true;
+                }
             }
+        }
+        if (fallbackReplacement != null) {
+            String notice = "Sumber \"" + (failedTitle != null ? failedTitle : fallbackReplacement.title)
+                    + "\" gagal; mencoba \"" + fallbackReplacement.title + "\".";
+            recordNotice(fallbackReplacement.requester, notice);
+            startPlaybackOnMain(fallbackReplacement, hud, "Mencoba cadangan: " + fallbackReplacement.title);
+            return;
         }
         if (nextItem != null) {
             startPlaybackOnMain(nextItem, hud, "Memutar berikutnya: " + nextItem.title);
@@ -703,6 +763,7 @@ public class NativeSongRequestManager {
         NativeQueueItem nextItem;
         synchronized (mLock) {
             if (mCurrentTrack != null) {
+                mPendingFallbacksByTrackId.remove(mCurrentTrack.id);
                 pushPreviousTrackLocked(mCurrentTrack);
             }
             if (!mQueue.isEmpty()) {
@@ -745,11 +806,12 @@ public class NativeSongRequestManager {
     // CATALOG SEARCH IMPLEMENTATIONS (SYNC OFF-THREAD)
     // =========================================================================
 
-    @Nullable
-    private NativeQueueItem searchPlayableTrack(
+    @NonNull
+    private List<NativeQueueItem> searchPlayableCandidates(
             @NonNull String query,
             @NonNull String requester,
-            @NonNull String requesterUserId
+            @NonNull String requesterUserId,
+            int maxCandidates
     ) {
         final String backend;
         final String jamendoId;
@@ -766,27 +828,35 @@ public class NativeSongRequestManager {
             allowArchive = mEnableOpenCcCatalog;
         }
 
-        if (!backend.isEmpty()) {
-            NativeQueueItem hit = searchBackend(backend, query, requester, requesterUserId);
-            if (hit != null) return hit;
+        List<NativeQueueItem> out = new ArrayList<>();
+        if (!backend.isEmpty() && out.size() < maxCandidates) {
+            addUniqueCandidate(out, searchBackend(backend, query, requester, requesterUserId), maxCandidates);
         }
-        if (!jamendoId.isEmpty() && jamendoCleared) {
-            NativeQueueItem hit = searchJamendo(jamendoId, query, requester, requesterUserId);
-            if (hit != null) return hit;
+        if (!jamendoId.isEmpty() && jamendoCleared && out.size() < maxCandidates) {
+            addUniqueCandidate(out, searchJamendo(jamendoId, query, requester, requesterUserId), maxCandidates);
         }
-        if (allowAudius) {
-            NativeQueueItem hit = searchAudius(query, requester, requesterUserId);
-            if (hit != null) return hit;
+        if (allowAudius && out.size() < maxCandidates) {
+            addUniqueCandidate(out, searchAudius(query, requester, requesterUserId), maxCandidates);
         }
-        if (allowWikimedia) {
-            NativeQueueItem hit = searchWikimedia(query, requester, requesterUserId);
-            if (hit != null) return hit;
+        if (allowWikimedia && out.size() < maxCandidates) {
+            addUniqueCandidate(out, searchWikimedia(query, requester, requesterUserId), maxCandidates);
         }
-        if (allowArchive) {
-            NativeQueueItem hit = searchInternetArchive(query, requester, requesterUserId);
-            if (hit != null) return hit;
+        if (allowArchive && out.size() < maxCandidates) {
+            addUniqueCandidate(out, searchInternetArchive(query, requester, requesterUserId), maxCandidates);
         }
-        return null;
+        return out;
+    }
+
+    private static void addUniqueCandidate(
+            @NonNull List<NativeQueueItem> list,
+            @Nullable NativeQueueItem candidate,
+            int limit
+    ) {
+        if (candidate == null || list.size() >= limit) return;
+        for (NativeQueueItem existing : list) {
+            if (existing.url.equals(candidate.url)) return;
+        }
+        list.add(candidate);
     }
 
     @Nullable

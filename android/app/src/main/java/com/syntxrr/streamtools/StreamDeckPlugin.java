@@ -23,10 +23,10 @@ import java.util.concurrent.TimeUnit;
 /**
  * StreamDeckPlugin
  *
- * Exposes authenticated cross-device LAN Stream Deck transport on Android:
- * - Host mode binds StreamDeckLanServer to 0.0.0.0:<port> and bridges commands <-> JS ACK.
- * - Remote mode connects over raw TCP/HTTP LAN sockets via StreamDeckLanServer.sendRawLanHttpRequest
- *   so APK-to-APK pairing works on private LANs without WebView mixed-content blocks.
+ * Exposes authenticated & encrypted (SYNTXRR-LAN-E2EE-v1) cross-device LAN Stream Deck transport on Android:
+ * - Host mode binds StreamDeckLanServer to 0.0.0.0:<port> and bridges verified commands <-> JS ACK.
+ * - Remote mode connects over raw TCP LAN sockets using ECDH P-256 + HKDF-SHA256 + AES-256-CTR + HMAC-SHA256,
+ *   never transmitting cleartext PINs, pairing tokens, session tokens, commands, or telemetry.
  */
 @CapacitorPlugin(name = "StreamDeck")
 public class StreamDeckPlugin extends Plugin {
@@ -38,9 +38,17 @@ public class StreamDeckPlugin extends Plugin {
             new ConcurrentHashMap<>();
     private final ExecutorService remoteClientExecutor = Executors.newCachedThreadPool();
 
+    @Nullable
+    private volatile StreamDeckLanServer.LanClientSession activeRemoteClient;
+
     @Override
     protected void handleOnDestroy() {
         super.handleOnDestroy();
+        StreamDeckLanServer.LanClientSession remote = this.activeRemoteClient;
+        this.activeRemoteClient = null;
+        if (remote != null) {
+            remote.disconnect();
+        }
         lanServer.stop();
         for (CompletableFuture<JSONObject> f : pendingCommandAcks.values()) {
             f.cancel(true);
@@ -179,94 +187,92 @@ public class StreamDeckPlugin extends Plugin {
         int port = portObj != null ? portObj : StreamDeckLanServer.DEFAULT_PORT;
         String pin = call.getString("pin", "");
         String token = call.getString("token", "");
+        String credential = (token != null && !token.trim().isEmpty())
+                ? token.trim()
+                : (pin != null ? pin.trim() : "");
+        String expectedFp = call.getString("expectedFingerprint", "");
         String deviceId = call.getString("deviceId", "");
         String rawDevName = call.getString("deviceName", "SYNTXRR Remote APK");
         String deviceName = rawDevName != null ? rawDevName : "SYNTXRR Remote APK";
 
         remoteClientExecutor.execute(() -> {
             try {
-                JSONObject req = new JSONObject();
-                if (pin != null && !pin.trim().isEmpty()) req.put("pin", pin.trim());
-                if (token != null && !token.trim().isEmpty()) req.put("token", token.trim());
-                if (deviceId != null && !deviceId.trim().isEmpty()) req.put("deviceId", deviceId.trim());
-                req.put("deviceName", deviceName);
+                StreamDeckLanServer.LanClientSession prev = this.activeRemoteClient;
+                this.activeRemoteClient = null;
+                if (prev != null) {
+                    prev.disconnect();
+                }
 
-                StreamDeckLanServer.HttpClientResponse resp = StreamDeckLanServer.sendRawLanHttpRequest(
-                        hostIp, port, "POST", "/api/deck/pair", null, req.toString()
+                StreamDeckLanServer.PairingOutcome outcome = StreamDeckLanServer.pairEncryptedClient(
+                        hostIp,
+                        port,
+                        credential,
+                        expectedFp,
+                        deviceId,
+                        deviceName
                 );
-                JSONObject body = new JSONObject(resp.body);
-                body.put("httpStatus", resp.statusCode);
-                call.resolve(toJsObject(body));
+                if (outcome.success && outcome.session != null) {
+                    this.activeRemoteClient = outcome.session;
+                }
+                call.resolve(toJsObject(outcome.payload));
             } catch (Exception e) {
-                call.reject("Gagal terhubung ke Host LAN (" + hostIp + ":" + port + "): " + e.getMessage(), e);
+                call.reject("Gagal pairing terenkripsi ke Host LAN (" + hostIp + ":" + port + "): " + e.getMessage(), e);
             }
         });
     }
 
     @PluginMethod
     public void pollRemoteLanTelemetry(PluginCall call) {
-        String rawHost = call.getString("hostIp", "");
-        String hostIp = rawHost != null ? rawHost.trim() : "";
-        Integer portObj = call.getInt("port", StreamDeckLanServer.DEFAULT_PORT);
-        int port = portObj != null ? portObj : StreamDeckLanServer.DEFAULT_PORT;
-        String token = call.getString("token", "");
+        StreamDeckLanServer.LanClientSession session = this.activeRemoteClient;
+        if (session == null) {
+            call.reject("Belum ada sesi E2EE LAN aktif. Silakan pairing ulang.");
+            return;
+        }
 
         remoteClientExecutor.execute(() -> {
             try {
-                StreamDeckLanServer.HttpClientResponse resp = StreamDeckLanServer.sendRawLanHttpRequest(
-                        hostIp, port, "GET", "/api/deck/telemetry", token, null
-                );
-                JSONObject body = new JSONObject(resp.body);
-                body.put("httpStatus", resp.statusCode);
-                call.resolve(toJsObject(body));
+                JSONObject resp = session.pollTelemetry();
+                if (resp.optInt("httpStatus", 200) == 401) {
+                    this.activeRemoteClient = null;
+                }
+                call.resolve(toJsObject(resp));
             } catch (Exception e) {
-                call.reject("Gagal mengambil telemetri Host LAN: " + e.getMessage(), e);
+                call.reject("Gagal mengambil telemetri terenkripsi Host LAN: " + e.getMessage(), e);
             }
         });
     }
 
     @PluginMethod
     public void sendRemoteLanCommand(PluginCall call) {
-        String rawHost = call.getString("hostIp", "");
-        String hostIp = rawHost != null ? rawHost.trim() : "";
-        Integer portObj = call.getInt("port", StreamDeckLanServer.DEFAULT_PORT);
-        int port = portObj != null ? portObj : StreamDeckLanServer.DEFAULT_PORT;
-        String token = call.getString("token", "");
+        StreamDeckLanServer.LanClientSession session = this.activeRemoteClient;
+        if (session == null) {
+            call.reject("Belum ada sesi E2EE LAN aktif. Silakan pairing ulang.");
+            return;
+        }
         JSObject packet = call.getObject("packet");
 
         remoteClientExecutor.execute(() -> {
             try {
-                StreamDeckLanServer.HttpClientResponse resp = StreamDeckLanServer.sendRawLanHttpRequest(
-                        hostIp,
-                        port,
-                        "POST",
-                        "/api/deck/command",
-                        token,
-                        packet != null ? packet.toString() : "{}"
-                );
-                JSONObject body = new JSONObject(resp.body);
-                body.put("httpStatus", resp.statusCode);
-                call.resolve(toJsObject(body));
+                JSONObject packetJson = packet != null ? new JSONObject(packet.toString()) : new JSONObject();
+                JSONObject resp = session.sendCommand(packetJson);
+                if (resp.optInt("httpStatus", 200) == 401) {
+                    this.activeRemoteClient = null;
+                }
+                call.resolve(toJsObject(resp));
             } catch (Exception e) {
-                call.reject("Gagal mengirim perintah ke Host LAN: " + e.getMessage(), e);
+                call.reject("Gagal mengirim perintah terenkripsi ke Host LAN: " + e.getMessage(), e);
             }
         });
     }
 
     @PluginMethod
     public void disconnectRemoteLan(PluginCall call) {
-        String rawHost = call.getString("hostIp", "");
-        String hostIp = rawHost != null ? rawHost.trim() : "";
-        Integer portObj = call.getInt("port", StreamDeckLanServer.DEFAULT_PORT);
-        int port = portObj != null ? portObj : StreamDeckLanServer.DEFAULT_PORT;
-        String token = call.getString("token", "");
+        StreamDeckLanServer.LanClientSession session = this.activeRemoteClient;
+        this.activeRemoteClient = null;
 
         remoteClientExecutor.execute(() -> {
-            try {
-                StreamDeckLanServer.sendRawLanHttpRequest(
-                        hostIp, port, "POST", "/api/deck/disconnect", token, "{}"
-                );
-            } catch (Exception ignored) {
+            if (session != null) {
+                session.disconnect();
             }
             call.resolve(new JSObject().put("disconnected", true));
         });

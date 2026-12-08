@@ -547,6 +547,7 @@ export interface PrepareAndStartModeBParams {
   settings: AppSettings;
   elements: StudioElement[];
   activePreset: StudioPreset | null;
+  micMuted?: boolean;
   resolveAssets?: ModeBMediaAssetResolver;
   notificationAdapter?: NotificationPermissionAdapter;
   isNativeStreamingFn?: () => boolean;
@@ -689,6 +690,10 @@ export async function prepareAndStartModeBStream(
       'mix',
     );
 
+    const rawMicGain = typeof settings.micGain === 'number' && Number.isFinite(settings.micGain)
+      ? Math.max(0, Math.min(200, Math.round(settings.micGain)))
+      : 100;
+
     const result = await startStreamFn({
       rtmpUrl: rtmpCheck.rtmpUrl,
       width,
@@ -697,6 +702,8 @@ export async function prepareAndStartModeBStream(
       audioBitrate: Math.max(64, settings.audioBitrateKbps || 128) * 1000,
       fps: settings.frameRate || 30,
       audioSource,
+      micMuted: Boolean(params.micMuted),
+      micGain: rawMicGain,
       overlayElements,
       screenCaptureLayer,
       backgroundAssetId,

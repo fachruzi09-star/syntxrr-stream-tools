@@ -38,6 +38,8 @@ export interface StartModeBStreamOptions {
   audioBitrate: number;
   fps: number;
   audioSource?: ModeBAudioSource;
+  micMuted?: boolean;
+  micGain?: number;
   overlayElements?: NativeModeBOverlayElement[];
   screenCaptureLayer?: NativeModeBScreenCaptureLayer;
   backgroundAssetId?: string;
@@ -93,6 +95,9 @@ export interface ModeBStreamSnapshot {
   activeAudioRoute?: ModeBAudioSource;
   audioFallbackActive?: boolean;
   audioFallbackReason?: string;
+  micMuted?: boolean;
+  micGain?: number;
+  micControlSupported?: boolean;
   timestamp?: number;
   diagnostics?: ModeBCaptureDiagnosticsSnapshot;
 }
@@ -181,6 +186,16 @@ export interface NativeStreamingPluginInterface {
     screensaver?: StudioScreensaverSettings | Record<string, unknown> | null;
   }): Promise<{ success: boolean; status: ModeBStreamStatus; message?: string }>;
   pushOverlayEvent(event: NativeModeBLiveEvent): Promise<{ accepted: boolean }>;
+  setMicConfig?(options: { muted: boolean; gainPercent?: number }): Promise<{
+    success: boolean;
+    appliedToLiveEncoder?: boolean;
+    sessionActive?: boolean;
+    route?: ModeBAudioSource;
+    micMuted?: boolean;
+    micGain?: number;
+    micControlSupported?: boolean;
+    message?: string;
+  }>;
   getStatus(): Promise<ModeBStreamSnapshot>;
   addListener(
     eventName: 'streamState',
@@ -388,6 +403,35 @@ export function normalizeModeBStreamSnapshot(snapshot: ModeBStreamSnapshot): Mod
     normalized.audioFallbackReason = snapshot.audioFallbackReason.trim();
   } else {
     delete normalized.audioFallbackReason;
+  }
+
+  if (snapshot != null && typeof snapshot === 'object' && typeof snapshot.micMuted === 'boolean') {
+    normalized.micMuted = snapshot.micMuted;
+  } else {
+    delete normalized.micMuted;
+  }
+
+  if (
+    snapshot != null &&
+    typeof snapshot === 'object' &&
+    typeof snapshot.micGain === 'number' &&
+    Number.isFinite(snapshot.micGain)
+  ) {
+    normalized.micGain = Math.max(0, Math.min(200, Math.round(snapshot.micGain)));
+  } else {
+    delete normalized.micGain;
+  }
+
+  if (
+    snapshot != null &&
+    typeof snapshot === 'object' &&
+    typeof snapshot.micControlSupported === 'boolean'
+  ) {
+    normalized.micControlSupported = snapshot.micControlSupported;
+  } else if (normalized.activeAudioRoute === 'microphone') {
+    normalized.micControlSupported = true;
+  } else {
+    delete normalized.micControlSupported;
   }
 
   return normalized;
@@ -1517,6 +1561,85 @@ export async function stopModeBStream(): Promise<ModeBStreamSnapshot> {
       isStreaming: false,
       bitrateKbps: 0,
       canStartNewSession: false,
+    };
+  }
+}
+
+export interface SetModeBMicConfigResult {
+  success: boolean;
+  appliedToLiveEncoder: boolean;
+  sessionActive: boolean;
+  route?: ModeBAudioSource;
+  micMuted: boolean;
+  micGain: number;
+  micControlSupported: boolean;
+  message: string;
+}
+
+export async function setModeBMicConfig(options: {
+  muted: boolean;
+  gainPercent: number;
+}): Promise<SetModeBMicConfigResult> {
+  const safeMuted = Boolean(options.muted);
+  const safeGain = Number.isFinite(options.gainPercent)
+    ? Math.max(0, Math.min(200, Math.round(options.gainPercent)))
+    : 100;
+
+  if (!isNativeStreamingAvailable()) {
+    return {
+      success: false,
+      appliedToLiveEncoder: false,
+      sessionActive: false,
+      micMuted: safeMuted,
+      micGain: safeGain,
+      micControlSupported: false,
+      message: 'Kontrol mikrofon encoder RTMP Mode B hanya tersedia pada APK Android.',
+    };
+  }
+
+  const plugin = getNativeStreamingPlugin();
+  if (typeof plugin.setMicConfig !== 'function') {
+    return {
+      success: false,
+      appliedToLiveEncoder: false,
+      sessionActive: false,
+      micMuted: safeMuted,
+      micGain: safeGain,
+      micControlSupported: false,
+      message: 'Plugin native belum mendukung pembaruan konfigurasi mikrofon Mode B saat LIVE.',
+    };
+  }
+
+  try {
+    const res = await plugin.setMicConfig({ muted: safeMuted, gainPercent: safeGain });
+    return {
+      success: res?.success !== false,
+      appliedToLiveEncoder: res?.appliedToLiveEncoder === true,
+      sessionActive: res?.sessionActive === true,
+      route: res?.route,
+      micMuted: typeof res?.micMuted === 'boolean' ? res.micMuted : safeMuted,
+      micGain:
+        typeof res?.micGain === 'number' && Number.isFinite(res.micGain)
+          ? Math.max(0, Math.min(200, Math.round(res.micGain)))
+          : safeGain,
+      micControlSupported: res?.micControlSupported === true,
+      message:
+        typeof res?.message === 'string' && res.message.trim()
+          ? res.message
+          : 'Konfigurasi mikrofon Mode B diperbarui.',
+    };
+  } catch (error) {
+    return {
+      success: false,
+      appliedToLiveEncoder: false,
+      sessionActive: false,
+      micMuted: safeMuted,
+      micGain: safeGain,
+      micControlSupported: false,
+      message:
+        error instanceof Error && error.message.trim()
+          ? error.message
+          : 'Gagal mengirim pengaturan mikrofon ke encoder Mode B.',
     };
   }
 }

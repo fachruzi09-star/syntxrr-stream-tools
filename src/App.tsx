@@ -119,6 +119,7 @@ import {
   isCompanionRunning,
   type NativeHudCustomSoundEntry,
   type NativeSongRequestQueueEntry,
+  type NativeSongRequestStateSnapshot,
 } from './services/nativeCompanionBridge';
 import {
   canChangeActivePresetDuringModeB,
@@ -130,6 +131,7 @@ import {
   pushModeBOverlayEvent,
   requestModeBScreenReshare,
   setModeBHostWait,
+  setModeBMicConfig,
   stopModeBStream,
   type ModeBStreamSnapshot,
 } from './services/nativeStreamingBridge';
@@ -395,6 +397,8 @@ export default function App() {
   alertHistoryRef.current = alertHistory;
   const [activeFloatingAlert, setActiveFloatingAlert] = useState<AlertEvent | null>(null);
   const [deckMicMuted, setDeckMicMuted] = useState(false);
+  const deckMicMutedRef = useRef(false);
+  deckMicMutedRef.current = deckMicMuted;
   const [streamDurationSec, setStreamDurationSec] = useState(0);
 
   // Load from IndexedDB on startup
@@ -1290,6 +1294,7 @@ export default function App() {
       kind,
       settings: currentSettings,
       targetUsername,
+      micMuted: deckMicMutedRef.current,
       elements: studioElementsRef.current,
       activePreset: currentPreset,
       resolveAssets: (ids: string[]) => StorageService.getStudioMediaAssetsByIds(ids),
@@ -2876,8 +2881,19 @@ export default function App() {
   };
 
   const handleUpdateSettings = (newSettings: AppSettings): Promise<boolean> => {
+    const prevMicGain = settingsRef.current.micGain;
     settingsRef.current = newSettings;
     setSettings(newSettings); // UI tetap responsif saat mengetik
+    if (
+      newSettings.micGain !== prevMicGain &&
+      isModeBOperatingMode(newSettings.operatingMode) &&
+      isModeBSessionActive(modeBStatusRef.current)
+    ) {
+      void setModeBMicConfig({
+        muted: deckMicMutedRef.current,
+        gainPercent: newSettings.micGain ?? 100,
+      });
+    }
     pendingSettingsRef.current = newSettings; // tulisan terakhir yang menang
     if (settingsSaveTimerRef.current !== null) clearTimeout(settingsSaveTimerRef.current);
     return new Promise<boolean>((resolve) => {
@@ -2902,11 +2918,72 @@ export default function App() {
   const [hudUnread, setHudUnread] = useState(0);
   const [hudPlayingSoundId, setHudPlayingSoundId] = useState<string | null>(null);
   const [musicMuted, setMusicMuted] = useState(false);
+  const musicMutedRef = useRef(musicMuted);
+  musicMutedRef.current = musicMuted;
+
+  const nativeSrReconcileInFlightRef = useRef<Promise<NativeSongRequestStateSnapshot | null> | null>(null);
+  const reconcileNativeSongRequestFromResume = useCallback(
+    async (options?: { forceFetchAfterPending?: boolean; isDisposed?: () => boolean }): Promise<NativeSongRequestStateSnapshot | null> => {
+      if (!isNativeAndroidPlatform) return null;
+      const pending = nativeSrReconcileInFlightRef.current;
+      if (pending) {
+        if (!options?.forceFetchAfterPending) {
+          return pending;
+        }
+        await pending.catch(() => null);
+        if (options?.isDisposed?.()) return null;
+      }
+
+      const task = (async (): Promise<NativeSongRequestStateSnapshot | null> => {
+        try {
+          const snapshot = await getNativeSongRequestStateNative();
+          if (options?.isDisposed?.() || !snapshot) return snapshot;
+          songRequestEngine.reconcileFromNativeBackgroundState(snapshot);
+
+          if (typeof snapshot.muted === 'boolean' && (snapshot.dirty || snapshot.muted !== musicMutedRef.current)) {
+            musicMutedRef.current = snapshot.muted;
+            setMusicMuted(snapshot.muted);
+            const effectiveVol = snapshot.muted
+              ? 0
+              : normalizeUnitVolume(snapshot.volumeUnit ?? settingsRef.current.audioVolume, 0.85);
+            audioEngine.setVolume(effectiveVol);
+          }
+
+          if (
+            !snapshot.muted &&
+            typeof snapshot.volumeUnit === 'number' &&
+            Number.isFinite(snapshot.volumeUnit) &&
+            snapshot.dirty
+          ) {
+            const clampedVol = Math.max(0, Math.min(1, Number(snapshot.volumeUnit.toFixed(2))));
+            const prevVol = normalizeUnitVolume(settingsRef.current.audioVolume, 0.85);
+            if (Math.abs(clampedVol - prevVol) >= 0.01) {
+              audioEngine.setVolume(clampedVol);
+              void handleUpdateSettings({ ...settingsRef.current, audioVolume: clampedVol });
+            }
+          }
+          return snapshot;
+        } catch {
+          return null;
+        }
+      })();
+
+      nativeSrReconcileInFlightRef.current = task;
+      try {
+        return await task;
+      } finally {
+        if (nativeSrReconcileInFlightRef.current === task) {
+          nativeSrReconcileInFlightRef.current = null;
+        }
+      }
+    },
+    [isNativeAndroidPlatform]
+  );
 
   // Synchronize Song Request state & policy to NativeSongRequestManager for background Android execution
   const lastNativeSrSyncJsonRef = useRef<string>('');
   useEffect(() => {
-    if (!isNativeAndroidPlatform) return;
+    if (!isNativeAndroidPlatform || nativeSrReconcileInFlightRef.current) return;
     const mapItemToNative = (item: SongRequestItem | null | undefined): NativeSongRequestQueueEntry | null => {
       if (!item || !item.audioUrl) return null;
       const lowerUrl = item.audioUrl.trim().toLowerCase();
@@ -3063,6 +3140,9 @@ export default function App() {
     let modeBListenerHandle: { remove: () => Promise<void> } | null = null;
 
     const handleModeBHudTransition = (snapshot: ModeBStreamSnapshot) => {
+      if (snapshot.micControlSupported && typeof snapshot.micMuted === 'boolean') {
+        setDeckMicMuted(snapshot.micMuted);
+      }
       void getLiveCoordinator().handleModeBSnapshotTransition(snapshot, {
         settings: settingsRef.current,
         isModeAActive: () =>
@@ -3140,11 +3220,7 @@ export default function App() {
       syncNativeSessionState();
       syncModeBState();
       void tiktokLiveConnector.syncFromNative();
-      void getNativeSongRequestStateNative().then((snapshot) => {
-        if (!cancelled && snapshot) {
-          songRequestEngine.reconcileFromNativeBackgroundState(snapshot);
-        }
-      });
+      void reconcileNativeSongRequestFromResume({ isDisposed: () => cancelled });
       void refreshPermissionSnapshotNow();
 
       const pendingBeforeResume = getLiveCoordinator().getPendingOperation();
@@ -3527,14 +3603,23 @@ export default function App() {
     await handleToggleCompanion();
   };
 
-  const handleDeckToggleMicMute = () => {
-    const nextMuted = !deckMicMuted;
+  const handleDeckToggleMicMute = async () => {
+    const nextMuted = !deckMicMutedRef.current;
+    deckMicMutedRef.current = nextMuted;
     setDeckMicMuted(nextMuted);
-    if (isModeBOperatingMode(settingsRef.current.operatingMode) && modeBStatusRef.current.isStreaming) {
+    if (isModeBOperatingMode(settingsRef.current.operatingMode) && isModeBSessionActive(modeBStatusRef.current)) {
+      const res = await setModeBMicConfig({
+        muted: nextMuted,
+        gainPercent: settingsRef.current.micGain ?? 100,
+      });
       showInAppNotice({
-        tone: 'warn',
-        title: nextMuted ? 'Status Mic Deck: Mute' : 'Status Mic Deck: Aktif',
-        message: 'Sumber audio encoder RTMP Mode B ditetapkan saat mulai siaran; status Deck dicatat secara lokal.',
+        tone: res.appliedToLiveEncoder ? 'info' : 'warn',
+        title: res.appliedToLiveEncoder
+          ? nextMuted
+            ? 'Mikrofon Mode B: Mute'
+            : 'Mikrofon Mode B: Aktif'
+          : 'Status Mic Deck',
+        message: res.message,
       });
     }
   };
@@ -3706,10 +3791,9 @@ export default function App() {
     });
 
     const reconcileNativeMusicHud = () => {
-      void getNativeSongRequestStateNative().then((snapshot) => {
-        if (!disposed && snapshot) {
-          songRequestEngine.reconcileFromNativeBackgroundState(snapshot);
-        }
+      void reconcileNativeSongRequestFromResume({
+        forceFetchAfterPending: true,
+        isDisposed: () => disposed,
       });
     };
 
@@ -3768,11 +3852,23 @@ export default function App() {
         case 'mixer.music':
           handlers.musicVolume(Number(value) || 0);
           return;
-        case 'mic.mute':
-          setDeckMicMuted((prev) =>
-            typeof value === 'number' ? value > 0 : !prev
-          );
+        case 'mic.mute': {
+          const nextMuted =
+            typeof value === 'number' ? value > 0 : !deckMicMutedRef.current;
+          deckMicMutedRef.current = nextMuted;
+          setDeckMicMuted(nextMuted);
+          if (
+            payload.handledByNative !== true &&
+            isModeBOperatingMode(settingsRef.current.operatingMode) &&
+            isModeBSessionActive(modeBStatusRef.current)
+          ) {
+            void setModeBMicConfig({
+              muted: nextMuted,
+              gainPercent: settingsRef.current.micGain ?? 100,
+            });
+          }
           return;
+        }
         default:
           return;
       }
@@ -3789,11 +3885,7 @@ export default function App() {
       if (disposed) return;
       hudLastModelRef.current = '';
       void tiktokLiveConnector.syncFromNative();
-      void getNativeSongRequestStateNative().then((snapshot) => {
-        if (!disposed && snapshot) {
-          songRequestEngine.reconcileFromNativeBackgroundState(snapshot);
-        }
-      });
+      void reconcileNativeSongRequestFromResume({ isDisposed: () => disposed });
       setHudResyncNonce((value) => value + 1);
     }).then((handle) => {
       if (!handle) return;
@@ -3892,6 +3984,38 @@ export default function App() {
           errorMessage: effectiveHudError,
         });
       }
+      if (isModeBOperatingMode(settings.operatingMode) && isModeBSessionActive(modeBStatus)) {
+        const activeRoute = modeBStatus.activeAudioRoute ?? settings.modeBAudioSource ?? 'mix';
+        if (activeRoute === 'microphone') {
+          const effectiveMicMuted = modeBStatus.micMuted ?? deckMicMuted;
+          const effectiveMicGain = modeBStatus.micGain ?? settings.micGain ?? 100;
+          return buildMixerModel({
+            available: true,
+            metering: true,
+            muted: effectiveMicMuted,
+            level: effectiveMicMuted ? 0 : Math.min(100, Math.round(effectiveMicGain / 2)),
+            reason: effectiveMicMuted
+              ? 'Mikrofon encoder RTMP Mode B sedang di-mute.'
+              : `Mikrofon aktif pada encoder RTMP Mode B (gain ${effectiveMicGain}%).`,
+            musicVolume: Math.round(musicVolumeUnit * 100),
+            sfxVolume: Math.round(soundboardVolumeUnit * 100),
+            ttsVolume: Math.round(ttsVolumeUnit * 100),
+          });
+        }
+        return buildMixerModel({
+          available: false,
+          metering: false,
+          muted: false,
+          level: 0,
+          reason:
+            activeRoute === 'internal'
+              ? 'Siaran Mode B merekam audio internal perangkat (mikrofon nonaktif).'
+              : 'Rute Campuran (mix) menggabungkan audio internal & mikrofon di mixer Android; mute mic independen hanya tersedia pada rute Mikrofon.',
+          musicVolume: Math.round(musicVolumeUnit * 100),
+          sfxVolume: Math.round(soundboardVolumeUnit * 100),
+          ttsVolume: Math.round(ttsVolumeUnit * 100),
+        });
+      }
       return buildMixerModel({
         available: false,
         metering: false,
@@ -3927,6 +4051,11 @@ export default function App() {
       audioEngineState.error,
       audioEngineState.isLoading,
       audioEngineState.isPlaying,
+      settings.operatingMode,
+      settings.modeBAudioSource,
+      settings.micGain,
+      modeBStatus,
+      deckMicMuted,
     ]
   );
 

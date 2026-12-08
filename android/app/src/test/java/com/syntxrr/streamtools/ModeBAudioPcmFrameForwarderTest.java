@@ -67,6 +67,34 @@ public final class ModeBAudioPcmFrameForwarderTest {
         assertEquals(4, output.get(0).getSize());
     }
 
+    @Test public void muteZeroesLiveMicWithoutSilencingScreensaverMix() {
+        byte[] live = stereoPcm(4, 900);
+        byte[] overlay = stereoPcm(4, 250);
+        ModeBScreensaverAudioPcmQueue queue = new ModeBScreensaverAudioPcmQueue();
+        assertTrue(queue.offer(overlay, 0, overlay.length, 4_000_000L));
+        List<Frame> output = new ArrayList<>();
+
+        ModeBAudioPcmFrameForwarder.forward(new Frame(live, 0, live.length, 4_000_000L),
+                output::add, queue, 44_100, true, true, 1.5f);
+
+        assertEquals(1, output.size());
+        assertEquals(250, readShort(output.get(0).getBuffer(), output.get(0).getOffset()));
+    }
+
+    @Test public void gainScalesAndClampsPcmSamplesWithinInt16Range() {
+        byte[] loud = stereoPcm(2, 24_000);
+        List<Frame> boosted = new ArrayList<>();
+        ModeBAudioPcmFrameForwarder.forward(new Frame(loud, 0, loud.length, 5_000_000L),
+                boosted::add, null, 44_100, true, false, 2.0f);
+        assertEquals(Short.MAX_VALUE, readShort(boosted.get(0).getBuffer(), boosted.get(0).getOffset()));
+
+        byte[] quiet = stereoPcm(2, -1_000);
+        List<Frame> attenuated = new ArrayList<>();
+        ModeBAudioPcmFrameForwarder.forward(new Frame(quiet, 0, quiet.length, 6_000_000L),
+                attenuated::add, null, 44_100, true, false, 0.5f);
+        assertEquals(-500, readShort(attenuated.get(0).getBuffer(), attenuated.get(0).getOffset()));
+    }
+
     private static byte[] stereoPcm(int frames, int value) {
         byte[] data = new byte[frames * 4];
         for (int i = 0; i < data.length; i += 2) {

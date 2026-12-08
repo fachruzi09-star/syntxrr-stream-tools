@@ -397,6 +397,8 @@ export interface NativeSongRequestNotice {
 export interface NativeSongRequestStateSnapshot {
   dirty?: boolean;
   lastStatus?: string;
+  muted?: boolean;
+  volumeUnit?: number;
   currentTrack?: NativeSongRequestQueueEntry | null;
   queue?: NativeSongRequestQueueEntry[];
   notices?: NativeSongRequestNotice[];

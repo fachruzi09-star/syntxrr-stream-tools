@@ -905,6 +905,14 @@ public class NativeMusicPlayer {
         if (isPlayingNow && !mTitle.isEmpty()) {
             CompanionService.updateStatusDetail("Song Request: " + mTitle);
         } else {
+            try {
+                TikTokLiveConnector connector = TikTokLiveConnector.getInstance(mAppContext);
+                if (connector.isSessionActive()) {
+                    connector.refreshCompanionNotification();
+                    return;
+                }
+            } catch (Exception ignored) {
+            }
             CompanionService.updateStatusDetail("Floating HUD aktif");
         }
     }

@@ -133,4 +133,45 @@ public class ModeBStreamStatusSnapshotTest {
         assertTrue(inferredFallback.audioFallbackActive);
         assertEquals("System fallback", inferredFallback.audioFallbackReason);
     }
+
+    @Test public void publishesMicControlMetadataAndClampsGain() {
+        ModeBStreamStatusSnapshot.Holder holder = new ModeBStreamStatusSnapshot.Holder();
+        holder.setEncoderOutputConfig(1280, 720, 30);
+
+        ModeBStreamStatusSnapshot micLive = holder.publish(
+                "live",
+                "LIVE Mic",
+                true,
+                3500,
+                null,
+                "microphone",
+                "microphone",
+                false,
+                "",
+                true,
+                260,
+                true
+        );
+        assertTrue(micLive.micMuted);
+        assertEquals(200, micLive.micGain);
+        assertTrue(micLive.micControlSupported);
+
+        ModeBStreamStatusSnapshot internalLive = holder.publish(
+                "live",
+                "LIVE Internal",
+                true,
+                3500,
+                null,
+                "internal",
+                "internal",
+                false,
+                "",
+                false,
+                -20,
+                false
+        );
+        assertFalse(internalLive.micMuted);
+        assertEquals(0, internalLive.micGain);
+        assertFalse(internalLive.micControlSupported);
+    }
 }

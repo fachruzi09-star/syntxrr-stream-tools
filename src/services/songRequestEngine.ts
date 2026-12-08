@@ -5321,9 +5321,37 @@ export class SongRequestEngine {
     return started;
   }
 
+  private pauseLocalHtml5AudioForNativeSync() {
+    this.clearAllPlaybackWatchdogs();
+    this.cancelPendingHtml5MetadataWait?.('Sinkronisasi pemutaran latar belakang native.');
+    this.cancelPendingNativeWaiter('Sinkronisasi pemutaran latar belakang native.');
+    if (this.audioElement) {
+      this.suppressAudioEvents = true;
+      try {
+        this.audioElement.pause();
+        this.audioElement.removeAttribute('src');
+        this.audioElement.load();
+      } catch {
+        // ignore cleanup errors
+      } finally {
+        this.suppressAudioEvents = false;
+      }
+    }
+    if (this.activeLocalObjectUrl) {
+      try {
+        URL.revokeObjectURL(this.activeLocalObjectUrl);
+      } catch {
+        // ignore revoke issues
+      }
+      this.activeLocalObjectUrl = null;
+    }
+  }
+
   public reconcileFromNativeBackgroundState(snapshot: {
     dirty?: boolean;
     lastStatus?: string;
+    muted?: boolean;
+    volumeUnit?: number;
     currentTrack?: {
       id: string;
       title: string;
@@ -5417,8 +5445,22 @@ export class SongRequestEngine {
         (player.isPlaying || player.status === 'preparing' || player.status === 'buffering' || player.status === 'paused') &&
         player.trackId !== this.state.currentTrack?.id
     );
+    const hasMutedSync =
+      typeof snapshot.muted === 'boolean' && snapshot.muted !== this.state.muted;
+    const targetVolumePct =
+      typeof snapshot.volumeUnit === 'number' && Number.isFinite(snapshot.volumeUnit)
+        ? Math.max(0, Math.min(100, Math.round(snapshot.volumeUnit * 100)))
+        : null;
+    const hasVolumeSync =
+      targetVolumePct !== null && targetVolumePct !== this.state.volume;
 
-    if (!snapshot.dirty && !nativeTrackDiffers && (!snapshot.notices || snapshot.notices.length === 0)) {
+    if (
+      !snapshot.dirty &&
+      !nativeTrackDiffers &&
+      !hasMutedSync &&
+      !hasVolumeSync &&
+      (!snapshot.notices || snapshot.notices.length === 0)
+    ) {
       return false;
     }
 
@@ -5459,7 +5501,7 @@ export class SongRequestEngine {
           : playerStatus === 'buffering'
           ? 'buffering'
           : 'playing';
-    } else if (snapshot.dirty && !mappedCurrent) {
+    } else if ((snapshot.dirty || nativeTrackDiffers) && !mappedCurrent) {
       nextPlaybackStatus = playerStatus === 'error' ? 'error' : 'completed';
     }
 
@@ -5470,34 +5512,104 @@ export class SongRequestEngine {
     const nextPosSec =
       player?.positionMs && player.positionMs > 0 ? Math.floor(player.positionMs / 1000) : 0;
 
-    if (snapshot.dirty) {
+    const audioPatch: Partial<SongRequestState> = {};
+    if (typeof snapshot.muted === 'boolean') {
+      audioPatch.muted = snapshot.muted;
+    }
+    if (targetVolumePct !== null) {
+      audioPatch.volume = targetVolumePct;
+    }
+
+    const shouldSyncTrackState = Boolean(snapshot.dirty || nativeTrackDiffers);
+    let shouldAutoAdvanceCompleted = false;
+
+    if (shouldSyncTrackState) {
+      const trackOrActivityChanged =
+        !this.state.currentTrack ||
+        this.state.currentTrack.id !== mappedCurrent?.id ||
+        this.state.isPlaying !== Boolean(isNativeActive && (player?.isPlaying || playerStatus === 'playing'));
+
+      if (isNativeActive && mappedCurrent && trackOrActivityChanged) {
+        this.pauseLocalHtml5AudioForNativeSync();
+        this.playbackGeneration += 1;
+        this.lastEndedPlaybackGen = -1;
+        this.lastHandledFailurePlaybackGen = -1;
+        this.handlingTrackEnd = false;
+        this.handlingPlaybackFailure = false;
+        this.activeFailureRecoveryId = 0;
+        this.html5PreparingPlaybackGen = -1;
+        this.html5PrepareRejection = null;
+        this.resetPlaybackWatchdogState(
+          mappedCurrent.id,
+          this.playbackGeneration,
+          this.sessionGeneration,
+          Math.max(0, player?.positionMs || 0),
+          playerStatus === 'preparing' || playerStatus === 'buffering'
+        );
+        void playbackCoordinator.acquireMusicFocus('song_request');
+        playbackCoordinator.reportChannelState('song_request', {
+          status: nextPlaybackStatus === 'paused' ? 'paused' : nextPlaybackStatus === 'preparing' ? 'preparing' : nextPlaybackStatus === 'buffering' ? 'buffering' : 'playing',
+          trackId: mappedCurrent.id,
+          title: mappedCurrent.title,
+          artist: mappedCurrent.artist || 'Unknown Artist',
+          requester: mappedCurrent.requester,
+          provider: mappedCurrent.platform,
+          volume: targetVolumePct ?? this.state.volume,
+          muted: typeof snapshot.muted === 'boolean' ? snapshot.muted : this.state.muted,
+          errorMessage: null,
+        });
+      } else if (!isNativeActive && mappedQueue.length > 0 && (playerStatus === 'completed' || !mappedCurrent)) {
+        this.lastEndedPlaybackGen = -1;
+        this.lastHandledFailurePlaybackGen = -1;
+        this.handlingTrackEnd = false;
+        this.handlingPlaybackFailure = false;
+        this.activeFailureRecoveryId = 0;
+        shouldAutoAdvanceCompleted = true;
+      }
+
       if (mappedCurrent && (!this.activePlaybackSessionId || this.state.currentTrack?.id !== mappedCurrent.id)) {
         this.activePlaybackSessionId = `native_bg_${Date.now()}`;
+      } else if (!mappedCurrent) {
+        this.activePlaybackSessionId = null;
       }
       if (mappedCurrent && this.activePlaybackSessionId && (nextPlaybackStatus === 'playing' || player?.isPlaying)) {
         this.recordSessionHistory(mappedCurrent, 'playing', undefined, this.activePlaybackSessionId);
       }
+
       this.updateState({
-        currentTrack: mappedCurrent,
+        ...audioPatch,
+        currentTrack: shouldAutoAdvanceCompleted ? null : mappedCurrent,
         queue: mappedQueue,
         isPlaying: Boolean(isNativeActive && (player?.isPlaying || playerStatus === 'playing')),
         playbackStatus: nextPlaybackStatus,
-        currentTimeSec: nextPosSec,
-        durationSec: nextDurSec,
+        currentTimeSec: shouldAutoAdvanceCompleted ? 0 : nextPosSec,
+        durationSec: shouldAutoAdvanceCompleted ? 0 : nextDurSec,
         audioPlaybackMode: isNativeActive ? 'native_android_media' : 'idle',
-        audioSourceResolved: Boolean(mappedCurrent),
+        audioSourceResolved: Boolean(isNativeActive && mappedCurrent),
         audioRoutedToStream: Boolean(isNativeActive),
         recentAnnouncements: mergedAnnouncements,
       });
-    } else if (noticeMsgs.length > 0) {
-      this.updateState({ recentAnnouncements: mergedAnnouncements });
+    } else if (hasMutedSync || hasVolumeSync || noticeMsgs.length > 0) {
+      this.updateState({
+        ...audioPatch,
+        ...(noticeMsgs.length > 0 ? { recentAnnouncements: mergedAnnouncements } : {}),
+      });
     }
 
     if (
+      isNativeActive &&
       mappedCurrent &&
       (nextPlaybackStatus === 'playing' || nextPlaybackStatus === 'preparing' || nextPlaybackStatus === 'buffering')
     ) {
       this.startNativePositionPoll();
+    }
+
+    if (shouldAutoAdvanceCompleted) {
+      queueMicrotask(() => {
+        if (this.state.queue.length > 0 && !this.state.currentTrack && !this.handlingTrackEnd) {
+          void this.handleTrackEnded();
+        }
+      });
     }
     return true;
   }

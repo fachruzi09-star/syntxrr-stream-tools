@@ -1604,17 +1604,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <div className="min-w-0">
                     <div className="flex items-center justify-between gap-2 mb-0.5">
                       <span className="text-xs font-semibold text-[var(--app-text)] truncate">
-                        {isEnglish ? 'Local Test Meter Gain' : 'Gain Meter Uji Lokal'}
+                        {isEnglish ? 'Mic Gain (Test & Mode B)' : 'Gain Mikrofon (Uji & Mode B)'}
                       </span>
-                      <StatusBadge status="stored" />
+                      <StatusBadge status="functional" />
                     </div>
                     <p className="text-[10px] text-[var(--app-text-muted)] mb-1 leading-snug">
                       {isEnglish
-                        ? 'Scales only the mic test bar above; does not modify OS, TikTok, or RTMP broadcast gain.'
-                        : 'Hanya mengatur skala meter uji di atas; tidak mengubah gain mikrofon OS, TikTok, atau siaran RTMP.'}
+                        ? 'Scales the local mic test meter and Mode B RTMP microphone gain (on Microphone route). Does not modify Mode A TikTok LIVE.'
+                        : 'Mengatur gain meter uji lokal dan encoder mikrofon RTMP Mode B (pada rute Mikrofon). Tidak mengubah Mode A TikTok LIVE.'}
                     </p>
                     <SliderRow
-                      label={isEnglish ? 'Test meter gain' : 'Gain meter tes'}
+                      label={isEnglish ? 'Mic gain' : 'Gain mikrofon'}
                       value={settings.micGain ?? 100}
                       min={0}
                       max={200}

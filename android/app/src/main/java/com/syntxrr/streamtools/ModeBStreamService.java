@@ -21,10 +21,12 @@ import android.media.projection.MediaProjectionManager;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
 import android.graphics.SurfaceTexture;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.view.Display;
 import android.view.View;
@@ -84,6 +86,8 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
     public static final String EXTRA_FPS = "fps";
     public static final String EXTRA_AUDIO_BITRATE = "audioBitrate";
     public static final String EXTRA_AUDIO_SOURCE = "audioSource";
+    public static final String EXTRA_MIC_MUTED = "micMuted";
+    public static final String EXTRA_MIC_GAIN = "micGain";
     public static final String EXTRA_OVERLAY_ELEMENTS = "overlayElements";
     public static final String EXTRA_SCREEN_CAPTURE_LAYER = "screenCaptureLayer";
     public static final String EXTRA_BACKGROUND_ASSET_ID = "backgroundAssetId";
@@ -127,6 +131,13 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
     private String activeAudioRoute = "mix";
     private boolean audioFallbackActive = false;
     private String audioFallbackReason = "";
+    private volatile boolean micMuted = false;
+    private volatile int micGainPercent = 100;
+    private volatile AudioSource activeAudioSourceInstance = null;
+    private final Object powerLockGuard = new Object();
+    private PowerManager.WakeLock cpuWakeLock;
+    private WifiManager.WifiLock wifiLock;
+    private static final long STREAM_LOCK_LEASE_MS = 10 * 60_000L;
     private ModeBReshareWaitingView reshareWaitingView;
     private ModeBReshareFloatingOverlay reshareFloatingOverlay;
     private ModeBSceneReplacementFilter reshareWaitingFilter;
@@ -278,12 +289,65 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         });
     }
 
+    static final class SetMicConfigResult {
+        final boolean appliedToLiveEncoder;
+        final boolean sessionActive;
+        final String route;
+        final boolean micMuted;
+        final int micGain;
+        final boolean micControlSupported;
+        final String message;
+
+        SetMicConfigResult(boolean appliedToLiveEncoder, boolean sessionActive, String route,
+                boolean micMuted, int micGain, boolean micControlSupported, String message) {
+            this.appliedToLiveEncoder = appliedToLiveEncoder;
+            this.sessionActive = sessionActive;
+            this.route = route;
+            this.micMuted = micMuted;
+            this.micGain = micGain;
+            this.micControlSupported = micControlSupported;
+            this.message = message;
+        }
+    }
+
+    static SetMicConfigResult setRuntimeMicConfig(boolean muted, int gainPercent) {
+        int clampedGain = Math.max(0, Math.min(200, gainPercent));
+        ModeBStreamService service = activeInstance.get();
+        if (service == null || service.stopRequested.get() || service.cleanedUp.get() || service.stream == null) {
+            return new SetMicConfigResult(false, false, "mix", muted, clampedGain, false,
+                    "Tidak ada siaran Mode B yang sedang aktif.");
+        }
+        service.micMuted = muted;
+        service.micGainPercent = clampedGain;
+        AudioSource activeSource = service.activeAudioSourceInstance;
+        String route = service.activeAudioRoute == null ? "mix" : service.activeAudioRoute;
+        if (activeSource instanceof ModeBSafeMicrophoneSource) {
+            ((ModeBSafeMicrophoneSource) activeSource).setMicConfig(muted, clampedGain);
+            ModeBStreamStatusSnapshot snap = SNAPSHOT_HOLDER.get();
+            if (snap != null && !service.stopRequested.get()) {
+                publish(snap.status, snap.message, snap.streaming, snap.bitrateKbps);
+            }
+            return new SetMicConfigResult(true, true, route, muted, clampedGain, true,
+                    muted ? "Mikrofon siaran Mode B di-mute." : "Gain mikrofon siaran Mode B diatur ke " + clampedGain + "%.");
+        }
+        if ("internal".equals(route)) {
+            return new SetMicConfigResult(false, true, route, false, clampedGain, false,
+                    "Siaran Mode B memakai audio internal; kontrol mikrofon tidak berlaku.");
+        }
+        return new SetMicConfigResult(false, true, route, false, clampedGain, false,
+                "Rute Campuran (mix) menggabungkan mic dan audio internal di mixer Android; mute/gain mic independen hanya tersedia pada rute Mikrofon.");
+    }
+
     private static void publish(String status, String message, boolean streaming, long bitrateKbps) {
         ModeBStreamService service = activeInstance.get();
         String reqAudio = service != null ? service.requestedAudioSource : "mix";
         String actAudio = service != null ? service.activeAudioRoute : "mix";
         boolean fbActive = service != null && service.audioFallbackActive;
         String fbReason = service != null ? service.audioFallbackReason : "";
+        boolean curMicMuted = service != null && service.micMuted;
+        int curMicGain = service != null ? service.micGainPercent : 100;
+        boolean curMicControlSupported = service != null
+                && service.activeAudioSourceInstance instanceof ModeBSafeMicrophoneSource;
         if (service != null) {
             StudioOverlayView activeOverlay = service.studioOverlayView;
             if (activeOverlay != null) {
@@ -300,7 +364,8 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         }
         final ModeBStreamStatusSnapshot snapshot =
                 SNAPSHOT_HOLDER.publish(status, message, streaming, bitrateKbps,
-                        CAPTURE_DIAGNOSTICS.snapshot(), reqAudio, actAudio, fbActive, fbReason);
+                        CAPTURE_DIAGNOSTICS.snapshot(), reqAudio, actAudio, fbActive, fbReason,
+                        curMicMuted, curMicGain, curMicControlSupported);
         Listener listener = listenerRef.get();
         if (listener != null) {
             MAIN.post(() -> listener.onModeBStreamState(snapshot));
@@ -511,6 +576,9 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         requestedAudioSource = audioSource;
         audioFallbackActive = false;
         audioFallbackReason = "";
+        micMuted = intent.getBooleanExtra(EXTRA_MIC_MUTED, false);
+        micGainPercent = clamp(intent.getIntExtra(EXTRA_MIC_GAIN, 100), 0, 200);
+        acquireOrRenewStreamLocks();
 
         ModeBScreenCaptureLayerSpec captureSpec = ModeBScreenCaptureLayerSpec.requireActiveFromJson(
                 intent.getStringExtra(EXTRA_SCREEN_CAPTURE_LAYER));
@@ -727,6 +795,11 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
                         preflightFailure);
             }
         }
+
+        if (selectedAudioSource instanceof ModeBSafeMicrophoneSource) {
+            ((ModeBSafeMicrophoneSource) selectedAudioSource).setMicConfig(micMuted, micGainPercent);
+        }
+        activeAudioSourceInstance = selectedAudioSource;
 
         if (selectedAudioSource instanceof ModeBSafeMixAudioSource) activeAudioRoute = "mix";
         else if (selectedAudioSource instanceof ModeBSafeInternalAudioSource) activeAudioRoute = "internal";
@@ -3053,6 +3126,8 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         final long cleanupEpoch = READINESS_TRACKER.beginCleanup();
         final Context appContext = getApplicationContext();
         final AtomicBoolean asyncReadinessNotifyReady = new AtomicBoolean(false);
+        releaseStreamLocks();
+        activeAudioSourceInstance = null;
         sessionWasLive = false;
         ++streamGeneration;
         stopStreamHealthMonitor();
@@ -3385,7 +3460,76 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
             cleanupResources();
             SNAPSHOT_HOLDER.clearEncoderOutputConfig();
         }
+        releaseStreamLocks();
         super.onDestroy();
+    }
+
+    private void acquireOrRenewStreamLocks() {
+        if (stopRequested.get() || cleanedUp.get()) {
+            releaseStreamLocks();
+            return;
+        }
+        synchronized (powerLockGuard) {
+            try {
+                if (cpuWakeLock == null) {
+                    PowerManager pm = (PowerManager) getApplicationContext()
+                            .getSystemService(Context.POWER_SERVICE);
+                    if (pm != null) {
+                        cpuWakeLock = pm.newWakeLock(
+                                PowerManager.PARTIAL_WAKE_LOCK,
+                                "syntxrr:mode_b_stream"
+                        );
+                        cpuWakeLock.setReferenceCounted(false);
+                    }
+                }
+                if (cpuWakeLock != null) {
+                    cpuWakeLock.acquire(STREAM_LOCK_LEASE_MS);
+                }
+            } catch (RuntimeException ignored) { }
+
+            try {
+                if (wifiLock == null) {
+                    WifiManager wm = (WifiManager) getApplicationContext()
+                            .getSystemService(Context.WIFI_SERVICE);
+                    if (wm != null) {
+                        @SuppressWarnings("deprecation")
+                        int wifiMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                                ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                                : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                        wifiLock = wm.createWifiLock(wifiMode, "syntxrr:mode_b_wifi");
+                        wifiLock.setReferenceCounted(false);
+                    }
+                }
+                if (wifiLock != null && !wifiLock.isHeld()) {
+                    wifiLock.acquire();
+                }
+            } catch (RuntimeException ignored) { }
+        }
+    }
+
+    private void releaseStreamLocks() {
+        synchronized (powerLockGuard) {
+            if (cpuWakeLock != null) {
+                try {
+                    if (cpuWakeLock.isHeld()) {
+                        cpuWakeLock.release();
+                    }
+                } catch (RuntimeException ignored) {
+                } finally {
+                    cpuWakeLock = null;
+                }
+            }
+            if (wifiLock != null) {
+                try {
+                    if (wifiLock.isHeld()) {
+                        wifiLock.release();
+                    }
+                } catch (RuntimeException ignored) {
+                } finally {
+                    wifiLock = null;
+                }
+            }
+        }
     }
 
     /** Starts a watchdog only after the RTMP publish handshake has succeeded. */
@@ -3446,6 +3590,7 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         }
 
         if (streamConfirmedLive && !stopRequested.get()) {
+            acquireOrRenewStreamLocks();
             MAIN.postDelayed(streamHealthCheck, STREAM_HEALTH_INTERVAL_MS);
         }
     }

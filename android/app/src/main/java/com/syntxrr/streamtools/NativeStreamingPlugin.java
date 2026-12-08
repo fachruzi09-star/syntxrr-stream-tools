@@ -327,6 +327,8 @@ public final class NativeStreamingPlugin extends Plugin implements ModeBStreamSe
         serviceIntent.putExtra(ModeBStreamService.EXTRA_FPS, call.getInt("fps", 30));
         serviceIntent.putExtra(ModeBStreamService.EXTRA_AUDIO_BITRATE, call.getInt("audioBitrate", 128_000));
         serviceIntent.putExtra(ModeBStreamService.EXTRA_AUDIO_SOURCE, call.getString("audioSource", "mix"));
+        serviceIntent.putExtra(ModeBStreamService.EXTRA_MIC_MUTED, call.getBoolean("micMuted", false));
+        serviceIntent.putExtra(ModeBStreamService.EXTRA_MIC_GAIN, call.getInt("micGain", 100));
         JSONArray overlayElements = options == null ? null : options.optJSONArray("overlayElements");
         String overlayJson = overlayElements == null ? "[]" : overlayElements.toString();
         if (overlayJson.length() > 128_000) {
@@ -646,6 +648,9 @@ public final class NativeStreamingPlugin extends Plugin implements ModeBStreamSe
         payload.put("requestedAudioSource", snapshot.requestedAudioSource);
         payload.put("activeAudioRoute", snapshot.activeAudioRoute);
         payload.put("audioFallbackActive", snapshot.audioFallbackActive);
+        payload.put("micMuted", snapshot.micMuted);
+        payload.put("micGain", snapshot.micGain);
+        payload.put("micControlSupported", snapshot.micControlSupported);
         if (snapshot.audioFallbackReason != null && !snapshot.audioFallbackReason.isEmpty()) {
             payload.put("audioFallbackReason", snapshot.audioFallbackReason);
         }
@@ -705,6 +710,24 @@ public final class NativeStreamingPlugin extends Plugin implements ModeBStreamSe
             payload.put("timestamp", System.currentTimeMillis());
         }
         return payload;
+    }
+
+    @PluginMethod
+    public void setMicConfig(PluginCall call) {
+        boolean muted = call.getBoolean("muted", false);
+        int gainPercent = call.getInt("gainPercent", 100);
+        ModeBStreamService.SetMicConfigResult res =
+                ModeBStreamService.setRuntimeMicConfig(muted, gainPercent);
+        JSObject result = new JSObject();
+        result.put("success", true);
+        result.put("appliedToLiveEncoder", res.appliedToLiveEncoder);
+        result.put("sessionActive", res.sessionActive);
+        result.put("route", res.route);
+        result.put("micMuted", res.micMuted);
+        result.put("micGain", res.micGain);
+        result.put("micControlSupported", res.micControlSupported);
+        result.put("message", res.message);
+        call.resolve(result);
     }
 
     @PluginMethod

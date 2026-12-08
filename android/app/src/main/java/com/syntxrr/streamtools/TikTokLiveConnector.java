@@ -2942,6 +2942,16 @@ public final class TikTokLiveConnector {
         notifySessionStateObserversLocked(mState);
     }
 
+    public void refreshCompanionNotification() {
+        final String state;
+        final String username;
+        synchronized (mLock) {
+            state = mState;
+            username = mUsername;
+        }
+        updateCompanionNotification(state, username);
+    }
+
     private void updateCompanionNotification(@NonNull String state, @NonNull String username) {
         if (!CompanionService.isRunning()) return;
         String detail;

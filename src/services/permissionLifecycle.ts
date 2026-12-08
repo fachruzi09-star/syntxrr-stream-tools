@@ -577,6 +577,7 @@ export interface StartLiveRuntimeParams {
   kind: PendingStartOperationKind;
   settings: AppSettings;
   targetUsername?: string;
+  micMuted?: boolean;
   elements: StudioElement[];
   activePreset: StudioPreset | null;
   resolveAssets?: PrepareAndStartModeBParams['resolveAssets'];
@@ -944,6 +945,7 @@ export function createLivePermissionAndHudCoordinator(
       settings,
       elements,
       activePreset,
+      micMuted: Boolean(params.micMuted),
       resolveAssets: params.resolveAssets,
       notificationAdapter: {
         isNativeAndroid: () => adapter.isNativeAndroid(),

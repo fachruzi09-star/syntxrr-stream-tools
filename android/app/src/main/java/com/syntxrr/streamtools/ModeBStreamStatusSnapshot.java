@@ -22,6 +22,9 @@ final class ModeBStreamStatusSnapshot {
     final String activeAudioRoute;
     final boolean audioFallbackActive;
     final String audioFallbackReason;
+    final boolean micMuted;
+    final int micGain;
+    final boolean micControlSupported;
 
     private ModeBStreamStatusSnapshot(
             String status,
@@ -35,7 +38,10 @@ final class ModeBStreamStatusSnapshot {
             String requestedAudioSource,
             String activeAudioRoute,
             boolean audioFallbackActive,
-            String audioFallbackReason) {
+            String audioFallbackReason,
+            boolean micMuted,
+            int micGain,
+            boolean micControlSupported) {
         this.status = status == null || status.trim().isEmpty() ? "idle" : status;
         this.message = message == null ? "" : message;
         this.streaming = streaming;
@@ -51,6 +57,9 @@ final class ModeBStreamStatusSnapshot {
         this.audioFallbackActive = audioFallbackActive
                 || ("mix".equals(this.requestedAudioSource) && "microphone".equals(this.activeAudioRoute));
         this.audioFallbackReason = audioFallbackReason == null ? "" : audioFallbackReason.trim();
+        this.micMuted = micMuted;
+        this.micGain = Math.max(0, Math.min(200, micGain));
+        this.micControlSupported = micControlSupported || "microphone".equals(this.activeAudioRoute);
     }
 
     private static String normalizeAudioRoute(String raw, String fallback) {
@@ -91,7 +100,7 @@ final class ModeBStreamStatusSnapshot {
         private final Object lock = new Object();
         private ModeBStreamStatusSnapshot current = new ModeBStreamStatusSnapshot(
                 "idle", "Mode B belum dimulai.", false, 0L, 0, 0, 0, null,
-                "mix", "mix", false, "");
+                "mix", "mix", false, "", false, 100, false);
         private int configuredWidth;
         private int configuredHeight;
         private int configuredFps;
@@ -112,7 +121,8 @@ final class ModeBStreamStatusSnapshot {
                             current.status, current.message, current.streaming, current.bitrateKbps,
                             0, 0, 0, current.captureDiagnostics,
                             current.requestedAudioSource, current.activeAudioRoute,
-                            current.audioFallbackActive, current.audioFallbackReason);
+                            current.audioFallbackActive, current.audioFallbackReason,
+                            current.micMuted, current.micGain, current.micControlSupported);
                 }
             }
         }
@@ -135,18 +145,28 @@ final class ModeBStreamStatusSnapshot {
         }
 
         ModeBStreamStatusSnapshot publish(String status, String message, boolean streaming, long bitrateKbps) {
-            return publish(status, message, streaming, bitrateKbps, null, "mix", "mix", false, "");
+            return publish(status, message, streaming, bitrateKbps, null, "mix", "mix", false, "", false, 100, false);
         }
 
         ModeBStreamStatusSnapshot publish(String status, String message, boolean streaming, long bitrateKbps,
                                           ModeBCaptureDiagnostics.Snapshot diagnostics) {
-            return publish(status, message, streaming, bitrateKbps, diagnostics, "mix", "mix", false, "");
+            return publish(status, message, streaming, bitrateKbps, diagnostics, "mix", "mix", false, "", false, 100, false);
         }
 
         ModeBStreamStatusSnapshot publish(String status, String message, boolean streaming, long bitrateKbps,
                                           ModeBCaptureDiagnostics.Snapshot diagnostics,
                                           String requestedAudioSource, String activeAudioRoute,
                                           boolean audioFallbackActive, String audioFallbackReason) {
+            return publish(status, message, streaming, bitrateKbps, diagnostics,
+                    requestedAudioSource, activeAudioRoute, audioFallbackActive, audioFallbackReason,
+                    false, 100, "microphone".equals(activeAudioRoute));
+        }
+
+        ModeBStreamStatusSnapshot publish(String status, String message, boolean streaming, long bitrateKbps,
+                                          ModeBCaptureDiagnostics.Snapshot diagnostics,
+                                          String requestedAudioSource, String activeAudioRoute,
+                                          boolean audioFallbackActive, String audioFallbackReason,
+                                          boolean micMuted, int micGain, boolean micControlSupported) {
             synchronized (lock) {
                 if (!isSessionStatusEligibleForOutputConfig(status)) {
                     configuredWidth = 0;
@@ -157,7 +177,8 @@ final class ModeBStreamStatusSnapshot {
                         status, message, streaming, bitrateKbps,
                         configuredWidth, configuredHeight, configuredFps,
                         diagnostics, requestedAudioSource, activeAudioRoute,
-                        audioFallbackActive, audioFallbackReason);
+                        audioFallbackActive, audioFallbackReason,
+                        micMuted, micGain, micControlSupported);
                 return current;
             }
         }

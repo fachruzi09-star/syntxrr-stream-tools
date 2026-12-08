@@ -869,6 +869,9 @@ export interface DeckPairingData {
   url?: string;
   lanReachable?: boolean;
   transportMode?: 'native_android_lan' | 'browser_local_channel';
+  hostFingerprint?: string;
+  securityProtocol?: 'SYNTXRR-LAN-E2EE-v1' | 'LOCAL_TAB_ONLY';
+  encryptionActive?: boolean;
 }
 
 export interface ConnectedRemoteDevice {

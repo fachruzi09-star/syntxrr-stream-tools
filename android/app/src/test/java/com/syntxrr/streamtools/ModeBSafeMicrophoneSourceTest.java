@@ -129,6 +129,32 @@ public final class ModeBSafeMicrophoneSourceTest {
         assertEquals(0, frames[0]);
     }
 
+    @Test public void runtimeMicMuteAndGainModifyForwardedPcmFrames() {
+        FakeManager manager = new FakeManager();
+        ModeBSafeMicrophoneSource source = new ModeBSafeMicrophoneSource(7, manager);
+        source.init(44_100, true, false, false);
+        java.util.List<Frame> forwarded = new java.util.ArrayList<>();
+        source.start(forwarded::add);
+
+        source.setMicConfig(true, 150);
+        assertTrue(source.isMicMuted());
+        assertEquals(150, source.getMicGainPercent());
+        source.inputPCMData(new Frame(new byte[] { 100, 0, 100, 0 }, 0, 4, 10L));
+        assertEquals(1, forwarded.size());
+        assertEquals(0, forwarded.get(0).getBuffer()[0]);
+        assertEquals(0, forwarded.get(0).getBuffer()[1]);
+
+        source.setMicConfig(false, 200);
+        assertFalse(source.isMicMuted());
+        assertEquals(200, source.getMicGainPercent());
+        source.inputPCMData(new Frame(new byte[] { 50, 0, 50, 0 }, 0, 4, 20L));
+        assertEquals(2, forwarded.size());
+        int scaled = (forwarded.get(1).getBuffer()[0] & 0xff) | (forwarded.get(1).getBuffer()[1] << 8);
+        assertEquals(100, scaled);
+
+        source.stop();
+    }
+
     private static final class FakeManager extends ModeBSafeMicrophoneManager {
         int createCalls;
         int startCalls;
