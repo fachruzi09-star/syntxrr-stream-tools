@@ -254,7 +254,7 @@ export const DEFAULT_DECK_BUTTONS: DeckButton[] = [
     id: 'btn_sc_gaming',
     label: 'Preset Gaming 9:16',
     command: 'switch_scene',
-    payload: { presetId: 'preset_gaming_916', name: 'TikTok Gaming Pro' },
+    payload: { presetId: 'preset_tiktok_vertical', name: 'Mobile Gaming (9:16 Vertical)' },
     icon: 'Gamepad2',
     color: 'bg-blue-600 hover:bg-blue-500 border-blue-500/50',
     order: 1,
@@ -264,7 +264,7 @@ export const DEFAULT_DECK_BUTTONS: DeckButton[] = [
     id: 'btn_sc_chat',
     label: 'Preset Ngobrol / Just Chat',
     command: 'switch_scene',
-    payload: { presetId: 'preset_chat_916', name: 'Just Chatting & QnA' },
+    payload: { presetId: 'preset_just_chatting', name: 'Just Chatting & Podcast (9:16)' },
     icon: 'MessageSquare',
     color: 'bg-sky-600 hover:bg-sky-500 border-sky-500/50',
     order: 2,
@@ -272,10 +272,10 @@ export const DEFAULT_DECK_BUTTONS: DeckButton[] = [
   },
   {
     id: 'btn_sc_music',
-    label: 'Preset Music Session',
+    label: 'Preset Esports 16:9',
     command: 'switch_scene',
-    payload: { presetId: 'preset_music_916', name: 'Music Showcase' },
-    icon: 'Music2',
+    payload: { presetId: 'preset_esports_landscape', name: 'Esports Broadcast (16:9 Landscape)' },
+    icon: 'Monitor',
     color: 'bg-violet-600 hover:bg-violet-500 border-violet-500/50',
     order: 3,
     pageId: 'page_scenes',
@@ -426,6 +426,54 @@ export function resolveAdjacentPresetId(
   const offset = direction === 'prev' ? -1 : 1;
   const nextIdx = (currentIdx + offset + presets.length) % presets.length;
   return presets[nextIdx]?.id || null;
+}
+
+const LEGACY_DECK_PRESET_ID_ALIASES: Record<string, string> = {
+  preset_gaming_916: 'preset_tiktok_vertical',
+  preset_chat_916: 'preset_just_chatting',
+  preset_music_916: 'preset_esports_landscape',
+};
+
+export function resolveDeckScenePreset<
+  T extends { id: string; name?: string; elements?: unknown[] },
+>(
+  presets: readonly T[],
+  payload?: { presetId?: unknown; name?: unknown } | null,
+): T | null {
+  if (!Array.isArray(presets) || presets.length === 0) return null;
+  const requestedId =
+    typeof payload?.presetId === 'string' ? payload.presetId.trim() : '';
+  const requestedName =
+    typeof payload?.name === 'string' ? payload.name.trim().toLowerCase() : '';
+
+  if (requestedId) {
+    const direct = presets.find((p) => p.id === requestedId);
+    if (direct) return direct;
+
+    const aliasId = LEGACY_DECK_PRESET_ID_ALIASES[requestedId];
+    if (aliasId) {
+      const aliased = presets.find((p) => p.id === aliasId);
+      if (aliased) return aliased;
+    }
+
+    if (requestedId === 'preset_blank') {
+      const blankMatch = presets.find(
+        (p) =>
+          (Array.isArray(p.elements) && p.elements.length === 0) ||
+          /blank|polos|kosong/i.test(p.name || ''),
+      );
+      if (blankMatch) return blankMatch;
+    }
+  }
+
+  if (requestedName) {
+    const byName = presets.find(
+      (p) => typeof p.name === 'string' && p.name.trim().toLowerCase() === requestedName,
+    );
+    if (byName) return byName;
+  }
+
+  return null;
 }
 
 class StreamDeckService {

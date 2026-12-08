@@ -5445,6 +5445,27 @@ export class SongRequestEngine {
         (player.isPlaying || player.status === 'preparing' || player.status === 'buffering' || player.status === 'paused') &&
         player.trackId !== this.state.currentTrack?.id
     );
+    const mappedPlayerStatus: SongPlaybackStatus | null =
+      player?.status === 'paused'
+        ? 'paused'
+        : player?.status === 'preparing'
+        ? 'preparing'
+        : player?.status === 'buffering'
+        ? 'buffering'
+        : player?.isPlaying || player?.status === 'playing'
+        ? 'playing'
+        : null;
+    const expectedNativePlaying = Boolean(
+      player?.isPlaying || player?.status === 'playing'
+    );
+    const nativePlaybackDiffers = Boolean(
+      player?.trackId &&
+        this.state.currentTrack?.id &&
+        player.trackId === this.state.currentTrack.id &&
+        mappedPlayerStatus !== null &&
+        (this.state.isPlaying !== expectedNativePlaying ||
+          this.state.playbackStatus !== mappedPlayerStatus)
+    );
     const hasMutedSync =
       typeof snapshot.muted === 'boolean' && snapshot.muted !== this.state.muted;
     const targetVolumePct =
@@ -5457,6 +5478,7 @@ export class SongRequestEngine {
     if (
       !snapshot.dirty &&
       !nativeTrackDiffers &&
+      !nativePlaybackDiffers &&
       !hasMutedSync &&
       !hasVolumeSync &&
       (!snapshot.notices || snapshot.notices.length === 0)
@@ -5464,7 +5486,14 @@ export class SongRequestEngine {
       return false;
     }
 
-    const mappedCurrent = snapshot.currentTrack ? mapNativeEntry(snapshot.currentTrack) : null;
+    const mappedCurrent =
+      snapshot.currentTrack !== undefined
+        ? snapshot.currentTrack
+          ? mapNativeEntry(snapshot.currentTrack)
+          : null
+        : nativePlaybackDiffers
+        ? this.state.currentTrack
+        : null;
     const mappedQueue = Array.isArray(snapshot.queue)
       ? snapshot.queue
           .map((q) => mapNativeEntry(q))
@@ -5520,7 +5549,9 @@ export class SongRequestEngine {
       audioPatch.volume = targetVolumePct;
     }
 
-    const shouldSyncTrackState = Boolean(snapshot.dirty || nativeTrackDiffers);
+    const shouldSyncTrackState = Boolean(
+      snapshot.dirty || nativeTrackDiffers || nativePlaybackDiffers
+    );
     let shouldAutoAdvanceCompleted = false;
 
     if (shouldSyncTrackState) {

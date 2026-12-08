@@ -21,9 +21,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
@@ -221,6 +223,7 @@ public class NativeSongRequestManager {
         }
     };
     private final Map<String, Long> mUserCooldowns = new LinkedHashMap<>();
+    private final Set<String> mInFlightRequestKeys = new LinkedHashSet<>();
 
     @Nullable
     private FloatingHudManager mHudManager;
@@ -428,6 +431,7 @@ public class NativeSongRequestManager {
             mCurrentTrack = null;
             mSeenCommands.clear();
             mUserCooldowns.clear();
+            mInFlightRequestKeys.clear();
             mRecentNotices.clear();
             mNativeStateDirtySinceSync = false;
             mLastNativeStatus = "Sesi Song Request direset.";
@@ -514,25 +518,38 @@ public class NativeSongRequestManager {
             return new CommandDecision(true, "native_sr_missing_query", "Query lagu kosong.");
         }
 
-        // Cek cooldown dan kapasitas antrean sebelum memanggil jaringan
+        final boolean exemptFromCooldown = isVerifiedHost(senderUserId, connector);
+        final String cooldownKey = !senderUserId.isEmpty()
+                ? senderUserId
+                : senderUser.toLowerCase(Locale.ROOT);
+
+        // Cek kapasitas antrean dan cooldown sebelum memanggil jaringan tanpa membakar cooldown jika gagal
         synchronized (mLock) {
-            if (mCooldownSec > 0 && !isVerifiedHost(senderUserId, connector)) {
-                String cooldownKey = !senderUserId.isEmpty() ? senderUserId : senderUser.toLowerCase(Locale.ROOT);
-                Long lastAt = mUserCooldowns.get(cooldownKey);
-                long now = System.currentTimeMillis();
-                if (lastAt != null && (now - lastAt) < mCooldownSec * 1000L) {
-                    long remain = Math.max(1L, ((mCooldownSec * 1000L) - (now - lastAt) + 999L) / 1000L);
-                    String msg = "@" + senderUser + " tunggu " + remain + "s sebelum request lagi.";
-                    recordNotice(senderUser, msg);
-                    return new CommandDecision(true, "native_sr_cooldown", msg);
-                }
-                mUserCooldowns.put(cooldownKey, now);
-            }
             if (mQueue.size() >= mMaxQueueSize) {
                 String msg = "Antrean penuh (" + mQueue.size() + "/" + mMaxQueueSize + " lagu).";
                 recordNotice(senderUser, msg);
                 pushHudMusicUpdate(hud, msg, "warn");
                 return new CommandDecision(true, "native_sr_queue_full", msg);
+            }
+            if (!exemptFromCooldown) {
+                if (mInFlightRequestKeys.contains(cooldownKey)) {
+                    String msg = "@" + senderUser + " tunggu permintaan sebelumnya selesai.";
+                    recordNotice(senderUser, msg);
+                    return new CommandDecision(true, "native_sr_cooldown", msg);
+                }
+                if (mCooldownSec > 0) {
+                    Long lastAt = mUserCooldowns.get(cooldownKey);
+                    long now = System.currentTimeMillis();
+                    if (lastAt != null && (now - lastAt) < mCooldownSec * 1000L) {
+                        long remain = Math.max(1L, ((mCooldownSec * 1000L) - (now - lastAt) + 999L) / 1000L);
+                        String msg = "@" + senderUser + " tunggu " + remain + "s sebelum request lagi.";
+                        recordNotice(senderUser, msg);
+                        return new CommandDecision(true, "native_sr_cooldown", msg);
+                    }
+                }
+                if (!cooldownKey.isEmpty()) {
+                    mInFlightRequestKeys.add(cooldownKey);
+                }
             }
         }
 
@@ -542,7 +559,14 @@ public class NativeSongRequestManager {
         final FloatingHudManager targetHud = hud;
 
         pushHudMusicUpdate(targetHud, "Mencari \"" + finalQuery + "\"...", "warn");
-        mExecutor.submit(() -> resolveAndEnqueue(finalQuery, finalRequester, finalRequesterId, targetHud));
+        mExecutor.submit(() -> resolveAndEnqueue(
+                finalQuery,
+                finalRequester,
+                finalRequesterId,
+                targetHud,
+                cooldownKey,
+                exemptFromCooldown
+        ));
         return new CommandDecision(true, "processed_by_native_song_request", "Diproses di background native: " + finalQuery);
     }
 
@@ -607,7 +631,9 @@ public class NativeSongRequestManager {
             @NonNull String query,
             @NonNull String requester,
             @NonNull String requesterUserId,
-            @Nullable FloatingHudManager hud
+            @Nullable FloatingHudManager hud,
+            @NonNull String cooldownKey,
+            boolean exemptFromCooldown
     ) {
         try {
             List<NativeQueueItem> candidates = searchPlayableCandidates(query, requester, requesterUserId, 5);
@@ -655,6 +681,9 @@ public class NativeSongRequestManager {
                     startImmediately = false;
                     queuePos = mQueue.size();
                 }
+                if (!exemptFromCooldown && mCooldownSec > 0 && !cooldownKey.isEmpty()) {
+                    mUserCooldowns.put(cooldownKey, System.currentTimeMillis());
+                }
                 mNativeStateDirtySinceSync = true;
             }
 
@@ -670,6 +699,12 @@ public class NativeSongRequestManager {
             String msg = "Gagal mencari lagu di background.";
             recordNotice(requester, msg);
             pushHudMusicUpdate(hud, msg, "error");
+        } finally {
+            if (!cooldownKey.isEmpty()) {
+                synchronized (mLock) {
+                    mInFlightRequestKeys.remove(cooldownKey);
+                }
+            }
         }
     }
 

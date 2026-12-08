@@ -530,7 +530,7 @@ final class NativeLiveSideEffectBridge {
 
         if (plan.wantsSfx()) {
             try {
-                boolean played = mSoundPool.playSynthSound(rules.giftSoundId, 1.0f);
+                boolean played = mSoundPool.playLoadedOrSynth(rules.giftSoundId, 1.0f);
                 sfxStatus = played
                         ? NativeSideEffectPolicy.EffectStatus.EXECUTED
                         : NativeSideEffectPolicy.EffectStatus.FAILED;

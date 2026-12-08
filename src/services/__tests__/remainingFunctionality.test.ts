@@ -41,12 +41,13 @@ import {
   type NativeStreamingPluginInterface,
 } from '../nativeStreamingBridge';
 import { prepareAndStartModeBStream } from '../modeBController';
-import { DEFAULT_SETTINGS, DEFAULT_STUDIO_ELEMENTS, StorageService } from '../storage';
+import { DEFAULT_PRESETS, DEFAULT_SETTINGS, DEFAULT_STUDIO_ELEMENTS, StorageService } from '../storage';
 import {
   DEFAULT_DECK_BUTTONS,
   DEFAULT_DECK_PAGES,
   isDeckCommandSupportedOnHost,
   resolveAdjacentPresetId,
+  resolveDeckScenePreset,
   streamDeckService,
 } from '../streamDeckService';
 import {
@@ -576,6 +577,33 @@ async function testQrAndStreamDeckLan(): Promise<void> {
   assertEqual(resolveAdjacentPresetId(presets, 'p1', 'prev'), 'p3', 'prev wraps to last');
   assertEqual(resolveAdjacentPresetId([], 'p1', 'next'), null, 'empty preset returns null');
 
+  // 2b. Stream Deck scene presets align with DEFAULT_PRESETS and resolve aliases / missing targets
+  assertEqual(
+    resolveDeckScenePreset(DEFAULT_PRESETS, buttonById.get('btn_sc_gaming')?.payload)?.id,
+    'preset_tiktok_vertical',
+    'btn_sc_gaming resolves to preset_tiktok_vertical',
+  );
+  assertEqual(
+    resolveDeckScenePreset(DEFAULT_PRESETS, buttonById.get('btn_sc_chat')?.payload)?.id,
+    'preset_just_chatting',
+    'btn_sc_chat resolves to preset_just_chatting',
+  );
+  assertEqual(
+    resolveDeckScenePreset(DEFAULT_PRESETS, buttonById.get('btn_sc_music')?.payload)?.id,
+    'preset_esports_landscape',
+    'btn_sc_music resolves to preset_esports_landscape',
+  );
+  assertEqual(
+    resolveDeckScenePreset(DEFAULT_PRESETS, { presetId: 'preset_gaming_916', name: 'Legacy' })?.id,
+    'preset_tiktok_vertical',
+    'legacy preset_gaming_916 alias resolves cleanly',
+  );
+  assertEqual(
+    resolveDeckScenePreset(DEFAULT_PRESETS, { presetId: 'nonexistent_preset_id' }),
+    null,
+    'unknown preset ID returns null instead of silent no-op',
+  );
+
   // 3. Honest host fallback & simulated LAN client HTTP pairing/command/ACK/revocation
   const localPairing = streamDeckService.startHost('Browser Tab Host');
   assertEqual(localPairing.transportMode, 'browser_local_channel', 'browser host reports browser_local_channel mode');
@@ -750,12 +778,20 @@ async function testQrAndStreamDeckLan(): Promise<void> {
     globalThis.fetch = originalFetch;
   }
 
-  // 4. StreamDeckView source contract: zero fake PIN/tokens & real QR SVG usage
+  // 4. StreamDeckView source contract: zero fake PIN/tokens, real QR SVG usage & stable host lifecycle
   const deckViewSrc = readFileSync(resolve(process.cwd(), 'src/components/StreamDeckView.tsx'), 'utf8');
   assert(!deckViewSrc.includes('689231'), 'StreamDeckView removed hardcoded demo PIN 689231');
   assert(!deckViewSrc.includes('tok_syn_99824'), 'StreamDeckView removed hardcoded demo token tok_syn_99824');
   assert(deckViewSrc.includes('generateQrCode'), 'StreamDeckView renders scannable QR code via generateQrCode');
   assert(!deckViewSrc.includes('dangerouslySetInnerHTML'), 'StreamDeckView avoids dangerouslySetInnerHTML');
+  assert(
+    deckViewSrc.includes('executeHostCommandRef') && deckViewSrc.includes('}, [role]);'),
+    'StreamDeckView host/remote lifecycle effect depends only on role so telemetry/preset updates do not stopHost',
+  );
+  assert(
+    deckViewSrc.includes('resolveDeckScenePreset(presets, payload)'),
+    'StreamDeckView validates scene targets via resolveDeckScenePreset',
+  );
 }
 
 // ============================================================
@@ -1225,6 +1261,36 @@ async function testBatch2ModeASongRequestAndHudSync(): Promise<void> {
       true,
       'completed native snapshot with queued item auto-advances next track',
     );
+
+    // 4b. Same-track native HUD pause/resume transition reconciles even when dirty=false
+    const pausedSameTrack = engine.reconcileFromNativeBackgroundState({
+      dirty: false,
+      player: {
+        trackId: 'sr_bg_queued_3',
+        status: 'paused',
+        isPlaying: false,
+        positionMs: 14_000,
+        durationMs: 220_000,
+      },
+    });
+    assertEqual(pausedSameTrack, true, 'same-track native pause reconciles when dirty=false');
+    assertEqual(engine.getState().isPlaying, false, 'same-track pause updates isPlaying=false');
+    assertEqual(engine.getState().playbackStatus, 'paused', 'same-track pause updates playbackStatus=paused');
+    assertEqual(engine.getState().currentTrack?.id, 'sr_bg_queued_3', 'same-track pause preserves currentTrack');
+
+    const resumedSameTrack = engine.reconcileFromNativeBackgroundState({
+      dirty: false,
+      player: {
+        trackId: 'sr_bg_queued_3',
+        status: 'playing',
+        isPlaying: true,
+        positionMs: 15_000,
+        durationMs: 220_000,
+      },
+    });
+    assertEqual(resumedSameTrack, true, 'same-track native resume reconciles when dirty=false');
+    assertEqual(engine.getState().isPlaying, true, 'same-track resume updates isPlaying=true');
+    assertEqual(engine.getState().playbackStatus, 'playing', 'same-track resume updates playbackStatus=playing');
   } finally {
     engine.destroy();
   }
@@ -1236,6 +1302,7 @@ async function testBatch2ModeASongRequestAndHudSync(): Promise<void> {
   const hudMgrSrc = readFileSync(resolve(javaDir, 'FloatingHudManager.java'), 'utf8');
   const pluginSrc = readFileSync(resolve(javaDir, 'FloatingCompanionPlugin.java'), 'utf8');
   const nativeSrSrc = readFileSync(resolve(javaDir, 'NativeSongRequestManager.java'), 'utf8');
+  const nativeSideEffectSrc = readFileSync(resolve(javaDir, 'NativeLiveSideEffectBridge.java'), 'utf8');
   const appSrc = readFileSync(resolve(process.cwd(), 'src/App.tsx'), 'utf8');
 
   assert(
@@ -1261,9 +1328,16 @@ async function testBatch2ModeASongRequestAndHudSync(): Promise<void> {
       nativeSrSrc.includes('mPendingFallbacksByTrackId') &&
       nativeSrSrc.includes('private int mMaxQueueSize = 5;') &&
       nativeSrSrc.includes('private int mCooldownSec = 15;') &&
+      nativeSrSrc.includes('mInFlightRequestKeys') &&
+      nativeSrSrc.indexOf('if (mQueue.size() >= mMaxQueueSize)') <
+        nativeSrSrc.indexOf('mUserCooldowns.put(cooldownKey') &&
       nativeSrSrc.includes('out.put("muted", mAudioMuted)') &&
       nativeSrSrc.includes('out.put("volumeUnit", (double) mVolumeUnit)'),
-    'NativeSongRequestManager supports multi-candidate fallback, aligned defaults (5/15s), and mute/volume export',
+    'NativeSongRequestManager supports multi-candidate fallback, aligned defaults (5/15s), non-wasting cooldown gate, and mute/volume export',
+  );
+  assert(
+    nativeSideEffectSrc.includes('mSoundPool.playLoadedOrSynth(rules.giftSoundId, 1.0f)'),
+    'NativeLiveSideEffectBridge routes background gift SFX through playLoadedOrSynth for custom Soundboard audio support',
   );
   assert(
     appSrc.includes('reconcileNativeSongRequestFromResume'),

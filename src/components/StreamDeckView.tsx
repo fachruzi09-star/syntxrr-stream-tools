@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   DeckTelemetry,
   DeckButton,
@@ -16,6 +16,7 @@ import {
   DEFAULT_DECK_BUTTONS,
   isDeckCommandSupportedOnHost,
   resolveAdjacentPresetId,
+  resolveDeckScenePreset,
   parseLanHostTarget,
   isBrowserLanRemoteRestricted,
   type LanRemoteSessionState,
@@ -126,7 +127,7 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
     batteryPercent: null,
     deviceTempC: null,
     activePresetName: activePreset?.name || 'Belum dipilih',
-    micMuted: false,
+    micMuted,
     audioMuted: musicMuted,
     musicNowPlaying: musicNowPlaying || 'Belum memutar musik',
     musicIsPlaying,
@@ -241,13 +242,16 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
         await onTriggerEmergencyBlank();
         return 'Mengaktifkan / Toggle Blackout Darurat';
       case 'music_play_pause':
-        if (onToggleMusic) onToggleMusic();
+        if (!onToggleMusic) throw new Error('Kontrol putar/jeda musik belum tersedia.');
+        onToggleMusic();
         return 'Musik Play/Pause';
       case 'music_skip':
-        if (onSkipMusic) onSkipMusic();
+        if (!onSkipMusic) throw new Error('Kontrol skip lagu belum tersedia.');
+        onSkipMusic();
         return 'Skip Lagu Musik';
       case 'music_prev':
-        if (onPrevMusic) onPrevMusic();
+        if (!onPrevMusic) throw new Error('Kontrol lagu sebelumnya belum tersedia.');
+        onPrevMusic();
         return 'Lagu Sebelumnya';
       case 'switch_scene': {
         if (payload?.direction === 'prev' || payload?.direction === 'next') {
@@ -264,8 +268,14 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
           return `Pindah ke Preset: ${matchedPreset?.name || targetId}`;
         }
         if (payload?.presetId) {
-          onSelectPreset(payload.presetId);
-          return `Pindah ke Preset: ${payload.name || payload.presetId}`;
+          const matchedPreset = resolveDeckScenePreset(presets, payload);
+          if (!matchedPreset) {
+            throw new Error(
+              `Preset "${payload.name || payload.presetId}" tidak ditemukan di Studio.`,
+            );
+          }
+          onSelectPreset(matchedPreset.id);
+          return `Pindah ke Preset: ${matchedPreset.name || matchedPreset.id}`;
         }
         throw new Error('Target preset scene tidak ditentukan.');
       }
@@ -277,19 +287,24 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
         return `Beralih ke mode: ${nextMode}`;
       }
       case 'play_soundboard':
-        if (onPlaySound && payload?.soundId) {
-          onPlaySound(payload.soundId);
+        if (!onPlaySound || !payload?.soundId) {
+          throw new Error('Kontrol Soundboard atau target ID suara belum tersedia.');
         }
+        onPlaySound(payload.soundId);
         return `Putar SFX: ${payload?.name || payload?.soundId}`;
       case 'trigger_event':
-        if (onTriggerEvent && payload?.type) {
-          onTriggerEvent(payload.type, payload.detail || '', payload.amount);
+        if (!onTriggerEvent || !payload?.type) {
+          throw new Error('Kontrol simulasi event belum tersedia.');
         }
+        onTriggerEvent(payload.type, payload.detail || '', payload.amount);
         return `Simulasi Event: ${payload?.type}`;
       default:
         throw new Error(`Perintah '${command}' belum didukung melalui Stream Deck.`);
     }
   };
+
+  const executeHostCommandRef = useRef(executeHostCommand);
+  executeHostCommandRef.current = executeHostCommand;
 
   useEffect(() => {
     if (role === 'host') {
@@ -328,7 +343,8 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
           return;
         }
 
-        void executeHostCommand(packet.command, packet.payload)
+        void executeHostCommandRef
+          .current(packet.command, packet.payload)
           .then((logMessage) => {
             reply({
               messageId: packet.messageId,
@@ -393,28 +409,7 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
       unsubRemoteState();
       streamDeckService.disconnectRemote();
     };
-  }, [
-    role,
-    operatingMode,
-    presets,
-    activePreset?.id,
-    isStreaming,
-    micMuted,
-    musicMuted,
-    overlayActive,
-    onToggleLive,
-    onToggleMicMute,
-    onToggleAudioMute,
-    onToggleOverlayHud,
-    onTriggerEmergencyBlank,
-    onPlaySound,
-    onPrevMusic,
-    onSelectMode,
-    onSelectPreset,
-    onSkipMusic,
-    onToggleMusic,
-    onTriggerEvent,
-  ]);
+  }, [role]);
 
   const handleExecuteButton = async (btn: DeckButton) => {
     setLastActionStatus({ id: btn.id, status: 'pending', label: btn.label });
