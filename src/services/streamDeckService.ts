@@ -85,6 +85,14 @@ export function isNativeAndroidLanHostSupported(): boolean {
   }
 }
 
+export function isBrowserLanRemoteRestricted(): boolean {
+  return (
+    !isNativeAndroidLanHostSupported() &&
+    typeof window !== 'undefined' &&
+    typeof document !== 'undefined'
+  );
+}
+
 export interface LanRemoteSessionState {
   connected: boolean;
   reconnecting?: boolean;
@@ -823,17 +831,19 @@ class StreamDeckService {
     if (!pin && !token) {
       throw new Error('Masukkan 6-digit PIN atau Token Pairing dari layar Host Android.');
     }
+    if (!expectedFingerprint) {
+      throw new Error(
+        'Fingerprint Host LAN wajib dikonfirmasi (pindai/tempel URL QR Host atau masukkan Fingerprint Host dari layar Host).',
+      );
+    }
 
     this.disconnectRemote();
     const useNativeSocket = isNativeAndroidLanHostSupported();
 
-    if (!useNativeSocket && typeof window !== 'undefined' && window.location?.protocol === 'https:') {
-      const isLocalLoopback = cleanHost === 'localhost' || cleanHost === '127.0.0.1';
-      if (!isLocalLoopback) {
-        throw new Error(
-          `Browser membuka aplikasi melalui HTTPS sehingga memblokir permintaan langsung ke http://${cleanHost}:${port}. Buka http://${cleanHost}:${port} langsung di browser perangkat kedua atau gunakan APK Android sebagai Remote.`,
-        );
-      }
+    if (isBrowserLanRemoteRestricted()) {
+      throw new Error(
+        'Pairing Remote LAN lintas perangkat dari browser dinonaktifkan karena kode halaman melalui HTTP lokal tanpa TLS tidak dapat diverifikasi. Gunakan APK SYNTXRR Android Remote dan cocokkan Fingerprint Host.',
+      );
     }
 
     const deviceId = `remote_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -870,7 +880,7 @@ class StreamDeckService {
         if (computedFp !== status.hostFingerprint) {
           throw new Error('Fingerprint kunci publik Host LAN tidak valid.');
         }
-        if (expectedFingerprint && computedFp !== expectedFingerprint) {
+        if (computedFp !== expectedFingerprint) {
           throw new Error(
             'Fingerprint Host LAN tidak cocok dengan target QR/Pairing. Koneksi dibatalkan untuk mencegah penyadapan.',
           );
@@ -934,7 +944,7 @@ class StreamDeckService {
             ...decrypted,
             httpStatus: httpRes.status,
             hostFingerprint: computedFp,
-            fingerprintVerified: Boolean(expectedFingerprint),
+            fingerprintVerified: true,
             securityProtocol: decrypted.securityProtocol || LAN_E2EE_PROTOCOL,
           };
         }
@@ -947,6 +957,11 @@ class StreamDeckService {
       this.httpSid = '';
       this.httpKeys = null;
       throw new Error(resp?.error || `Pairing LAN ditolak Host (HTTP ${resp?.httpStatus || 401}).`);
+    }
+    if (resp.fingerprintVerified !== true) {
+      this.httpSid = '';
+      this.httpKeys = null;
+      throw new Error('Verifikasi Fingerprint Host LAN belum terpenuhi.');
     }
 
     this.currentRole = 'remote';
@@ -966,7 +981,7 @@ class StreamDeckService {
       sessionToken: String(resp.sessionToken),
       deviceId: String(resp.deviceId || deviceId),
       hostFingerprint: resp.hostFingerprint ? String(resp.hostFingerprint) : undefined,
-      fingerprintVerified: Boolean(resp.fingerprintVerified ?? expectedFingerprint),
+      fingerprintVerified: true,
       securityProtocol:
         resp.securityProtocol === LAN_E2EE_PROTOCOL ? LAN_E2EE_PROTOCOL : LAN_E2EE_PROTOCOL,
       sessionExpiresAt:

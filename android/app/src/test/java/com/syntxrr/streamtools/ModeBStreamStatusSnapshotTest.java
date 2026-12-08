@@ -173,5 +173,23 @@ public class ModeBStreamStatusSnapshotTest {
         assertFalse(internalLive.micMuted);
         assertEquals(0, internalLive.micGain);
         assertFalse(internalLive.micControlSupported);
+
+        ModeBStreamStatusSnapshot mixLive = holder.publish(
+                "live",
+                "LIVE Mix",
+                true,
+                3500,
+                null,
+                "mix",
+                "mix",
+                false,
+                "",
+                true,
+                145,
+                false
+        );
+        assertTrue(mixLive.micMuted);
+        assertEquals(145, mixLive.micGain);
+        assertTrue(mixLive.micControlSupported);
     }
 }

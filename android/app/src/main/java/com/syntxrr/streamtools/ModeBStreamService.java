@@ -330,12 +330,19 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
             return new SetMicConfigResult(true, true, route, muted, clampedGain, true,
                     muted ? "Mikrofon siaran Mode B di-mute." : "Gain mikrofon siaran Mode B diatur ke " + clampedGain + "%.");
         }
-        if ("internal".equals(route)) {
-            return new SetMicConfigResult(false, true, route, false, clampedGain, false,
-                    "Siaran Mode B memakai audio internal; kontrol mikrofon tidak berlaku.");
+        if (activeSource instanceof ModeBSafeMixAudioSource) {
+            ((ModeBSafeMixAudioSource) activeSource).setMicConfig(muted, clampedGain);
+            ModeBStreamStatusSnapshot snap = SNAPSHOT_HOLDER.get();
+            if (snap != null && !service.stopRequested.get()) {
+                publish(snap.status, snap.message, snap.streaming, snap.bitrateKbps);
+            }
+            return new SetMicConfigResult(true, true, route, muted, clampedGain, true,
+                    muted
+                            ? "Mikrofon pada rute Campuran di-mute (audio internal tetap aktif)."
+                            : "Gain mikrofon pada rute Campuran diatur ke " + clampedGain + "% (audio internal tetap aktif).");
         }
         return new SetMicConfigResult(false, true, route, false, clampedGain, false,
-                "Rute Campuran (mix) menggabungkan mic dan audio internal di mixer Android; mute/gain mic independen hanya tersedia pada rute Mikrofon.");
+                "Siaran Mode B memakai audio internal; kontrol mikrofon tidak berlaku.");
     }
 
     private static void publish(String status, String message, boolean streaming, long bitrateKbps) {
@@ -347,7 +354,8 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         boolean curMicMuted = service != null && service.micMuted;
         int curMicGain = service != null ? service.micGainPercent : 100;
         boolean curMicControlSupported = service != null
-                && service.activeAudioSourceInstance instanceof ModeBSafeMicrophoneSource;
+                && (service.activeAudioSourceInstance instanceof ModeBSafeMicrophoneSource
+                        || service.activeAudioSourceInstance instanceof ModeBSafeMixAudioSource);
         if (service != null) {
             StudioOverlayView activeOverlay = service.studioOverlayView;
             if (activeOverlay != null) {
@@ -798,6 +806,8 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
 
         if (selectedAudioSource instanceof ModeBSafeMicrophoneSource) {
             ((ModeBSafeMicrophoneSource) selectedAudioSource).setMicConfig(micMuted, micGainPercent);
+        } else if (selectedAudioSource instanceof ModeBSafeMixAudioSource) {
+            ((ModeBSafeMixAudioSource) selectedAudioSource).setMicConfig(micMuted, micGainPercent);
         }
         activeAudioSourceInstance = selectedAudioSource;
 
@@ -1077,11 +1087,15 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
                     audioSilencedForReshare = false;
                 } else if (ModeBAudioResharePolicy.allowsMicrophoneFallback(activeAudioRoute)) {
                     try {
-                        replaceAudioSourceSafely(current, new ModeBSafeMixAudioSource(newProjection, screensaverAudioQueue));
+                        ModeBSafeMixAudioSource restoredMix = new ModeBSafeMixAudioSource(newProjection, screensaverAudioQueue);
+                        restoredMix.setMicConfig(micMuted, micGainPercent);
+                        replaceAudioSourceSafely(current, restoredMix);
                         audioSilencedForReshare = false;
                     } catch (RuntimeException mixFailure) {
                         if (!ModeBAudioSourceSwap.isRecoverySafe(mixFailure)) throw mixFailure;
-                        replaceAudioSourceSafely(current, new ModeBSafeMicrophoneSource(screensaverAudioQueue));
+                        ModeBSafeMicrophoneSource fallbackMic = new ModeBSafeMicrophoneSource(screensaverAudioQueue);
+                        fallbackMic.setMicConfig(micMuted, micGainPercent);
+                        replaceAudioSourceSafely(current, fallbackMic);
                         activeAudioRoute = "microphone";
                         audioFallbackActive = true;
                         audioFallbackReason = "Audio capture sistem tidak tersedia pada izin baru; melanjutkan dengan mikrofon sesuai fallback Mode Campuran.";

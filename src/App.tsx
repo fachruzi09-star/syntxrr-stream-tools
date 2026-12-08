@@ -3986,17 +3986,22 @@ export default function App() {
       }
       if (isModeBOperatingMode(settings.operatingMode) && isModeBSessionActive(modeBStatus)) {
         const activeRoute = modeBStatus.activeAudioRoute ?? settings.modeBAudioSource ?? 'mix';
-        if (activeRoute === 'microphone') {
+        if (activeRoute === 'microphone' || activeRoute === 'mix') {
           const effectiveMicMuted = modeBStatus.micMuted ?? deckMicMuted;
           const effectiveMicGain = modeBStatus.micGain ?? settings.micGain ?? 100;
+          const isMix = activeRoute === 'mix';
           return buildMixerModel({
             available: true,
             metering: true,
             muted: effectiveMicMuted,
             level: effectiveMicMuted ? 0 : Math.min(100, Math.round(effectiveMicGain / 2)),
             reason: effectiveMicMuted
-              ? 'Mikrofon encoder RTMP Mode B sedang di-mute.'
-              : `Mikrofon aktif pada encoder RTMP Mode B (gain ${effectiveMicGain}%).`,
+              ? isMix
+                ? 'Mikrofon di-mute pada rute Campuran; audio internal perangkat tetap aktif.'
+                : 'Mikrofon encoder RTMP Mode B sedang di-mute.'
+              : isMix
+                ? `Rute Campuran aktif: audio internal tetap penuh, mic gain ${effectiveMicGain}%.`
+                : `Mikrofon aktif pada encoder RTMP Mode B (gain ${effectiveMicGain}%).`,
             musicVolume: Math.round(musicVolumeUnit * 100),
             sfxVolume: Math.round(soundboardVolumeUnit * 100),
             ttsVolume: Math.round(ttsVolumeUnit * 100),
@@ -4007,10 +4012,7 @@ export default function App() {
           metering: false,
           muted: false,
           level: 0,
-          reason:
-            activeRoute === 'internal'
-              ? 'Siaran Mode B merekam audio internal perangkat (mikrofon nonaktif).'
-              : 'Rute Campuran (mix) menggabungkan audio internal & mikrofon di mixer Android; mute mic independen hanya tersedia pada rute Mikrofon.',
+          reason: 'Siaran Mode B merekam audio internal perangkat (mikrofon nonaktif).',
           musicVolume: Math.round(musicVolumeUnit * 100),
           sfxVolume: Math.round(soundboardVolumeUnit * 100),
           ttsVolume: Math.round(ttsVolumeUnit * 100),

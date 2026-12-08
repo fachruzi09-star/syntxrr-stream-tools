@@ -428,7 +428,7 @@ export function normalizeModeBStreamSnapshot(snapshot: ModeBStreamSnapshot): Mod
     typeof snapshot.micControlSupported === 'boolean'
   ) {
     normalized.micControlSupported = snapshot.micControlSupported;
-  } else if (normalized.activeAudioRoute === 'microphone') {
+  } else if (normalized.activeAudioRoute === 'microphone' || normalized.activeAudioRoute === 'mix') {
     normalized.micControlSupported = true;
   } else {
     delete normalized.micControlSupported;

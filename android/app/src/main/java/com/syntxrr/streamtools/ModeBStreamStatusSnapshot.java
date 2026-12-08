@@ -59,7 +59,9 @@ final class ModeBStreamStatusSnapshot {
         this.audioFallbackReason = audioFallbackReason == null ? "" : audioFallbackReason.trim();
         this.micMuted = micMuted;
         this.micGain = Math.max(0, Math.min(200, micGain));
-        this.micControlSupported = micControlSupported || "microphone".equals(this.activeAudioRoute);
+        this.micControlSupported = micControlSupported
+                || "microphone".equals(this.activeAudioRoute)
+                || "mix".equals(this.activeAudioRoute);
     }
 
     private static String normalizeAudioRoute(String raw, String fallback) {
@@ -159,7 +161,7 @@ final class ModeBStreamStatusSnapshot {
                                           boolean audioFallbackActive, String audioFallbackReason) {
             return publish(status, message, streaming, bitrateKbps, diagnostics,
                     requestedAudioSource, activeAudioRoute, audioFallbackActive, audioFallbackReason,
-                    false, 100, "microphone".equals(activeAudioRoute));
+                    false, 100, "microphone".equals(activeAudioRoute) || "mix".equals(activeAudioRoute));
         }
 
         ModeBStreamStatusSnapshot publish(String status, String message, boolean streaming, long bitrateKbps,

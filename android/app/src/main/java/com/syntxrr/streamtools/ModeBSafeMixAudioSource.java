@@ -28,21 +28,29 @@ final class ModeBSafeMixAudioSource extends AudioSource implements GetMicrophone
     private final MediaProjection projection;
     private final MediaProjection.Callback projectionCallback = new MediaProjection.Callback() { };
     private final ModeBMixAudioCaptureLifecycle lifecycle = new ModeBMixAudioCaptureLifecycle();
-    private final ModeBSafeMicrophoneManager microphone = new ModeBSafeMicrophoneManager(this);
+    private final ModeBSafeMicrophoneManager microphone;
     private final ModeBScreensaverAudioPcmQueue screensaverAudioQueue;
 
     private volatile GetMicrophoneData output;
+    private volatile boolean micMuted = false;
+    private volatile float micGainFactor = 1.0f;
     private HandlerThread projectionCallbackThread;
     private boolean projectionCallbackRegistered;
     private boolean microphoneCreationAttempted;
 
     ModeBSafeMixAudioSource(MediaProjection projection) {
-        this(projection, null);
+        this(projection, null, null);
     }
 
     ModeBSafeMixAudioSource(MediaProjection projection, ModeBScreensaverAudioPcmQueue screensaverAudioQueue) {
+        this(projection, null, screensaverAudioQueue);
+    }
+
+    ModeBSafeMixAudioSource(MediaProjection projection, ModeBSafeMicrophoneManager microphone,
+            ModeBScreensaverAudioPcmQueue screensaverAudioQueue) {
         if (projection == null) throw new IllegalArgumentException("MediaProjection untuk audio campuran tidak tersedia.");
         this.projection = projection;
+        this.microphone = microphone == null ? new ModeBSafeMicrophoneManager(this) : microphone;
         this.screensaverAudioQueue = screensaverAudioQueue;
     }
 
@@ -101,6 +109,7 @@ final class ModeBSafeMixAudioSource extends AudioSource implements GetMicrophone
             throw new IllegalStateException("Failed to create microphone audio source");
         }
         try {
+            microphone.setMixMicConfig(micMuted, getMicGainPercent());
             microphone.start();
         } catch (RuntimeException startFailure) {
             if (ModeBMixAudioFailurePolicy.isPlaybackCaptureStartFailure(
@@ -170,6 +179,21 @@ final class ModeBSafeMixAudioSource extends AudioSource implements GetMicrophone
     @Override
     public void release() {
         stop();
+    }
+
+    void setMicConfig(boolean muted, int gainPercent) {
+        this.micMuted = muted;
+        int clampedPercent = Math.max(0, Math.min(200, gainPercent));
+        this.micGainFactor = clampedPercent / 100.0f;
+        microphone.setMixMicConfig(muted, clampedPercent);
+    }
+
+    boolean isMicMuted() {
+        return micMuted;
+    }
+
+    int getMicGainPercent() {
+        return Math.round(micGainFactor * 100.0f);
     }
 
     @Override

@@ -305,6 +305,10 @@ public final class StreamDeckLanServer {
         if (credential.trim().isEmpty()) {
             throw new IllegalArgumentException("PIN atau Token Pairing wajib diisi.");
         }
+        String cleanExpectedFp = expectedFingerprint != null ? expectedFingerprint.trim() : "";
+        if (cleanExpectedFp.isEmpty()) {
+            throw new SecurityException("Fingerprint Host LAN wajib dikonfirmasi (pindai QR Host atau masukkan Fingerprint Host sebelum pairing).");
+        }
         HttpClientResponse statusResp = sendRawLanHttpRequest(
                 hostIp, port, "GET", "/api/deck/status", null, null
         );
@@ -328,13 +332,11 @@ public final class StreamDeckLanServer {
         )) {
             throw new SecurityException("Fingerprint kunci publik Host LAN tidak valid.");
         }
-        if (expectedFingerprint != null && !expectedFingerprint.trim().isEmpty()) {
-            if (!MessageDigest.isEqual(
-                    computedFp.getBytes(StandardCharsets.UTF_8),
-                    expectedFingerprint.trim().getBytes(StandardCharsets.UTF_8)
-            )) {
-                throw new SecurityException("Fingerprint Host LAN tidak cocok dengan QR/Pairing target (potensi MitM).");
-            }
+        if (!MessageDigest.isEqual(
+                computedFp.getBytes(StandardCharsets.UTF_8),
+                cleanExpectedFp.getBytes(StandardCharsets.UTF_8)
+        )) {
+            throw new SecurityException("Fingerprint Host LAN tidak cocok dengan QR/Pairing target (potensi MitM).");
         }
 
         PublicKey hostPubKey = StreamDeckLanCrypto.decodeP256PublicKey(hostPub65);
@@ -403,7 +405,7 @@ public final class StreamDeckLanServer {
         decrypted.put("httpStatus", pairResp.statusCode);
         decrypted.put("hostFingerprint", computedFp);
         decrypted.put("securityProtocol", StreamDeckLanCrypto.PROTOCOL_VERSION);
-        decrypted.put("fingerprintVerified", expectedFingerprint != null && !expectedFingerprint.trim().isEmpty());
+        decrypted.put("fingerprintVerified", true);
         return new PairingOutcome(pairResp.statusCode, true, clientSession, decrypted);
     }
 
@@ -842,17 +844,25 @@ public final class StreamDeckLanServer {
                 return;
             }
 
-            String originHeader = req.headers.get("origin");
-            String allowedCorsOrigin = isSafeLanOrigin(originHeader) ? originHeader : null;
+            boolean browserOriginRequest = isBrowserOriginRequest(req);
 
             if ("OPTIONS".equalsIgnoreCase(req.method)) {
-                writeOptionsResponse(out, allowedCorsOrigin);
+                writeResponse(out, 403, "application/json; charset=utf-8",
+                        errorJson("Pairing browser HTTP dinonaktifkan demi keamanan. Gunakan APK SYNTXRR Android Remote dengan verifikasi Fingerprint Host."),
+                        null);
                 return;
             }
 
             String cleanPath = stripQuery(req.path);
             if ("GET".equalsIgnoreCase(req.method) && ("/".equals(cleanPath) || "/index.html".equals(cleanPath))) {
-                writeResponse(out, 200, "text/html; charset=utf-8", buildRemoteWebHtml(), null);
+                writeResponse(out, 403, "text/html; charset=utf-8", buildRemoteWebHtml(), null);
+                return;
+            }
+
+            if (browserOriginRequest) {
+                writeResponse(out, 403, "application/json; charset=utf-8",
+                        errorJson("Pairing LAN dari browser melalui HTTP tidak diizinkan karena kode halaman tidak dapat diautentikasi tanpa TLS. Gunakan APK SYNTXRR Android Remote dan verifikasi Fingerprint Host."),
+                        null);
                 return;
             }
 
@@ -863,30 +873,31 @@ public final class StreamDeckLanServer {
                 status.put("hostDeviceName", hostDeviceName);
                 status.put("sessionId", sessionId);
                 status.put("requiresAuth", true);
+                status.put("browserPairingSupported", false);
                 status.put("port", boundPort);
                 status.put("hostPublicKey", hostPublicKeyB64);
                 status.put("hostFingerprint", hostFingerprint);
                 status.put("challengeNonce", challengeNonce);
                 writeResponse(out, 200, "application/json; charset=utf-8",
-                        status.toString(), allowedCorsOrigin);
+                        status.toString(), null);
                 return;
             }
 
             if ("POST".equalsIgnoreCase(req.method) && "/api/deck/pair".equals(cleanPath)) {
-                handlePairRequest(req, clientIp, out, allowedCorsOrigin);
+                handlePairRequest(req, clientIp, out, null);
                 return;
             }
 
             if ("GET".equalsIgnoreCase(req.method) && "/api/deck/telemetry".equals(cleanPath)) {
                 writeResponse(out, 426, "application/json; charset=utf-8",
                         errorJson("Permintaan cleartext ditolak. Gunakan POST terenkripsi SYNTXRR-LAN-E2EE-v1."),
-                        allowedCorsOrigin);
+                        null);
                 return;
             }
 
             if (!"POST".equalsIgnoreCase(req.method)) {
                 writeResponse(out, 404, "application/json; charset=utf-8",
-                        errorJson("Endpoint tidak ditemukan."), allowedCorsOrigin);
+                        errorJson("Endpoint tidak ditemukan."), null);
                 return;
             }
 
@@ -894,11 +905,11 @@ public final class StreamDeckLanServer {
                     && !"/api/deck/command".equals(cleanPath)
                     && !"/api/deck/disconnect".equals(cleanPath)) {
                 writeResponse(out, 404, "application/json; charset=utf-8",
-                        errorJson("Endpoint tidak ditemukan."), allowedCorsOrigin);
+                        errorJson("Endpoint tidak ditemukan."), null);
                 return;
             }
 
-            handleEncryptedSessionEndpoint(cleanPath, req, out, allowedCorsOrigin);
+            handleEncryptedSessionEndpoint(cleanPath, req, out, null);
         } catch (Exception e) {
             try {
                 writeResponse(socket.getOutputStream(), 500, "application/json; charset=utf-8",
@@ -1331,20 +1342,11 @@ public final class StreamDeckLanServer {
         }
     }
 
-    private static boolean isSafeLanOrigin(@Nullable String origin) {
-        if (origin == null || origin.trim().isEmpty()) return false;
-        String lower = origin.trim().toLowerCase(Locale.US);
-        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false;
-        try {
-            String hostPart = lower.replaceFirst("^https?://", "");
-            int slashIdx = hostPart.indexOf('/');
-            if (slashIdx >= 0) hostPart = hostPart.substring(0, slashIdx);
-            int colonIdx = hostPart.indexOf(':');
-            if (colonIdx >= 0) hostPart = hostPart.substring(0, colonIdx);
-            return isAllowedLanAddress(hostPart);
-        } catch (Exception e) {
-            return false;
-        }
+    private static boolean isBrowserOriginRequest(@NonNull ParsedHttpRequest req) {
+        return req.headers.containsKey("origin")
+                || req.headers.containsKey("sec-fetch-site")
+                || req.headers.containsKey("sec-fetch-mode")
+                || req.headers.containsKey("sec-fetch-dest");
     }
 
     /**
@@ -1581,28 +1583,12 @@ public final class StreamDeckLanServer {
         return out.toByteArray();
     }
 
-    private static void writeOptionsResponse(
-            @NonNull OutputStream out,
-            @Nullable String allowedOrigin
-    ) throws IOException {
-        StringBuilder sb = new StringBuilder();
-        sb.append("HTTP/1.1 204 No Content\r\n");
-        if (allowedOrigin != null) {
-            sb.append("Access-Control-Allow-Origin: ").append(allowedOrigin).append("\r\n");
-            sb.append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
-            sb.append("Access-Control-Allow-Headers: Content-Type\r\n");
-        }
-        sb.append("Connection: close\r\n\r\n");
-        out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
-        out.flush();
-    }
-
     private static void writeResponse(
             @NonNull OutputStream out,
             int statusCode,
             @NonNull String contentType,
             @NonNull String body,
-            @Nullable String allowedOrigin
+            @Nullable String ignoredCorsOrigin
     ) throws IOException {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         String reason = statusCode == 200 ? "OK"
@@ -1621,10 +1607,6 @@ public final class StreamDeckLanServer {
         sb.append("Content-Type: ").append(contentType).append("\r\n");
         sb.append("Content-Length: ").append(bytes.length).append("\r\n");
         sb.append("Cache-Control: no-store\r\n");
-        if (allowedOrigin != null) {
-            sb.append("Access-Control-Allow-Origin: ").append(allowedOrigin).append("\r\n");
-            sb.append("Access-Control-Allow-Headers: Content-Type\r\n");
-        }
         sb.append("Connection: close\r\n\r\n");
 
         out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
@@ -1671,133 +1653,41 @@ public final class StreamDeckLanServer {
     }
 
     /**
-     * Browser remote UI implementing the exact same SYNTXRR-LAN-E2EE-v1 protocol
-     * (P-256 ECDH + HKDF-SHA256 + AES-256-CTR + HMAC-SHA256) in pure offline JS
-     * without requiring window.crypto.subtle on HTTP LAN origins, while honestly displaying
-     * HTTP bootstrap vs encrypted API status.
+     * Plain HTTP browser delivery cannot guarantee client-code integrity before E2EE starts,
+     * because LAN HTTP responses have no TLS certificate/signature verification in standard browsers.
+     * Interactive browser pairing is disabled; direct remote users to SYNTXRR Android APK pairing.
      */
     @NonNull
     private String buildRemoteWebHtml() {
+        String safeHostName = sanitizeHtml(hostDeviceName);
+        String safeFingerprint = sanitizeHtml(hostFingerprint);
         return "<!doctype html><html lang='id'><head><meta charset='UTF-8'/>" +
                 "<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1'/>" +
                 "<title>SYNTXRR Remote Stream Deck</title><style>" +
-                "*{box-sizing:border-box}body{margin:0;background:#0a0e16;color:#f3f4f6;font-family:system-ui,-apple-system,sans-serif;padding:14px}" +
-                ".wrap{max-width:640px;margin:0 auto;display:flex;flex-direction:column;gap:12px}" +
-                ".card{background:#121824;border:1px solid #263147;border-radius:14px;padding:14px}" +
-                "h1{margin:0 0 4px;font-size:17px}.sub{font-size:12px;color:#94a3b8;line-height:1.4}" +
-                ".row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between}" +
-                "input{width:100%;min-height:44px;border-radius:10px;border:1px solid #334155;background:#0b111d;color:#f8fafc;padding:0 12px;font-size:14px;margin-top:8px}" +
-                "button{min-height:44px;border-radius:12px;border:1px solid #334155;background:#1e293b;color:#f8fafc;font-weight:700;font-size:13px;padding:10px 14px;cursor:pointer}" +
-                "button.primary{background:#f2c230;color:#111827;border-color:#f2c230}" +
-                "button.danger{background:#7f1d1d;color:#fecaca;border-color:#b91c1c}" +
-                ".grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}" +
-                ".key{min-height:84px;text-align:left;display:flex;flex-direction:column;justify-content:space-between;background:#1a2233}" +
-                ".tabs{display:flex;gap:6px;overflow-x:auto}.tab{min-height:38px;padding:6px 12px;white-space:nowrap}" +
-                ".tab.active{background:#f2c230;color:#111827;border-color:#f2c230}" +
-                ".pill{font-size:11px;padding:4px 8px;border-radius:8px;background:#0f172a;border:1px solid #263147;font-family:monospace}" +
-                ".warn{background:#2d1f07;border:1px solid #854d0e;color:#fde68a;font-size:11px;padding:8px 10px;border-radius:10px;margin-top:8px}" +
-                ".err{color:#fca5a5;font-size:12px;margin-top:8px}" +
+                "*{box-sizing:border-box}body{margin:0;background:#0a0e16;color:#f3f4f6;font-family:system-ui,-apple-system,sans-serif;padding:18px}" +
+                ".wrap{max-width:560px;margin:0 auto;display:flex;flex-direction:column;gap:12px}" +
+                ".card{background:#121824;border:1px solid #263147;border-radius:14px;padding:16px}" +
+                "h1{margin:0 0 6px;font-size:17px}.sub{font-size:13px;color:#cbd5e1;line-height:1.5}" +
+                ".warn{background:#2d1f07;border:1px solid #a16207;color:#fde68a;font-size:12px;padding:10px 12px;border-radius:10px;line-height:1.5}" +
+                ".fp{margin-top:8px;padding:10px;border-radius:10px;background:#0b111d;border:1px solid #334155;font-family:monospace;font-size:12px;word-break:break-all;color:#f8fafc}" +
                 "</style></head><body><div class='wrap'>" +
-                "<div class='card'><div class='row'><div><h1>SYNTXRR Remote Deck</h1>" +
-                "<div class='sub' id='hostLabel'>Host LAN · Memuat handshake...</div></div>" +
-                "<span class='pill' id='connBadge'>BELUM PAIRING</span></div>" +
-                "<div class='warn' id='secNotice'>Payload API dienkripsi E2EE (P-256 + AES-256-CTR + HMAC), namun halaman bootstrap ini dibuka via HTTP LAN. Cocokkan Fingerprint Host atau gunakan APK Remote untuk pin kunci penuh.</div></div>" +
-                "<div class='card' id='authCard'><div class='sub'>Masukkan 6-digit PIN atau Token Pairing dari layar Host Android (tidak dikirim dalam teks polos).</div>" +
-                "<div class='sub' id='fpLabel' style='margin-top:6px;font-family:monospace'>Fingerprint: memeriksa...</div>" +
-                "<input id='pinInput' placeholder='PIN 6-digit atau tok_...' autocomplete='off'/>" +
-                "<input id='nameInput' placeholder='Nama perangkat (mis. HP Remote)' value='Browser Remote'/>" +
-                "<div style='margin-top:10px' class='row'><button class='primary' id='pairBtn'>Hubungkan LAN Terenkripsi</button></div>" +
-                "<div class='err' id='authErr'></div></div>" +
-                "<div id='deckArea' style='display:none' class='wrap'>" +
-                "<div class='card row'><div class='sub' id='telemText'>Standby</div>" +
-                "<button class='danger' id='discBtn'>Putus</button></div>" +
-                "<div class='tabs' id='tabs'></div>" +
-                "<div class='grid' id='keys'></div>" +
-                "<div class='card sub' id='ackLog'>Siap mengirim perintah terenkripsi ke Host.</div>" +
-                "</div></div><script>" +
-                "var te=new TextEncoder(),td=new TextDecoder();" +
-                "function el(id){return document.getElementById(id)}" +
-                "function b64e(b){var s='';for(var i=0;i<b.length;i++)s+=String.fromCharCode(b[i]);return btoa(s).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'')}" +
-                "function b64d(s){s=s.replace(/-/g,'+').replace(/_/g,'/');while(s.length%4)s+='=';var b=atob(s),u=new Uint8Array(b.length);for(var i=0;i<b.length;i++)u[i]=b.charCodeAt(i);return u}" +
-                "function cat(){var n=0;for(var i=0;i<arguments.length;i++)n+=arguments[i].length;var u=new Uint8Array(n),o=0;for(var i=0;i<arguments.length;i++){u.set(arguments[i],o);o+=arguments[i].length}return u}" +
-                "function cteq(a,b){if(a.length!==b.length)return false;var d=0;for(var i=0;i<a.length;i++)d|=a[i]^b[i];return d===0}" +
-                "var SK=new Uint32Array([0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2]);" +
-                "function sha256(d){var bl=d.length*8,pl=Math.ceil((d.length+9)/64)*64,b=new Uint8Array(pl);b.set(d);b[d.length]=0x80;var v=new DataView(b.buffer);v.setUint32(pl-8,Math.floor(bl/0x100000000),false);v.setUint32(pl-4,bl>>>0,false);" +
-                "var h0=0x6a09e667,h1=0xbb67ae85,h2=0x3c6ef372,h3=0xa54ff53a,h4=0x510e527f,h5=0x9b05688c,h6=0x1f83d9ab,h7=0x5be0cd19,w=new Uint32Array(64);" +
-                "for(var o=0;o<pl;o+=64){for(var i=0;i<16;i++)w[i]=v.getUint32(o+i*4,false);" +
-                "for(var i=16;i<64;i++){var s0=((w[i-15]>>>7)|(w[i-15]<<25))^((w[i-15]>>>18)|(w[i-15]<<14))^(w[i-15]>>>3);var s1=((w[i-2]>>>17)|(w[i-2]<<15))^((w[i-2]>>>19)|(w[i-2]<<13))^(w[i-2]>>>10);w[i]=(w[i-16]+s0+w[i-7]+s1)>>>0}" +
-                "var a=h0,x=h1,c=h2,q=h3,e=h4,f=h5,g=h6,h=h7;for(var i=0;i<64;i++){var S1=((e>>>6)|(e<<26))^((e>>>11)|(e<<21))^((e>>>25)|(e<<7));var ch=(e&f)^(~e&g);var t1=(h+S1+ch+SK[i]+w[i])>>>0;var S0=((a>>>2)|(a<<30))^((a>>>13)|(a<<19))^((a>>>22)|(a<<10));var mj=(a&x)^(a&c)^(x&c);var t2=(S0+mj)>>>0;h=g;g=f;f=e;e=(q+t1)>>>0;q=c;c=x;x=a;a=(t1+t2)>>>0}" +
-                "h0=(h0+a)>>>0;h1=(h1+x)>>>0;h2=(h2+c)>>>0;h3=(h3+q)>>>0;h4=(h4+e)>>>0;h5=(h5+f)>>>0;h6=(h6+g)>>>0;h7=(h7+h)>>>0}" +
-                "var u=new Uint8Array(32),uv=new DataView(u.buffer);uv.setUint32(0,h0,false);uv.setUint32(4,h1,false);uv.setUint32(8,h2,false);uv.setUint32(12,h3,false);uv.setUint32(16,h4,false);uv.setUint32(20,h5,false);uv.setUint32(24,h6,false);uv.setUint32(28,h7,false);return u}" +
-                "function hmac(k,d){var bk=new Uint8Array(64);if(k.length>64)bk.set(sha256(k));else bk.set(k);var ip=new Uint8Array(64+d.length),op=new Uint8Array(96);for(var i=0;i<64;i++){ip[i]=bk[i]^0x36;op[i]=bk[i]^0x5c}ip.set(d,64);op.set(sha256(ip),64);return sha256(op)}" +
-                "function hkdf(s,ikm,info,l){var prk=hmac(s.length?s:new Uint8Array(32),ikm),bl=[],pv=new Uint8Array(0),t=0,c=1;while(t<l){pv=hmac(prk,cat(pv,info,new Uint8Array([c++])));bl.push(pv);t+=pv.length}return cat.apply(null,bl).slice(0,l)}" +
-                "var AS=new Uint8Array([0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16]);" +
-                "var AR=new Uint8Array([1,2,4,8,16,32,64,128,27,54]);function xt(x){return((x<<1)^(x&128?27:0))&255}" +
-                "function ak(k){var r=new Uint8Array(240);r.set(k);var g=32,i=0;while(g<240){var t0=r[g-4],t1=r[g-3],t2=r[g-2],t3=r[g-1];if(g%32===0){var n0=AS[t1]^AR[i++];t1=AS[t2];t2=AS[t3];t3=AS[t0];t0=n0}else if(g%32===16){t0=AS[t0];t1=AS[t1];t2=AS[t2];t3=AS[t3]}r[g]=r[g-32]^t0;r[g+1]=r[g-31]^t1;r[g+2]=r[g-30]^t2;r[g+3]=r[g-29]^t3;g+=4}return r}" +
-                "function ab(rk,blk){var s=new Uint8Array(blk);for(var i=0;i<16;i++)s[i]^=rk[i];for(var rd=1;rd<=14;rd++){for(var i=0;i<16;i++)s[i]=AS[s[i]];var t=s[1];s[1]=s[5];s[5]=s[9];s[9]=s[13];s[13]=t;t=s[2];s[2]=s[10];s[10]=t;t=s[6];s[6]=s[14];s[14]=t;t=s[15];s[15]=s[11];s[11]=s[7];s[7]=s[3];s[3]=t;if(rd<14){for(var c=0;c<4;c++){var x=c*4,a0=s[x],a1=s[x+1],a2=s[x+2],a3=s[x+3],sm=a0^a1^a2^a3;s[x]^=sm^xt(a0^a1);s[x+1]^=sm^xt(a1^a2);s[x+2]^=sm^xt(a2^a3);s[x+3]^=sm^xt(a3^a0)}}var o=rd*16;for(var i=0;i<16;i++)s[i]^=rk[o+i]}return s}" +
-                "function ctr(k,iv,inp){var rk=ak(k),cn=new Uint8Array(iv),out=new Uint8Array(inp.length);for(var o=0;o<inp.length;o+=16){var ks=ab(rk,cn),ln=Math.min(16,inp.length-o);for(var i=0;i<ln;i++)out[o+i]=inp[o+i]^ks[i];for(var j=15;j>=0;j--){cn[j]=(cn[j]+1)&255;if(cn[j]!==0)break}}return out}" +
-                "var PP=0xffffffff00000001000000000000000000000000ffffffffffffffffffffffffn,PA=PP-3n,PB=0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604bn,PN=0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n,GX=0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296n,GY=0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5n;" +
-                "function mp(a){var r=a%PP;return r>=0n?r:r+PP}" +
-                "function inv(a){var t=0n,nt=1n,r=PP,nr=mp(a);while(nr!==0n){var q=r/nr,tt=nt;nt=t-q*nt;t=tt;var tr=nr;nr=r-q*nr;r=tr}return t<0n?t+PP:t}" +
-                "function b2n(u){var h='0x';for(var i=0;i<u.length;i++)h+=u[i].toString(16).padStart(2,'0');return BigInt(h)}" +
-                "function n2b(n){var h=n.toString(16).padStart(64,'0'),u=new Uint8Array(32);for(var i=0;i<32;i++)u[i]=parseInt(h.slice(i*2,i*2+2),16);return u}" +
-                "function ecdbl(p){if(p.inf||p.y===0n)return{x:0n,y:0n,inf:true};var s=mp((3n*p.x*p.x+PA)*inv(2n*p.y)),rx=mp(s*s-2n*p.x),ry=mp(s*(p.x-rx)-p.y);return{x:rx,y:ry}}" +
-                "function ecadd(p,q){if(p.inf)return q;if(q.inf)return p;if(p.x===q.x){return p.y===q.y?ecdbl(p):{x:0n,y:0n,inf:true}}var s=mp((q.y-p.y)*inv(q.x-p.x)),rx=mp(s*s-p.x-q.x),ry=mp(s*(p.x-rx)-p.y);return{x:rx,y:ry}}" +
-                "function ecmul(k,p){var r0={x:0n,y:0n,inf:true},r1=p;for(var i=255;i>=0;i--){if(((k>>BigInt(i))&1n)===0n){r1=ecadd(r0,r1);r0=ecdbl(r0)}else{r0=ecadd(r0,r1);r1=ecdbl(r1)}}return r0}" +
-                "function genKp(){var d=0n,pv;while(d<=0n||d>=PN){pv=new Uint8Array(32);crypto.getRandomValues(pv);d=b2n(pv)}var pt=ecmul(d,{x:GX,y:GY}),pb=new Uint8Array(65);pb[0]=4;pb.set(n2b(pt.x),1);pb.set(n2b(pt.y),33);return{priv:pv,pub:pb}}" +
-                "function ecdh(priv,peer65){if(peer65.length!==65||peer65[0]!==4)throw new Error('Kunci host tidak valid');var px=b2n(peer65.slice(1,33)),py=b2n(peer65.slice(33,65));if(mp(py*py)!==mp(px*px*px+PA*px+PB))throw new Error('Titik ECDH tidak valid');return n2b(ecmul(b2n(priv),{x:px,y:py}).x)}" +
-                "function macAead(mk,iv,aad,ct){var ab=te.encode(aad),al=new Uint8Array([(ab.length>>>24)&255,(ab.length>>>16)&255,(ab.length>>>8)&255,ab.length&255]);return hmac(mk,cat(te.encode('CTR-HMAC-V1|'),iv,al,ab,ct))}" +
-                "function seal(ks,sid,seq,ts,aad,obj){var iv=new Uint8Array(16);crypto.getRandomValues(iv);var ct=ctr(ks.enc,iv,te.encode(JSON.stringify(obj)));var tg=macAead(ks.mac,iv,aad,ct);return{v:1,sid:sid,seq:seq,ts:ts,iv:b64e(iv),ct:b64e(ct),tag:b64e(tg)}}" +
-                "function open(ks,env,aad){var iv=b64d(env.iv),ct=b64d(env.ct),tg=b64d(env.tag),ex=macAead(ks.mac,iv,aad,ct);if(!cteq(tg,ex))throw new Error('Verifikasi MAC gagal');return JSON.parse(td.decode(ctr(ks.enc,iv,ct)))}" +
-                "var S={sid:'',token:'',keys:null,seq:0,sSeq:0,deviceId:'',pages:[],buttons:[],pageId:'',telem:{},timer:null,fp:''};" +
-                "var expFp=new URLSearchParams(location.search).get('fp')||'';" +
-                "function refreshStatus(){fetch('/api/deck/status').then(function(r){return r.json()}).then(function(st){" +
-                "el('hostLabel').textContent=(st.hostDeviceName||'Host LAN')+' · E2EE Ready';S.fp=st.hostFingerprint||'';" +
-                "el('fpLabel').textContent='Fingerprint Host: FPR:'+S.fp.slice(0,12)+(expFp?(expFp===S.fp?' (Cocok QR)':' (PERINGATAN: TIDAK COCOK QR!)'):'');}).catch(function(){})}" +
-                "refreshStatus();" +
-                "function renderDeck(){var t=el('telemText');" +
-                "t.textContent=(S.telem.isStreaming?'LIVE':'Standby')+' · '+(S.telem.fps||0)+'fps · '+(S.telem.activePresetName||'-');" +
-                "var tb=el('tabs');tb.innerHTML='';S.pages.forEach(function(p){var b=document.createElement('button');b.className='tab'+(S.pageId===p.id?' active':'');b.textContent=p.name;b.onclick=function(){S.pageId=p.id;renderDeck()};tb.appendChild(b)});" +
-                "var kg=el('keys');kg.innerHTML='';S.buttons.filter(function(b){return b.pageId===S.pageId}).forEach(function(btn){" +
-                "var k=document.createElement('button');k.className='key';" +
-                "var sp1=document.createElement('span');sp1.className='pill';sp1.textContent='#'+(btn.order||'');" +
-                "var sp2=document.createElement('span');sp2.textContent=btn.label||'';" +
-                "k.appendChild(sp1);k.appendChild(sp2);" +
-                "k.onclick=function(){sendCmd(btn)};kg.appendChild(k)});}" +
-                "function setAuthUI(on){el('authCard').style.display=on?'none':'block';el('deckArea').style.display=on?'flex':'none';el('connBadge').textContent=on?'E2EE LAN AKTIF':'BELUM PAIRING'}" +
-                "function rpc(path,inner){S.seq+=1;var ts=Date.now(),p=Object.assign({},inner,{token:S.token,seq:S.seq,ts:ts});" +
-                "var env=seal(S.keys,S.sid,S.seq,ts,'REQ|'+path+'|'+S.sid+'|'+S.seq+'|'+ts,p);" +
-                "return fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(env)}).then(function(r){" +
-                "return r.json().then(function(d){if(r.status===401)throw new Error('AUTH_REVOKED');" +
-                "if(!d||d.v!==1)throw new Error(d&&d.error||'Respon tidak terenkripsi');" +
-                "if(d.seq<=S.sSeq)throw new Error('Replay terdeteksi');S.sSeq=d.seq;" +
-                "var dec=open(S.keys,d,'RESP|'+path+'|'+S.sid+'|'+d.seq+'|'+d.ts);dec.httpStatus=r.status;return dec})})}" +
-                "function poll(){if(!S.token||!S.keys)return;rpc('/api/deck/telemetry',{}).then(function(d){" +
-                "if(d.telemetry)S.telem=d.telemetry;if(d.pages&&d.pages.length){S.pages=d.pages;if(!S.pageId)S.pageId=d.pages[0].id}if(d.buttons)S.buttons=d.buttons;el('connBadge').textContent='E2EE LAN AKTIF';renderDeck()" +
-                "}).catch(function(e){if(e.message==='AUTH_REVOKED'){clearInterval(S.timer);S.token='';S.keys=null;setAuthUI(false);el('authErr').textContent='Sesi diputus atau kedaluwarsa oleh Host.'}else{el('connBadge').textContent='MENCOBA ULANG...'}})}" +
-                "function sendCmd(btn){el('ackLog').textContent='Mengirim (terenkripsi): '+btn.label+'...';" +
-                "rpc('/api/deck/command',{messageId:'web_'+Date.now()+'_'+Math.random().toString(36).slice(2,6),command:btn.command,payload:btn.payload||{},senderDeviceId:S.deviceId}).then(function(ack){" +
-                "if(ack.hostTelemetry)S.telem=ack.hostTelemetry;renderDeck();" +
-                "el('ackLog').textContent=ack.status==='SUCCESS'?'ACK Terenkripsi: '+btn.label:(ack.error||'Ditolak: '+ack.status)" +
-                "}).catch(function(e){el('ackLog').textContent=e.message||'Gagal menghubungi Host LAN.'})}" +
-                "el('pairBtn').onclick=function(){var v=el('pinInput').value.trim(),dn=el('nameInput').value.trim()||'Browser Remote';el('authErr').textContent='';" +
-                "if(!v){el('authErr').textContent='Masukkan PIN atau Token.';return}" +
-                "fetch('/api/deck/status').then(function(r){return r.json()}).then(function(st){" +
-                "var hp=b64d(st.hostPublicKey),cfp=b64e(sha256(hp));if(cfp!==st.hostFingerprint)throw new Error('Fingerprint Host tidak valid');" +
-                "if(expFp&&cfp!==expFp)throw new Error('Fingerprint Host tidak cocok QR (potensi MitM)');" +
-                "var kp=genKp(),z=ecdh(kp.priv,hp),cn=b64d(st.challengeNonce),salt=sha256(cat(te.encode('SYNTXRR-PAIR-v1|'+(st.sessionId||'')+'|'),cn,kp.pub,hp));" +
-                "var ikm=cat(z,sha256(te.encode(v))),pk=hkdf(salt,ikm,te.encode('SYNTXRR-PAIR-KEYS-v1'),64),pKeys={enc:pk.slice(0,32),mac:pk.slice(32,64)};" +
-                "var cpb=b64e(kp.pub),ts=Date.now(),reqAad='POST|/api/deck/pair|'+st.challengeNonce+'|'+cpb;" +
-                "var env=seal(pKeys,'pair',1,ts,reqAad,{deviceName:dn,ts:ts});env.challengeNonce=st.challengeNonce;env.clientPublicKey=cpb;" +
-                "return fetch('/api/deck/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(env)}).then(function(r){return r.json().then(function(d){return{ok:r.ok,d:d,pKeys:pKeys,z:z,aad:'RESP|/api/deck/pair|'+st.challengeNonce+'|'+cpb}})})" +
-                "}).then(function(res){if(!res.ok||!res.d||res.d.v!==1){el('authErr').textContent=(res.d&&res.d.error)||'PIN atau Token salah';return}" +
-                "var dec=open(res.pKeys,res.d,res.aad);S.sid=dec.sid;S.token=dec.sessionToken;S.deviceId=dec.deviceId;" +
-                "var sk=hkdf(sha256(te.encode(S.sid+'|'+S.token)),res.z,te.encode('SYNTXRR-SESS-KEYS-v1'),64);" +
-                "S.keys={enc:sk.slice(0,32),mac:sk.slice(32,64)};S.seq=0;S.sSeq=0;S.telem=dec.telemetry||{};S.pages=dec.pages||[];S.buttons=dec.buttons||[];" +
-                "S.pageId=S.pages[0]?S.pages[0].id:'';el('hostLabel').textContent=(dec.hostDeviceName||'Host LAN')+' · FPR:'+S.fp.slice(0,12);" +
-                "setAuthUI(true);renderDeck();if(S.timer)clearInterval(S.timer);S.timer=setInterval(poll,1500);" +
-                "}).catch(function(e){el('authErr').textContent=e.message||'Gagal pairing terenkripsi ke Host.'})};" +
-                "el('discBtn').onclick=function(){clearInterval(S.timer);rpc('/api/deck/disconnect',{}).catch(function(){}).finally(function(){S.token='';S.keys=null;setAuthUI(false)})};" +
-                "</script></body></html>";
+                "<div class='card'><h1>SYNTXRR Remote Stream Deck</h1>" +
+                "<div class='warn'>Pairing Remote LAN melalui browser HTTP dinonaktifkan demi keamanan. " +
+                "Halaman web melalui HTTP lokal tanpa TLS dapat dimodifikasi di jaringan sebelum sesi E2EE terbentuk.</div>" +
+                "<p class='sub'>Untuk mengendalikan Host <strong>" + safeHostName + "</strong> secara aman:</p>" +
+                "<p class='sub'>1. Buka aplikasi <strong>SYNTXRR STREAM</strong> di HP Android kedua dan pilih peran Remote.<br/>" +
+                "2. Pindai QR Pairing dari Host atau masukkan IP, Port, PIN/Token, dan konfirmasi Fingerprint Host di bawah ini:</p>" +
+                "<div class='fp'>" + safeFingerprint + "</div>" +
+                "</div></div></body></html>";
+    }
+
+    @NonNull
+    private static String sanitizeHtml(@Nullable String raw) {
+        if (raw == null) return "";
+        return raw.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace("\"", "&quot;")
+                .replace("'", "&#39;");
     }
 }

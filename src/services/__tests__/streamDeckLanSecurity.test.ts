@@ -25,7 +25,11 @@ import {
   sha256,
   type EncryptedLanEnvelope,
 } from '../lanCrypto';
-import { parseLanHostTarget, streamDeckService } from '../streamDeckService';
+import {
+  isBrowserLanRemoteRestricted,
+  parseLanHostTarget,
+  streamDeckService,
+} from '../streamDeckService';
 
 let assertionCount = 0;
 
@@ -329,7 +333,52 @@ async function testEndToEndLanSecurityFlow(): Promise<void> {
     return new Response(JSON.stringify({ error: 'Not found' }), { status: 404 });
   }) as unknown as typeof fetch;
 
+  const mockFetch = globalThis.fetch;
+  let fetchCallCount = 0;
+  const countingFetch: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    fetchCallCount += 1;
+    return mockFetch(input, init);
+  }) as unknown as typeof fetch;
+  globalThis.fetch = countingFetch;
+
   try {
+    // 0a. Missing expectedFingerprint must be rejected locally BEFORE any network request
+    await assertRejects(
+      () =>
+        streamDeckService.connectLanRemote({
+          hostIp: '192.168.1.99',
+          port: 38420,
+          pin: expectedPin,
+        }),
+      'Rejects pairing when expectedFingerprint is omitted',
+    );
+    assertEqual(fetchCallCount, 0, 'Missing fingerprint never hits network');
+
+    // 0b. Browser plain-HTTP DOM runtime must be blocked cleanly without network requests
+    const prevWindow = (globalThis as any).window;
+    const prevDocument = (globalThis as any).document;
+    try {
+      (globalThis as any).window = {};
+      (globalThis as any).document = {};
+      assertEqual(isBrowserLanRemoteRestricted(), true, 'Detects restricted browser HTTP context');
+      await assertRejects(
+        () =>
+          streamDeckService.connectLanRemote({
+            hostIp: '192.168.1.99',
+            port: 38420,
+            pin: expectedPin,
+            expectedFingerprint: hostFp,
+          }),
+        'Blocks cross-device plain-HTTP LAN pairing in browser DOM runtime',
+      );
+      assertEqual(fetchCallCount, 0, 'Blocked browser runtime never hits network');
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as any).window;
+      else (globalThis as any).window = prevWindow;
+      if (prevDocument === undefined) delete (globalThis as any).document;
+      else (globalThis as any).document = prevDocument;
+    }
+
     // 1. MitM fingerprint mismatch blocked before sending credentials
     await assertRejects(
       () =>
@@ -413,14 +462,31 @@ function testStaticSecurityContracts(): void {
   assert(javaServerSrc.includes('REPLAY_WINDOW_MS'), 'StreamDeckLanServer enforces replay window');
   assert(javaServerSrc.includes('HOST_COMMAND_ALLOWLIST'), 'StreamDeckLanServer enforces host command allowlist');
 
-  // UI discloses browser HTTP bootstrap limit honestly & shows fingerprint
+  // Mandatory Host Fingerprint verification & disabled plain-HTTP browser delivery
   assert(
-    deckViewSrc.includes('Fingerprint Host'),
-    'StreamDeckView displays Host Fingerprint in Pairing Station',
+    tsServiceSrc.includes('Fingerprint Host LAN wajib dikonfirmasi') &&
+      tsServiceSrc.includes('isBrowserLanRemoteRestricted'),
+    'streamDeckService enforces expectedFingerprint and disables plain-HTTP browser pairing',
   );
   assert(
-    deckViewSrc.includes('HTTP lokal (tanpa TLS)'),
-    'StreamDeckView honestly discloses browser initial HTTP bootstrap limitation',
+    javaServerSrc.includes('isBrowserOriginRequest') &&
+      javaServerSrc.includes('browserPairingSupported') &&
+      javaServerSrc.includes('Fingerprint Host LAN wajib dikonfirmasi'),
+    'StreamDeckLanServer enforces expectedFingerprint and blocks browser HTTP origins/landing page',
+  );
+  assert(
+    javaPluginSrc.includes('Fingerprint Host LAN wajib dikonfirmasi'),
+    'StreamDeckPlugin rejects missing expectedFingerprint in pairRemoteLan',
+  );
+  assert(
+    deckViewSrc.includes('Fingerprint Host') &&
+      deckViewSrc.includes('data-testid="host-fingerprint-full"'),
+    'StreamDeckView displays full Host Fingerprint in Pairing Station',
+  );
+  assert(
+    deckViewSrc.includes('isBrowserLanRemoteRestricted') &&
+      deckViewSrc.includes('HTTP lokal dinonaktifkan'),
+    'StreamDeckView blocks plain-HTTP browser cross-device LAN pairing with honest notice',
   );
 }
 

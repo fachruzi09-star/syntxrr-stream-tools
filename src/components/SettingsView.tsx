@@ -1610,8 +1610,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </div>
                     <p className="text-[10px] text-[var(--app-text-muted)] mb-1 leading-snug">
                       {isEnglish
-                        ? 'Scales the local mic test meter and Mode B RTMP microphone gain (on Microphone route). Does not modify Mode A TikTok LIVE.'
-                        : 'Mengatur gain meter uji lokal dan encoder mikrofon RTMP Mode B (pada rute Mikrofon). Tidak mengubah Mode A TikTok LIVE.'}
+                        ? 'Scales the local mic test meter and Mode B RTMP microphone gain (on Microphone and Mixed routes; internal game audio stays unscaled). Does not modify Mode A TikTok LIVE.'
+                        : 'Mengatur gain meter uji lokal dan mikrofon encoder RTMP Mode B (pada rute Mikrofon maupun Campuran; audio internal tetap penuh). Tidak mengubah Mode A TikTok LIVE.'}
                     </p>
                     <SliderRow
                       label={isEnglish ? 'Mic gain' : 'Gain mikrofon'}

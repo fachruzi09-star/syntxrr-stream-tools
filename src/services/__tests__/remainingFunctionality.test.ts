@@ -1290,6 +1290,32 @@ async function testBatch3ModeBMicConfigAndPowerLocks(): Promise<void> {
   assertEqual(micSnap.micGain, 200, 'normalizeModeBStreamSnapshot clamps micGain to 200');
   assertEqual(micSnap.micControlSupported, true, 'microphone route implies micControlSupported=true');
 
+  const mixSnap = normalizeModeBStreamSnapshot({
+    status: 'live',
+    message: 'LIVE Mix',
+    isStreaming: true,
+    bitrateKbps: 4500,
+    requestedAudioSource: 'mix',
+    activeAudioRoute: 'mix',
+    micMuted: true,
+    micGain: 155,
+  });
+  assertEqual(mixSnap.micMuted, true, 'normalizeModeBStreamSnapshot keeps mix micMuted=true');
+  assertEqual(mixSnap.micGain, 155, 'normalizeModeBStreamSnapshot keeps mix micGain=155');
+  assertEqual(mixSnap.micControlSupported, true, 'mix route implies micControlSupported=true');
+
+  const internalSnap = normalizeModeBStreamSnapshot({
+    status: 'live',
+    message: 'LIVE Internal',
+    isStreaming: true,
+    bitrateKbps: 4500,
+    requestedAudioSource: 'internal',
+    activeAudioRoute: 'internal',
+    micMuted: false,
+    micGain: 100,
+  });
+  assertEqual(internalSnap.micControlSupported, undefined, 'internal route does not enable micControlSupported');
+
   // 2. prepareAndStartModeBStream forwards micMuted & clamped micGain to native startStream
   let capturedStartArgs: Record<string, unknown> | null = null;
   let capturedMicConfigArgs: { muted: boolean; gainPercent?: number } | null = null;
@@ -1397,6 +1423,9 @@ async function testBatch3ModeBMicConfigAndPowerLocks(): Promise<void> {
   const streamingPluginSrc = readFileSync(resolve(javaDir, 'NativeStreamingPlugin.java'), 'utf8');
   const hudPluginSrc = readFileSync(resolve(javaDir, 'FloatingCompanionPlugin.java'), 'utf8');
   const forwarderSrc = readFileSync(resolve(javaDir, 'ModeBAudioPcmFrameForwarder.java'), 'utf8');
+  const mixSourceSrc = readFileSync(resolve(javaDir, 'ModeBSafeMixAudioSource.java'), 'utf8');
+  const micManagerSrc = readFileSync(resolve(javaDir, 'ModeBSafeMicrophoneManager.java'), 'utf8');
+  const snapshotSrc = readFileSync(resolve(javaDir, 'ModeBStreamStatusSnapshot.java'), 'utf8');
   const appSrc = readFileSync(resolve(process.cwd(), 'src/App.tsx'), 'utf8');
 
   assert(
@@ -1404,8 +1433,18 @@ async function testBatch3ModeBMicConfigAndPowerLocks(): Promise<void> {
       serviceSrc.includes('syntxrr:mode_b_wifi') &&
       serviceSrc.includes('acquireOrRenewStreamLocks();') &&
       serviceSrc.includes('releaseStreamLocks();') &&
-      serviceSrc.includes('setRuntimeMicConfig'),
-    'ModeBStreamService acquires/renews bounded WakeLock + WifiLock, releases them on cleanup/destroy, and supports setRuntimeMicConfig',
+      serviceSrc.includes('setRuntimeMicConfig') &&
+      serviceSrc.includes('activeSource instanceof ModeBSafeMixAudioSource'),
+    'ModeBStreamService acquires/renews bounded WakeLock + WifiLock, releases them on cleanup/destroy, and supports setRuntimeMicConfig on mic and mix routes',
+  );
+  assert(
+    mixSourceSrc.includes('void setMicConfig(boolean muted, int gainPercent)') &&
+      micManagerSrc.includes('mixPreScaledMicAndInternalChunk'),
+    'ModeBSafeMixAudioSource and ModeBSafeMicrophoneManager apply mute/gain strictly to mic PCM before mixing with internal audio',
+  );
+  assert(
+    snapshotSrc.includes('"mix".equals(this.activeAudioRoute)'),
+    'ModeBStreamStatusSnapshot marks mix route micControlSupported=true',
   );
   assert(
     streamingPluginSrc.includes('public void setMicConfig(PluginCall call)') &&
@@ -1415,16 +1454,18 @@ async function testBatch3ModeBMicConfigAndPowerLocks(): Promise<void> {
   );
   assert(
     hudPluginSrc.includes('applyModeBMixerMicStatus') &&
-      hudPluginSrc.includes('ModeBStreamService.setRuntimeMicConfig'),
-    'FloatingCompanionPlugin wires HUD mic.mute and Mixer status to active Mode B encoder',
+      hudPluginSrc.includes('ModeBStreamService.setRuntimeMicConfig') &&
+      hudPluginSrc.includes('"mix".equals(modeBSnap.activeAudioRoute)'),
+    'FloatingCompanionPlugin wires HUD mic.mute and Mixer status for microphone and mix routes',
   );
   assert(
     forwarderSrc.includes('applyMuteAndGainInPlace'),
     'ModeBAudioPcmFrameForwarder implements PCM16 mute and gain scaling',
   );
   assert(
-    appSrc.includes('setModeBMicConfig'),
-    'App.tsx wires live Mode B mic mute and micGain synchronization',
+    appSrc.includes('setModeBMicConfig') &&
+      appSrc.includes("activeRoute === 'microphone' || activeRoute === 'mix'"),
+    'App.tsx wires live Mode B mic mute, micGain, and HUD mixer model for microphone and mix routes',
   );
 }
 

@@ -191,6 +191,12 @@ public class StreamDeckPlugin extends Plugin {
                 ? token.trim()
                 : (pin != null ? pin.trim() : "");
         String expectedFp = call.getString("expectedFingerprint", "");
+        String cleanExpectedFp = expectedFp != null ? expectedFp.trim() : "";
+        if (cleanExpectedFp.isEmpty()) {
+            call.reject("Fingerprint Host LAN wajib dikonfirmasi (pindai QR atau masukkan Fingerprint Host) sebelum pairing.",
+                    new SecurityException("Fingerprint Host LAN wajib diisi."));
+            return;
+        }
         String deviceId = call.getString("deviceId", "");
         String rawDevName = call.getString("deviceName", "SYNTXRR Remote APK");
         String deviceName = rawDevName != null ? rawDevName : "SYNTXRR Remote APK";
@@ -207,7 +213,7 @@ public class StreamDeckPlugin extends Plugin {
                         hostIp,
                         port,
                         credential,
-                        expectedFp,
+                        cleanExpectedFp,
                         deviceId,
                         deviceName
                 );

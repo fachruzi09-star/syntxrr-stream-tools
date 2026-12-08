@@ -917,7 +917,9 @@ public class FloatingCompanionPlugin extends Plugin {
                 } else if ("mic.mute".equals(action)) {
                     ModeBStreamStatusSnapshot modeBSnap = ModeBStreamService.getStatusSnapshot();
                     if (isModeBSessionActiveSnapshot(modeBSnap)) {
-                        if ("microphone".equals(modeBSnap.activeAudioRoute)) {
+                        if ("microphone".equals(modeBSnap.activeAudioRoute)
+                                || "mix".equals(modeBSnap.activeAudioRoute)
+                                || modeBSnap.micControlSupported) {
                             ModeBStreamService.SetMicConfigResult micRes =
                                     ModeBStreamService.setRuntimeMicConfig(!modeBSnap.micMuted, modeBSnap.micGain);
                             handledByNative = micRes.appliedToLiveEncoder;
@@ -1014,13 +1016,18 @@ public class FloatingCompanionPlugin extends Plugin {
                             : "Mikrofon aktif pada encoder RTMP Mode B (gain " + modeBSnap.micGain + "%)."
             );
         } else {
+            int displayLevel = modeBSnap.micMuted
+                    ? 0
+                    : Math.min(100, Math.round(modeBSnap.micGain / 2.0f));
             hud.updateMixerMicState(
-                    false,
-                    false,
-                    0,
-                    "Mode B: Campuran",
-                    "ok",
-                    "Rute Campuran (mix) menggabungkan audio internal & mikrofon di mixer Android; mute mic independen hanya tersedia pada rute Mikrofon."
+                    true,
+                    modeBSnap.micMuted,
+                    displayLevel,
+                    modeBSnap.micMuted ? "Mix: Mic Mute" : "Mix: Mic " + modeBSnap.micGain + "%",
+                    modeBSnap.micMuted ? "warn" : "ok",
+                    modeBSnap.micMuted
+                            ? "Mikrofon di-mute pada rute Campuran; audio internal perangkat tetap aktif."
+                            : "Rute Campuran aktif: audio internal tetap penuh, mic gain " + modeBSnap.micGain + "%."
             );
         }
     }

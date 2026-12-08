@@ -17,6 +17,7 @@ import {
   isDeckCommandSupportedOnHost,
   resolveAdjacentPresetId,
   parseLanHostTarget,
+  isBrowserLanRemoteRestricted,
   type LanRemoteSessionState,
 } from '../services/streamDeckService';
 import { generateQrCode } from '../services/qrCode';
@@ -378,13 +379,12 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
       if (st.buttons && st.buttons.length > 0) setButtons(st.buttons);
       if (st.error) {
         setRemoteStatusMessage(st.error);
-      } else if (st.connected && st.hostIp) {
-        const fpNote = st.fingerprintVerified
-          ? 'E2EE · Fingerprint terverifikasi'
-          : 'E2EE · Tanpa verifikasi fingerprint';
+      } else if (st.connected && st.hostIp && st.fingerprintVerified) {
         setRemoteStatusMessage(
-          `Terhubung ke Host LAN ${st.hostDeviceName || ''} (${st.hostIp}:${st.port}) · ${fpNote}`,
+          `Terhubung ke Host LAN ${st.hostDeviceName || ''} (${st.hostIp}:${st.port}) · E2EE · Host Terverifikasi`,
         );
+      } else if (st.connected) {
+        setRemoteStatusMessage('Terhubung melalui BroadcastChannel tab browser lokal.');
       }
     });
 
@@ -502,6 +502,11 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
         Number(remotePort || 38420),
         remoteExpectedFingerprint,
       );
+      if (!parsed.expectedFingerprint) {
+        throw new Error(
+          'Fingerprint Host LAN wajib dikonfirmasi. Tempel URL QR Host atau salin Fingerprint Host lengkap dari layar Host.',
+        );
+      }
       const state = await streamDeckService.connectLanRemote({
         hostIp: parsed.hostIp,
         port: parsed.port,
@@ -515,16 +520,13 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
         hostFingerprint: state.hostFingerprint,
         securityProtocol: state.securityProtocol,
       });
-      const fpNote = state.fingerprintVerified
-        ? 'E2EE · Fingerprint terverifikasi'
-        : 'E2EE · Tanpa verifikasi fingerprint';
       setRemoteStatusMessage(
-        `Terhubung ke Host LAN ${state.hostDeviceName} (${state.hostIp}:${state.port}) · ${fpNote}`,
+        `Terhubung ke Host LAN ${state.hostDeviceName} (${state.hostIp}:${state.port}) · E2EE · Host Terverifikasi`,
       );
       showInAppNotice({
         tone: 'success',
         title: 'Remote LAN Terhubung',
-        message: `Koneksi terenkripsi E2EE ke ${state.hostDeviceName} aktif (${fpNote}).`,
+        message: `Koneksi terenkripsi E2EE ke ${state.hostDeviceName} aktif dengan Fingerprint Host terverifikasi.`,
       });
     } catch (err: unknown) {
       const message =
@@ -588,6 +590,7 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
 
   const activePageButtons = buttons.filter((b) => b.pageId === activePageId);
   const isNativeLanActive = pairingData?.transportMode === 'native_android_lan';
+  const browserLanRestricted = isBrowserLanRemoteRestricted();
 
   const renderIcon = (iconName: string, className = 'w-5 h-5') => {
     switch (iconName) {
@@ -737,16 +740,19 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
         </div>
 
         {isNativeLanActive && pairingData?.hostFingerprint && (
-          <div className="flex items-center justify-between gap-2 pl-3 pr-1.5 py-1">
-            <span className="text-[var(--app-text-muted)]">Fingerprint Host</span>
-            <div className="flex items-center gap-1.5 min-w-0">
-              <span className="font-mono-num text-[11px] text-[var(--app-text)] truncate max-w-[130px]">
-                {pairingData.hostFingerprint.slice(0, 14)}…
+          <div className="flex items-start justify-between gap-2 pl-3 pr-1.5 py-2">
+            <span className="text-[var(--app-text-muted)] shrink-0 pt-0.5">Fingerprint Host</span>
+            <div className="flex items-start gap-1.5 min-w-0">
+              <span
+                className="font-mono-num text-[10px] text-[var(--app-text)] break-all text-right select-all leading-relaxed"
+                data-testid="host-fingerprint-full"
+              >
+                {pairingData.hostFingerprint}
               </span>
               <button
                 type="button"
                 onClick={() => copyTextWithNotice(pairingData.hostFingerprint, 'Fingerprint Host')}
-                className="btn-press min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-[var(--app-text-muted)] hover:text-[var(--app-accent-text)] hover:bg-[var(--app-surface-hover)]"
+                className="btn-press min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-[var(--app-text-muted)] hover:text-[var(--app-accent-text)] hover:bg-[var(--app-surface-hover)] shrink-0"
                 aria-label="Salin fingerprint host"
               >
                 <Copy className="w-4 h-4" />
@@ -776,7 +782,7 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
 
       {isNativeLanActive && (
         <div className="p-2.5 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-[11px] text-[var(--app-text-muted)] leading-relaxed">
-          Seluruh pairing, perintah, dan telemetri dienkripsi end-to-end dengan ECDH P-256 + AES-256-CTR. Pemuatan halaman web pertama pada browser masih lewat HTTP lokal (tanpa TLS); untuk verifikasi penuh tanpa perantara, hubungkan dari APK SYNTXRR di HP kedua dan cocokan Fingerprint Host.
+          Seluruh pairing, perintah, dan telemetri dienkripsi end-to-end (ECDH P-256 + AES-256-CTR) dan mewajibkan verifikasi Fingerprint Host. Pairing via browser HTTP lokal dinonaktifkan karena tidak memiliki verifikasi kode halaman tanpa TLS — hubungkan melalui APK SYNTXRR di HP kedua.
         </div>
       )}
 
@@ -790,7 +796,7 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
         {connectedDevices.length === 0 ? (
           <div className="p-3 rounded-xl bg-[var(--app-surface-muted)] border border-dashed border-[var(--app-border-strong)] text-center text-[11px] text-[var(--app-text-muted)] leading-relaxed">
             {isNativeLanActive
-              ? 'Belum ada remote terhubung. Pindai QR atau buka alamat LAN di browser HP kedua, lalu masukkan PIN.'
+              ? 'Belum ada remote terhubung. Buka APK SYNTXRR di HP kedua, pindai/tempel URL QR atau masukkan IP, PIN, dan Fingerprint Host lengkap.'
               : 'Belum ada tab remote terhubung via BroadcastChannel lokal.'}
           </div>
         ) : (
@@ -1153,30 +1159,23 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
                   <div className="text-[11px] text-[var(--app-text-muted)]">
                     {remoteStatusMessage ||
                       (remoteMode === 'lan'
-                        ? 'Masukkan IP (atau tempel URL QR Host), Port, dan PIN Host Android. Koneksi menggunakan enkripsi E2EE P-256 + AES-256-CTR.'
+                        ? 'Masukkan IP (atau tempel URL QR Host), Port, PIN/Token, dan konfirmasi Fingerprint Host Android. Koneksi menggunakan E2EE P-256 + AES-256-CTR.'
                         : 'Masukkan Token Pairing dari tab Host pada browser yang sama.')}
                   </div>
-                  {remoteConnected && remoteSecurityState.securityProtocol === 'SYNTXRR-LAN-E2EE-v1' && (
-                    <div className="text-[10px] font-mono-num mt-1 flex flex-wrap items-center gap-2">
-                      <span
-                        className="font-bold"
-                        style={{
-                          color: remoteSecurityState.fingerprintVerified
-                            ? 'var(--app-ok)'
-                            : 'var(--app-warn)',
-                        }}
-                      >
-                        {remoteSecurityState.fingerprintVerified
-                          ? 'Terenkripsi E2EE · Fingerprint Terverifikasi'
-                          : 'Terenkripsi E2EE · Tanpa Verifikasi Fingerprint'}
-                      </span>
-                      {remoteSecurityState.hostFingerprint && (
-                        <span className="text-[var(--app-text-muted)]">
-                          FPR:{remoteSecurityState.hostFingerprint.slice(0, 12)}
+                  {remoteConnected &&
+                    remoteSecurityState.securityProtocol === 'SYNTXRR-LAN-E2EE-v1' &&
+                    remoteSecurityState.fingerprintVerified && (
+                      <div className="text-[10px] font-mono-num mt-1 flex flex-wrap items-center gap-2">
+                        <span className="font-bold" style={{ color: 'var(--app-ok)' }}>
+                          Terenkripsi E2EE · Host Terverifikasi (Fingerprint Cocok)
                         </span>
-                      )}
-                    </div>
-                  )}
+                        {remoteSecurityState.hostFingerprint && (
+                          <span className="text-[var(--app-text-muted)]">
+                            FPR:{remoteSecurityState.hostFingerprint.slice(0, 12)}
+                          </span>
+                        )}
+                      </div>
+                    )}
                 </div>
               </div>
 
@@ -1224,63 +1223,83 @@ export const StreamDeckView: React.FC<StreamDeckViewProps> = ({
                 </div>
 
                 {remoteMode === 'lan' ? (
-                  <div className="space-y-2">
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                      <input
-                        type="text"
-                        value={remoteHostIp}
-                        onChange={(e) => handleHostInputChange(e.target.value)}
-                        placeholder="IP Host LAN atau tempel URL QR (http://192.168.1.25:38420/?fp=...)"
-                        aria-label="IP Address Host LAN"
-                        className="sm:col-span-2 min-h-[44px] px-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs font-mono-num text-[var(--app-text)] placeholder-[var(--app-text-muted)] focus:outline-none focus:border-[var(--app-accent)]"
-                      />
-                      <input
-                        type="number"
-                        value={remotePort}
-                        onChange={(e) => setRemotePort(e.target.value)}
-                        placeholder="Port (38420)"
-                        aria-label="Port Server LAN Host"
-                        className="min-h-[44px] px-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs font-mono-num text-[var(--app-text)] placeholder-[var(--app-text-muted)] focus:outline-none focus:border-[var(--app-accent)]"
-                      />
+                  browserLanRestricted ? (
+                    <div
+                      role="alert"
+                      className="p-3.5 rounded-xl border text-xs space-y-2 leading-relaxed"
+                      style={{
+                        backgroundColor: 'var(--app-warn-soft)',
+                        borderColor: 'color-mix(in srgb, var(--app-warn) 42%, transparent)',
+                        color: 'var(--app-text)',
+                      }}
+                    >
+                      <div className="font-bold text-[var(--app-warn)]">
+                        Pairing Remote LAN via Browser Dinonaktifkan
+                      </div>
+                      <p className="text-[11px] text-[var(--app-text-secondary)]">
+                        Pemuatan Remote LAN melalui browser HTTP lokal tanpa TLS tidak dapat memverifikasi keaslian kode klien sebelum E2EE dimulai. Untuk kendali nirkabel antar-perangkat yang terautentikasi, gunakan aplikasi APK SYNTXRR di HP kedua lalu pindai QR atau konfirmasi Fingerprint Host. Di browser desktop/tab yang sama, gunakan tab <strong>Tab Browser Lokal</strong>.
+                      </p>
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      <input
-                        type="text"
-                        value={remotePinOrToken}
-                        onChange={(e) => setRemotePinOrToken(e.target.value)}
-                        placeholder="PIN 6-digit atau Token Pairing (tok_...)"
-                        aria-label="PIN atau Token Pairing LAN"
-                        className="min-h-[44px] px-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs font-mono-num text-[var(--app-text)] placeholder-[var(--app-text-muted)] focus:outline-none focus:border-[var(--app-accent)]"
-                      />
-                      <input
-                        type="text"
-                        value={remoteExpectedFingerprint}
-                        onChange={(e) => setRemoteExpectedFingerprint(e.target.value)}
-                        placeholder="Fingerprint Host (opsional, otomatis dari QR)"
-                        aria-label="Fingerprint Host LAN"
-                        className="min-h-[44px] px-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs font-mono-num text-[var(--app-text)] placeholder-[var(--app-text-muted)] focus:outline-none focus:border-[var(--app-accent)]"
-                      />
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <input
+                          type="text"
+                          value={remoteHostIp}
+                          onChange={(e) => handleHostInputChange(e.target.value)}
+                          placeholder="IP Host LAN atau tempel URL QR (http://192.168.1.25:38420/?fp=...)"
+                          aria-label="IP Address Host LAN"
+                          className="sm:col-span-2 min-h-[44px] px-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs font-mono-num text-[var(--app-text)] placeholder-[var(--app-text-muted)] focus:outline-none focus:border-[var(--app-accent)]"
+                        />
+                        <input
+                          type="number"
+                          value={remotePort}
+                          onChange={(e) => setRemotePort(e.target.value)}
+                          placeholder="Port (38420)"
+                          aria-label="Port Server LAN Host"
+                          className="min-h-[44px] px-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs font-mono-num text-[var(--app-text)] placeholder-[var(--app-text-muted)] focus:outline-none focus:border-[var(--app-accent)]"
+                        />
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          value={remotePinOrToken}
+                          onChange={(e) => setRemotePinOrToken(e.target.value)}
+                          placeholder="PIN 6-digit atau Token Pairing (tok_...)"
+                          aria-label="PIN atau Token Pairing LAN"
+                          className="min-h-[44px] px-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs font-mono-num text-[var(--app-text)] placeholder-[var(--app-text-muted)] focus:outline-none focus:border-[var(--app-accent)]"
+                        />
+                        <input
+                          type="text"
+                          required
+                          value={remoteExpectedFingerprint}
+                          onChange={(e) => setRemoteExpectedFingerprint(e.target.value)}
+                          placeholder="Fingerprint Host (wajib — otomatis dari QR atau salin dari Host)"
+                          aria-label="Fingerprint Host LAN (wajib)"
+                          className="min-h-[44px] px-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs font-mono-num text-[var(--app-text)] placeholder-[var(--app-text-muted)] focus:outline-none focus:border-[var(--app-accent)]"
+                        />
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <input
+                          type="text"
+                          value={remoteDeviceName}
+                          onChange={(e) => setRemoteDeviceName(e.target.value)}
+                          placeholder="Nama Perangkat Remote"
+                          aria-label="Nama Perangkat Remote"
+                          className="sm:col-span-2 min-h-[44px] px-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs text-[var(--app-text)] placeholder-[var(--app-text-muted)] focus:outline-none focus:border-[var(--app-accent)]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleConnectLanRemote()}
+                          disabled={remoteConnecting || !remoteExpectedFingerprint.trim()}
+                          className="btn-press min-h-[44px] px-4 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] disabled:opacity-50 text-[var(--app-accent-ink)] text-xs font-bold inline-flex items-center justify-center gap-2"
+                        >
+                          <RefreshCw className={`w-4 h-4 ${remoteConnecting ? 'animate-spin' : ''}`} />
+                          <span>{remoteConnecting ? 'Menghubungkan...' : 'Hubungkan LAN'}</span>
+                        </button>
+                      </div>
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                      <input
-                        type="text"
-                        value={remoteDeviceName}
-                        onChange={(e) => setRemoteDeviceName(e.target.value)}
-                        placeholder="Nama Perangkat Remote"
-                        aria-label="Nama Perangkat Remote"
-                        className="sm:col-span-2 min-h-[44px] px-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs text-[var(--app-text)] placeholder-[var(--app-text-muted)] focus:outline-none focus:border-[var(--app-accent)]"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => void handleConnectLanRemote()}
-                        disabled={remoteConnecting}
-                        className="btn-press min-h-[44px] px-4 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] disabled:opacity-50 text-[var(--app-accent-ink)] text-xs font-bold inline-flex items-center justify-center gap-2"
-                      >
-                        <RefreshCw className={`w-4 h-4 ${remoteConnecting ? 'animate-spin' : ''}`} />
-                        <span>{remoteConnecting ? 'Menghubungkan...' : 'Hubungkan LAN'}</span>
-                      </button>
-                    </div>
-                  </div>
+                  )
                 ) : (
                   <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                     <input

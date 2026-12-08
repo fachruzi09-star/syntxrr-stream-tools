@@ -81,7 +81,17 @@ public class StreamDeckLanServerTest {
         );
         assertEquals(401, unauth.statusCode);
 
-        // 3. Mismatched host fingerprint must fail MitM verification
+        // 3. Missing or mismatched host fingerprint must fail MitM verification before pairing
+        boolean missingFingerprintRejected = false;
+        try {
+            StreamDeckLanServer.pairEncryptedClient(
+                    "127.0.0.1", port, pin, "   ", "dev_no_fp", "No Fingerprint"
+            );
+        } catch (SecurityException expected) {
+            missingFingerprintRejected = true;
+        }
+        assertTrue("Expected blank fingerprint to fail before pairing", missingFingerprintRejected);
+
         boolean fingerprintRejected = false;
         try {
             StreamDeckLanServer.pairEncryptedClient(
@@ -314,5 +324,71 @@ public class StreamDeckLanServerTest {
         assertFalse(StreamDeckLanServer.isAllowedLanAddress("169.254.169.254"));
         assertFalse(StreamDeckLanServer.isAllowedLanAddress("0.0.0.0"));
         assertFalse(StreamDeckLanServer.isAllowedLanAddress(""));
+    }
+
+    @Test
+    public void disablesBrowserHttpDeliveryAndRejectsBrowserOriginHeaders() throws Exception {
+        server = new StreamDeckLanServer();
+        JSONObject hostInfo = server.start(
+                0,
+                "Browser Block Host",
+                "127.0.0.1",
+                new StreamDeckLanServer.Listener() {
+                    @Override
+                    public JSONObject onCommand(JSONObject packet) {
+                        return packet;
+                    }
+
+                    @Override
+                    public void onRemoteDevicesChanged(JSONArray devices) {
+                    }
+                }
+        );
+        int port = hostInfo.getInt("port");
+
+        // 1. Plain HTTP browser landing page is disabled (403, no executable <script> or PIN form)
+        StreamDeckLanServer.HttpClientResponse rootResp = StreamDeckLanServer.sendRawLanHttpRequest(
+                "127.0.0.1", port, "GET", "/", null, null
+        );
+        assertEquals(403, rootResp.statusCode);
+        assertFalse("Disabled landing page must not serve JavaScript",
+                rootResp.body.toLowerCase(java.util.Locale.US).contains("<script"));
+
+        StreamDeckLanServer.HttpClientResponse indexResp = StreamDeckLanServer.sendRawLanHttpRequest(
+                "127.0.0.1", port, "GET", "/index.html", null, null
+        );
+        assertEquals(403, indexResp.statusCode);
+
+        // 2. CORS preflight OPTIONS is rejected (403)
+        StreamDeckLanServer.HttpClientResponse optionsResp = StreamDeckLanServer.sendRawLanHttpRequest(
+                "127.0.0.1", port, "OPTIONS", "/api/deck/status", null, null
+        );
+        assertEquals(403, optionsResp.statusCode);
+
+        // 3. Browser requests carrying Origin / Sec-Fetch headers are rejected (403)
+        try (java.net.Socket s = new java.net.Socket("127.0.0.1", port)) {
+            s.setSoTimeout(3000);
+            java.io.OutputStream out = s.getOutputStream();
+            String rawReq = "GET /api/deck/status HTTP/1.1\r\n"
+                    + "Host: 127.0.0.1:" + port + "\r\n"
+                    + "Origin: http://192.168.1.50:38420\r\n"
+                    + "Sec-Fetch-Mode: cors\r\n"
+                    + "Connection: close\r\n\r\n";
+            out.write(rawReq.getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            byte[] buf = new byte[2048];
+            int n = s.getInputStream().read(buf);
+            String rawResp = n > 0 ? new String(buf, 0, n, StandardCharsets.UTF_8) : "";
+            assertTrue("Expected HTTP 403 for browser-originated request, got: " + rawResp,
+                    rawResp.startsWith("HTTP/1.1 403"));
+        }
+
+        // 4. Native APK header-less status request still succeeds and advertises browserPairingSupported=false
+        StreamDeckLanServer.HttpClientResponse apkStatus = StreamDeckLanServer.sendRawLanHttpRequest(
+                "127.0.0.1", port, "GET", "/api/deck/status", null, null
+        );
+        assertEquals(200, apkStatus.statusCode);
+        JSONObject statusJson = new JSONObject(apkStatus.body);
+        assertFalse(statusJson.getBoolean("browserPairingSupported"));
     }
 }
