@@ -297,6 +297,15 @@ const resDir = resolve(root, 'android/app/src/main/res');
   assert(hudMgrJava.includes('updateChatPanelInPlaceLocked'), 'FloatingHudManager updates chat in place');
   assert(hudMgrJava.includes('canonicalizeOverviewModelForModeBLocked'), 'FloatingHudManager syncs Mode B overview');
   assert(hudMgrJava.includes('canonicalizeMixerModelForModeBLocked'), 'FloatingHudManager syncs Mode B mixer');
+  assert(
+    /private\s+void\s+processIncomingPanelModelLocked\([^)]*\)\s+throws\s+JSONException\s*\{/.test(hudMgrJava),
+    'processIncomingPanelModelLocked declares throws JSONException for pushPanelModel error boundary'
+  );
+  assert(
+    hudMgrJava.includes('} catch (JSONException e) {') &&
+      hudMgrJava.includes('Model HUD tidak valid: '),
+    'pushPanelModel catches JSONException from processIncomingPanelModelLocked and returns false'
+  );
   assert(hudMgrJava.includes('displayCutout'), 'FloatingHudManager handles display cutout safe areas');
   assert(hudMgrJava.includes('boolean prevAlignLeft = mAlignLeft;'), 'FloatingHudManager preserves prevAlignLeft');
   assert(hudMgrJava.includes('mIsTrackingSlider'), 'FloatingHudManager preserves mIsTrackingSlider');

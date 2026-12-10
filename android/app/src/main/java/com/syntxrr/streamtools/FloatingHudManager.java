@@ -702,7 +702,8 @@ public class FloatingHudManager {
         return true;
     }
 
-    private void processIncomingPanelModelLocked(@NonNull String panelKey, @NonNull JSONObject model) {
+    private void processIncomingPanelModelLocked(@NonNull String panelKey, @NonNull JSONObject model)
+            throws JSONException {
         if ("chat".equals(panelKey)) {
             if (model.has("paused")) {
                 mNativeChatPaused = model.optBoolean("paused", false);
