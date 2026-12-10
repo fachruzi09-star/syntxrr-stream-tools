@@ -110,6 +110,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   hudButtonSize: 48,
   hudOpacity: 92,
   hudPosition: 'right',
+  hudPanelOverview: true,
   hudPanelChat: true,
   hudPanelSoundboard: true,
   hudPanelMusic: true,

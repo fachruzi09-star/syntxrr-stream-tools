@@ -374,6 +374,7 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
                 SNAPSHOT_HOLDER.publish(status, message, streaming, bitrateKbps,
                         CAPTURE_DIAGNOSTICS.snapshot(), reqAudio, actAudio, fbActive, fbReason,
                         curMicMuted, curMicGain, curMicControlSupported);
+        FloatingCompanionPlugin.syncModeBStatusToHud(snapshot);
         Listener listener = listenerRef.get();
         if (listener != null) {
             MAIN.post(() -> listener.onModeBStreamState(snapshot));

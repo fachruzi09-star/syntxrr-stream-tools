@@ -64,9 +64,26 @@ export interface FloatingHudStatusResult {
 // Floating HUD model (native overlay panel content)
 // =========================================================================
 
-export type HudPanelId = 'chat' | 'soundboard' | 'music' | 'mixer';
+export type HudPanelId = 'overview' | 'chat' | 'soundboard' | 'music' | 'mixer';
 export type HudChatTab = 'chat' | 'gift' | 'like' | 'follow';
 export type HudStatusTone = 'ok' | 'warn' | 'off';
+
+export interface HudMetricItem {
+  label: string;
+  value: string;
+  tone?: HudStatusTone;
+}
+
+export interface HudSectionItem {
+  label: string;
+  value: string;
+  tone?: HudStatusTone;
+}
+
+export interface HudSectionModel {
+  title: string;
+  items: HudSectionItem[];
+}
 
 export interface HudRowModel {
   label: string;
@@ -105,7 +122,7 @@ export interface HudButtonModel {
   active?: boolean;
 }
 
-/** Grid tombol persegi (mis. Soundboard 4 kolom). */
+/** Grid tombol persegi (mis. Soundboard 3/4 kolom). */
 export interface HudGridModel {
   columns: number;
   items: HudButtonModel[];
@@ -114,9 +131,19 @@ export interface HudGridModel {
 export interface HudStateModel {
   panel: HudPanelId;
   title: string;
+  subtitle?: string;
   status: { text: string; tone: HudStatusTone };
+  alert?: { text: string; tone: HudStatusTone };
+  metrics?: HudMetricItem[];
+  sections?: HudSectionModel[];
   tabs?: HudTabModel[];
   activeTab?: string;
+  paused?: boolean;
+  unreadCount?: number;
+  tabCounts?: Partial<Record<HudChatTab, number>>;
+  mode?: 'mode_a' | 'mode_b';
+  routeLabel?: string;
+  micControlSupported?: boolean;
   buttons?: HudButtonModel[];
   grid?: HudGridModel;
   sliders?: HudSliderModel[];
@@ -731,6 +758,8 @@ export interface FloatingHudOptions {
   opacity?: number;
   /** Sisi layar tempat bubble menempel. */
   position?: 'left' | 'right';
+  /** Apakah kartu LIVE Overview disertakan sebagai beranda utama HUD. */
+  includeOverview?: boolean;
   /** Daftar panel HUD yang aktif sesuai preferensi Settings. */
   enabledPanels?: HudPanelId[];
 }

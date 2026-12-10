@@ -130,6 +130,7 @@ export interface AppSettings {
   hudButtonSize?: number; // 40–64 (dp)
   hudOpacity?: number; // 30–100 (%)
   hudPosition?: HudPosition;
+  hudPanelOverview?: boolean;
   hudPanelChat?: boolean;
   hudPanelSoundboard?: boolean;
   hudPanelMusic?: boolean;

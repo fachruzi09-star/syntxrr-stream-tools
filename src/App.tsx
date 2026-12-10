@@ -174,6 +174,7 @@ import {
   buildChatModel,
   buildMixerModel,
   buildMusicModel,
+  buildOverviewModel,
   buildSoundboardModel,
   hudEventSourceStatus,
 } from './services/hudController';
@@ -3289,7 +3290,7 @@ export default function App() {
   useEffect(() => {
     if (!isNativeAndroidPlatform || loading) return;
     const opts = resolveFloatingHudOptionsFromSettings(settings);
-    const sig = `${opts.sizeDp}|${opts.opacity}|${opts.position}|${(opts.enabledPanels ?? []).join(',')}`;
+    const sig = `${opts.sizeDp}|${opts.opacity}|${opts.position}|${opts.includeOverview !== false}|${(opts.enabledPanels ?? []).join(',')}`;
     if (lastSyncedHudAppearanceRef.current === sig) return;
     lastSyncedHudAppearanceRef.current = sig;
     void updateFloatingHud(opts).catch(() => {});
@@ -3299,6 +3300,7 @@ export default function App() {
     settings.hudButtonSize,
     settings.hudOpacity,
     settings.hudPosition,
+    settings.hudPanelOverview,
     settings.hudPanelChat,
     settings.hudPanelSoundboard,
     settings.hudPanelMusic,
@@ -3804,6 +3806,19 @@ export default function App() {
       const handlers = hudCommandHandlersRef.current;
 
       switch (action) {
+        case 'hud.openPanel': {
+          if (
+            id === 'overview' ||
+            id === 'chat' ||
+            id === 'soundboard' ||
+            id === 'music' ||
+            id === 'mixer'
+          ) {
+            setHudPanel(id);
+            if (id === 'chat' && !hudPausedRef.current) setHudUnread(0);
+          }
+          return;
+        }
         case 'chat.tab':
           if (id) setHudChatTab(id as HudChatTab);
           setHudUnread(0);
@@ -3852,6 +3867,26 @@ export default function App() {
         case 'mixer.music':
           handlers.musicVolume(Number(value) || 0);
           return;
+        case 'mixer.micGain': {
+          const clampedGain = Math.max(0, Math.min(200, Math.round(Number(value) || 0)));
+          const prevGain = settingsRef.current.micGain ?? 100;
+          if (clampedGain !== prevGain) {
+            void handleUpdateSettings({
+              ...settingsRef.current,
+              micGain: clampedGain,
+            });
+          } else if (
+            payload.handledByNative !== true &&
+            isModeBOperatingMode(settingsRef.current.operatingMode) &&
+            isModeBSessionActive(modeBStatusRef.current)
+          ) {
+            void setModeBMicConfig({
+              muted: deckMicMutedRef.current,
+              gainPercent: clampedGain,
+            });
+          }
+          return;
+        }
         case 'mic.mute': {
           const nextMuted =
             typeof value === 'number' ? value > 0 : !deckMicMutedRef.current;
@@ -3905,6 +3940,65 @@ export default function App() {
   const buildHudModelFor = useCallback(
     (panel: HudPanelId): HudStateModel => {
       const chatEvents = hudChatPaused ? hudPausedSnapshot ?? hudEvents : hudEvents;
+      const enabledQuickPanels: HudPanelId[] = [];
+      if (settings.hudPanelChat !== false) enabledQuickPanels.push('chat');
+      if (settings.hudPanelSoundboard !== false) enabledQuickPanels.push('soundboard');
+      if (settings.hudPanelMusic !== false) enabledQuickPanels.push('music');
+      if (settings.hudPanelMixer !== false) enabledQuickPanels.push('mixer');
+
+      if (panel === 'overview') {
+        const activeModeBRoute = modeBStatus.activeAudioRoute ?? settings.modeBAudioSource ?? 'mix';
+        const effectiveModeBMicMuted = modeBStatus.micMuted ?? deckMicMuted;
+        const effectiveModeBMicGain = modeBStatus.micGain ?? settings.micGain ?? 100;
+        const effectiveOverviewMusicError =
+          srState.lastError || (audioEngineState.currentTrackId ? audioEngineState.error : null);
+        return buildOverviewModel({
+          operatingMode: settings.operatingMode,
+          modeASessionMode,
+          connectionState: tiktokStatus.state,
+          connectionMethod: tiktokStatus.connectionMethod,
+          roomStatus: tiktokStatus.roomStatus,
+          tiktokUsername: settings.tiktokUsername || tiktokStatus.username,
+          viewerCount: tiktokStatus.viewerCount,
+          totalLikeCount: tiktokStatus.totalLikeCount,
+          events: hudEvents,
+          unreadCount: hudUnread,
+          tiktokErrorMessage: tiktokStatus.state === 'error' ? tiktokStatus.message : null,
+          modeBStatus: modeBStatus.status,
+          modeBMessage: modeBStatus.message,
+          modeBBitrateKbps: modeBStatus.bitrateKbps,
+          modeBOutputFps: modeBStatus.outputFps,
+          modeBOutputWidth: modeBStatus.outputWidth,
+          modeBOutputHeight: modeBStatus.outputHeight,
+          modeBActiveRoute: activeModeBRoute,
+          modeBAudioFallbackActive: modeBStatus.audioFallbackActive,
+          modeBMicMuted: effectiveModeBMicMuted,
+          modeBMicGain: effectiveModeBMicGain,
+          modeBMicControlSupported: modeBStatus.micControlSupported,
+          nowPlaying: effectiveNowPlayingSong
+            ? {
+                title: effectiveNowPlayingSong.title,
+                artist: effectiveNowPlayingSong.artist,
+                requester:
+                  srState.currentTrack?.requester || effectiveNowPlayingSong.requesterName,
+              }
+            : null,
+          musicIsPlaying: effectiveIsPlayingMusic,
+          musicMuted: musicMuted || srState.muted,
+          musicVolumePercent: Math.round(musicVolumeUnit * 100),
+          sfxVolumePercent: Math.round(soundboardVolumeUnit * 100),
+          ttsVolumePercent: Math.round(ttsVolumeUnit * 100),
+          queueCount: combinedUnifiedQueue
+            .filter(
+              (item) =>
+                item.status === 'approved' || item.status === 'pending' || item.status === 'playing'
+            )
+            .filter((item) => item.id !== effectiveNowPlayingSong?.id).length,
+          musicErrorMessage: effectiveOverviewMusicError,
+          enabledPanels: enabledQuickPanels,
+        });
+      }
+
       if (panel === 'chat') {
         return buildChatModel(
           chatEvents,
@@ -3984,18 +4078,26 @@ export default function App() {
           errorMessage: effectiveHudError,
         });
       }
-      if (isModeBOperatingMode(settings.operatingMode) && isModeBSessionActive(modeBStatus)) {
+      if (isModeBOperatingMode(settings.operatingMode)) {
         const activeRoute = modeBStatus.activeAudioRoute ?? settings.modeBAudioSource ?? 'mix';
+        const effectiveMicMuted = modeBStatus.micMuted ?? deckMicMuted;
+        const effectiveMicGain = modeBStatus.micGain ?? settings.micGain ?? 100;
+        const sessionActive = isModeBSessionActive(modeBStatus);
         if (activeRoute === 'microphone' || activeRoute === 'mix') {
-          const effectiveMicMuted = modeBStatus.micMuted ?? deckMicMuted;
-          const effectiveMicGain = modeBStatus.micGain ?? settings.micGain ?? 100;
           const isMix = activeRoute === 'mix';
           return buildMixerModel({
-            available: true,
-            metering: true,
+            available: false,
+            metering: false,
             muted: effectiveMicMuted,
-            level: effectiveMicMuted ? 0 : Math.min(100, Math.round(effectiveMicGain / 2)),
-            reason: effectiveMicMuted
+            level: 0,
+            operatingMode: settings.operatingMode,
+            activeAudioRoute: activeRoute,
+            audioFallbackActive: modeBStatus.audioFallbackActive,
+            micGain: effectiveMicGain,
+            micControlSupported: modeBStatus.micControlSupported,
+            reason: !sessionActive
+              ? 'Encoder Mode B standby. Nilai mute & gain akan diterapkan saat sesi dimulai.'
+              : effectiveMicMuted
               ? isMix
                 ? 'Mikrofon di-mute pada rute Campuran; audio internal perangkat tetap aktif.'
                 : 'Mikrofon encoder RTMP Mode B sedang di-mute.'
@@ -4012,6 +4114,11 @@ export default function App() {
           metering: false,
           muted: false,
           level: 0,
+          operatingMode: settings.operatingMode,
+          activeAudioRoute: activeRoute,
+          audioFallbackActive: modeBStatus.audioFallbackActive,
+          micGain: effectiveMicGain,
+          micControlSupported: false,
           reason: 'Siaran Mode B merekam audio internal perangkat (mikrofon nonaktif).',
           musicVolume: Math.round(musicVolumeUnit * 100),
           sfxVolume: Math.round(soundboardVolumeUnit * 100),
@@ -4023,6 +4130,7 @@ export default function App() {
         metering: false,
         muted: false,
         level: 0,
+        operatingMode: settings.operatingMode,
         musicVolume: Math.round(musicVolumeUnit * 100),
         sfxVolume: Math.round(soundboardVolumeUnit * 100),
         ttsVolume: Math.round(ttsVolumeUnit * 100),
@@ -4035,6 +4143,12 @@ export default function App() {
       hudChatTab,
       hudUnread,
       tiktokStatus.state,
+      tiktokStatus.connectionMethod,
+      tiktokStatus.roomStatus,
+      tiktokStatus.username,
+      tiktokStatus.viewerCount,
+      tiktokStatus.totalLikeCount,
+      tiktokStatus.message,
       modeASessionMode,
       soundboardItems,
       hudPlayingSoundId,
@@ -4056,6 +4170,11 @@ export default function App() {
       settings.operatingMode,
       settings.modeBAudioSource,
       settings.micGain,
+      settings.tiktokUsername,
+      settings.hudPanelChat,
+      settings.hudPanelSoundboard,
+      settings.hudPanelMusic,
+      settings.hudPanelMixer,
       modeBStatus,
       deckMicMuted,
     ]
@@ -4066,6 +4185,7 @@ export default function App() {
   const sendHudSnapshot = useCallback(() => {
     if (!isNativeAndroidPlatform) return;
     const panels = {
+      overview: buildHudModelFor('overview'),
       chat: buildHudModelFor('chat'),
       soundboard: buildHudModelFor('soundboard'),
       music: buildHudModelFor('music'),
@@ -4809,6 +4929,7 @@ export default function App() {
         open={isHudPanelOpen}
         onClose={() => setIsHudPanelOpen(false)}
         bubbleSide={(settings.hudPosition ?? 'right') as 'left' | 'right'}
+        includeOverview={settings.hudPanelOverview !== false}
         enabledPanels={hudPanels}
         alerts={alertHistory}
         sounds={soundboardItems}
@@ -4830,9 +4951,21 @@ export default function App() {
         queueCount={combinedUnifiedQueue.filter((s) => s.status === 'approved' || s.status === 'pending').length}
         masterVolume={unitVolumeToPercent(settings.audioVolume, 0.85)}
         soundboardVolume={unitVolumeToPercent(settings.soundboardVolume, 0.85)}
+        ttsVolume={unitVolumeToPercent(ttsConfig.volume, 0.9)}
+        onTtsVolumeChange={handleHudTtsVolume}
         micGain={Math.max(0, Math.min(200, Math.round(settings.micGain ?? 100)))}
+        micMuted={modeBStatus.micMuted ?? deckMicMuted}
+        onToggleMicMute={() => {
+          void handleDeckToggleMicMute();
+        }}
         onMixerChange={handleHudMixerChange}
         operatingMode={settings.operatingMode}
+        modeASessionMode={modeASessionMode}
+        tiktokStatus={tiktokStatus}
+        tiktokUsername={settings.tiktokUsername || tiktokStatus.username}
+        modeBStatus={modeBStatus}
+        modeBAudioSource={modeBStatus.activeAudioRoute ?? settings.modeBAudioSource ?? 'mix'}
+        unreadCount={hudUnread}
         isNativeAndroid={isNativeAndroidPlatform}
         companionRunning={companionRunning}
         onToggleCompanion={() => {

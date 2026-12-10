@@ -1,14 +1,15 @@
 /**
  * FloatingHudPanel.tsx
  *
- * Launcher + panel untuk bubble Floating HUD native (D+ Flagship Tokenized).
- * - Bubble adalah master toggle. Membuka launcher enam ikon kompak di sisi layar bubble.
- * - Tidak ada backdrop penuh layar, tidak ada dimming, tidak ada modal takeover.
+ * Launcher + panel fallback web untuk Floating HUD (D+ Flagship Tokenized).
+ * - Bubble adalah master toggle. Membuka launcher kompak dengan LIVE Overview hero + panel alat.
+ * - Tidak ada backdrop penuh layar, tidak ada dimming, tidak ada modal takeover, dan tanpa tombol Stop LIVE.
  * - Membungkus state/handler yang sudah ada di App.tsx tanpa duplikasi logika.
  */
 
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   MessageCircle,
   Music2,
   SlidersHorizontal,
@@ -19,6 +20,8 @@ import {
   Pause,
   Volume2,
   VolumeX,
+  Mic,
+  MicOff,
   Gift,
   Heart,
   UserPlus,
@@ -28,15 +31,26 @@ import {
   Disc3,
 } from 'lucide-react';
 import type { SongRequestState } from '../services/songRequestEngine';
+import type { ModeBStreamSnapshot } from '../services/nativeStreamingBridge';
 import {
   isModeAOperatingMode,
   type AlertEvent,
+  type ModeASessionMode,
+  type ModeBAudioSource,
   type OperatingMode,
   type SongRequest,
   type SoundboardItem,
+  type TikTokConnectorStatus,
 } from '../types';
 
-export type HudPanelId = 'chat' | 'soundboard' | 'music' | 'mixer' | 'live' | 'settings';
+export type HudPanelId =
+  | 'overview'
+  | 'chat'
+  | 'soundboard'
+  | 'music'
+  | 'mixer'
+  | 'live'
+  | 'settings';
 
 /** Field pengaturan audio yang boleh diubah dari panel mixer. */
 export type HudMixerKey = 'audioVolume' | 'soundboardVolume' | 'micGain';
@@ -46,6 +60,7 @@ export interface FloatingHudPanelProps {
   onClose: () => void;
   /** Sisi layar tempat bubble native berlabuh; launcher mengikuti sisi ini. */
   bubbleSide?: 'left' | 'right';
+  includeOverview?: boolean;
   /** Panel yang diizinkan oleh pengaturan (hudPanelChat, hudPanelSoundboard, ...). */
   enabledPanels: HudPanelId[];
   alerts: AlertEvent[];
@@ -65,9 +80,19 @@ export interface FloatingHudPanelProps {
   queueCount: number;
   masterVolume: number;
   soundboardVolume: number;
+  ttsVolume?: number;
+  onTtsVolumeChange?: (percent: number) => void;
   micGain: number;
+  micMuted?: boolean;
+  onToggleMicMute?: () => void;
   onMixerChange: (key: HudMixerKey, value: number) => void;
   operatingMode: OperatingMode;
+  modeASessionMode?: ModeASessionMode;
+  tiktokStatus?: TikTokConnectorStatus;
+  tiktokUsername?: string;
+  modeBStatus?: ModeBStreamSnapshot;
+  modeBAudioSource?: ModeBAudioSource;
+  unreadCount?: number;
   isNativeAndroid: boolean;
   companionRunning: boolean;
   onToggleCompanion: () => void;
@@ -78,6 +103,7 @@ const PANEL_META: Record<
   HudPanelId,
   { label: string; icon: React.ComponentType<{ className?: string }> }
 > = {
+  overview: { label: 'Overview', icon: Activity },
   chat: { label: 'Chat', icon: MessageCircle },
   soundboard: { label: 'SFX', icon: Volume2 },
   music: { label: 'Music', icon: Music2 },
@@ -98,10 +124,17 @@ function clampPercent(value: number, min = 0, max = 100) {
   return Math.min(max, Math.max(min, Math.round(value)));
 }
 
+function formatAudioRouteLabel(route?: string): string {
+  if (route === 'internal') return 'Internal Saja';
+  if (route === 'microphone') return 'Mikrofon Saja';
+  return 'Mix (Mic + Internal)';
+}
+
 export const FloatingHudPanel: React.FC<FloatingHudPanelProps> = ({
   open,
   onClose,
   bubbleSide = 'right',
+  includeOverview = true,
   enabledPanels,
   alerts,
   sounds,
@@ -120,20 +153,40 @@ export const FloatingHudPanel: React.FC<FloatingHudPanelProps> = ({
   queueCount,
   masterVolume,
   soundboardVolume,
+  ttsVolume = 90,
+  onTtsVolumeChange,
   micGain,
+  micMuted = false,
+  onToggleMicMute,
   onMixerChange,
   operatingMode,
+  modeASessionMode,
+  tiktokStatus,
+  tiktokUsername,
+  modeBStatus,
+  modeBAudioSource = 'mix',
+  unreadCount = 0,
   isNativeAndroid,
   companionRunning,
   onToggleCompanion,
   onOpenSettingsPage,
 }) => {
-  const availablePanels = useMemo(
-    () => (enabledPanels.length > 0 ? enabledPanels : (['chat'] as HudPanelId[])),
+  const toolPanels = useMemo(
+    () =>
+      enabledPanels.filter(
+        (panel) => panel !== 'overview' && panel !== 'live' && panel !== 'settings'
+      ),
     [enabledPanels]
   );
+
+  const availablePanels = useMemo(() => {
+    const base = toolPanels.length > 0 ? toolPanels : (['chat'] as HudPanelId[]);
+    return includeOverview ? (['overview', ...base] as HudPanelId[]) : base;
+  }, [includeOverview, toolPanels]);
+
   const [activePanel, setActivePanel] = useState<HudPanelId | null>(null);
   const [mutedVolume, setMutedVolume] = useState<number | null>(null);
+  const [chatTab, setChatTab] = useState<'all' | 'chat' | 'gift' | 'like' | 'follow'>('all');
 
   useEffect(() => {
     if (!open) setActivePanel(null);
@@ -145,13 +198,32 @@ export const FloatingHudPanel: React.FC<FloatingHudPanelProps> = ({
     }
   }, [availablePanels, activePanel]);
 
+  const quickSounds = useMemo(
+    () =>
+      sounds
+        .filter((s) => s.isFavorite || s.isQuickSlot)
+        .concat(sounds.filter((s) => !s.isFavorite && !s.isQuickSlot))
+        .slice(0, 12),
+    [sounds]
+  );
+
+  const filteredAlerts = useMemo(() => {
+    const base =
+      chatTab === 'all'
+        ? alerts
+        : alerts.filter((item) =>
+            chatTab === 'follow'
+              ? item.type === 'follow' || item.type === 'follower'
+              : item.type === chatTab
+          );
+    return base.slice(0, 16);
+  }, [alerts, chatTab]);
+
   if (!open) return null;
 
-  const quickSounds = sounds
-    .filter((s) => s.isFavorite)
-    .concat(sounds.filter((s) => !s.isFavorite))
-    .slice(0, 6);
-  const recentAlerts = alerts.slice(0, 12);
+  const isModeA = isModeAOperatingMode(operatingMode);
+  const effectiveRoute = modeBStatus?.activeAudioRoute ?? modeBAudioSource;
+  const modeBMicSupported = !isModeA && effectiveRoute !== 'internal';
 
   const handleMuteToggle = () => {
     const currentPercent = clampPercent(masterVolume, 0, 100);
@@ -168,15 +240,206 @@ export const FloatingHudPanel: React.FC<FloatingHudPanelProps> = ({
 
   const renderPanel = () => {
     switch (activePanel) {
+      case 'overview': {
+        if (isModeA) {
+          const connState = tiktokStatus?.state ?? 'disconnected';
+          const roomStatus = tiktokStatus?.roomStatus ?? 'unknown';
+          const isConnected = connState === 'connected_direct' || connState === 'connected_euler';
+          const isRoomLive = isConnected && roomStatus === 'live';
+          const targetUser = (tiktokUsername || tiktokStatus?.username || '').replace(/^@+/, '').trim();
+          const statusLabel =
+            modeASessionMode === 'without_live_connection'
+              ? 'Companion Lokal'
+              : isRoomLive
+              ? 'Sedang LIVE'
+              : isConnected
+              ? roomStatus === 'not_found'
+                ? 'Room Tidak Ditemukan'
+                : roomStatus === 'unreadable'
+                ? 'Room Tidak Terbaca'
+                : 'Koneksi Siap · Belum LIVE'
+              : connState === 'waiting_for_live'
+              ? 'Menunggu LIVE'
+              : connState === 'error'
+              ? 'Gagal Terhubung'
+              : 'Standby';
+          const toneClass = isRoomLive
+            ? 'bg-emerald-500/20 text-emerald-300'
+            : isConnected || connState === 'waiting_for_live'
+            ? 'bg-amber-500/20 text-amber-300'
+            : connState === 'error'
+            ? 'bg-rose-500/20 text-rose-300'
+            : 'bg-[var(--app-surface-muted)] text-[var(--app-text-muted)]';
+
+          return (
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-[var(--app-text)] truncate">
+                  {targetUser ? `@${targetUser}` : 'Mode A · TikTok Companion'}
+                </span>
+                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${toneClass}`}>
+                  {statusLabel}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <div className="rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] px-2.5 py-2">
+                  <div className="text-[10px] text-[var(--app-text-muted)]">Penonton</div>
+                  <div className="text-sm font-bold font-mono-num text-[var(--app-text)]">
+                    {typeof tiktokStatus?.viewerCount === 'number' &&
+                    (isRoomLive || tiktokStatus.viewerCount > 0)
+                      ? tiktokStatus.viewerCount.toLocaleString('id-ID')
+                      : '—'}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] px-2.5 py-2">
+                  <div className="text-[10px] text-[var(--app-text-muted)]">Total Like</div>
+                  <div className="text-sm font-bold font-mono-num text-[var(--app-text)]">
+                    {typeof tiktokStatus?.totalLikeCount === 'number' &&
+                    (isRoomLive || tiktokStatus.totalLikeCount > 0)
+                      ? tiktokStatus.totalLikeCount.toLocaleString('id-ID')
+                      : '—'}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] px-2.5 py-2">
+                  <div className="text-[10px] text-[var(--app-text-muted)]">Event Masuk</div>
+                  <div className="text-xs font-bold font-mono-num text-[var(--app-text)]">
+                    {alerts.length}
+                    {unreadCount > 0 ? ` (+${unreadCount})` : ''}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] px-2.5 py-2">
+                  <div className="text-[10px] text-[var(--app-text-muted)]">Musik</div>
+                  <div className="text-xs font-bold text-[var(--app-text)] truncate">
+                    {nowPlaying ? nowPlaying.title : queueCount > 0 ? `${queueCount} antre` : 'Idle'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                {toolPanels.map((panel) => {
+                  const meta = PANEL_META[panel];
+                  return (
+                    <button
+                      key={panel}
+                      type="button"
+                      onClick={() => setActivePanel(panel)}
+                      className="min-h-[38px] px-2.5 rounded-xl bg-[var(--app-surface-muted)] hover:bg-[var(--app-surface-hover)] border border-[var(--app-border)] text-[11px] font-semibold text-[var(--app-text)] transition-colors"
+                    >
+                      Buka {meta.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        }
+
+        const bStatus = modeBStatus?.status ?? 'idle';
+        const isBLive = bStatus === 'live';
+        const bBadgeClass = isBLive
+          ? 'bg-emerald-500/20 text-emerald-300'
+          : bStatus === 'error' || bStatus === 'capture_lost'
+          ? 'bg-rose-500/20 text-rose-300'
+          : bStatus === 'connecting' || bStatus === 'starting' || bStatus === 'reshare_waiting'
+          ? 'bg-amber-500/20 text-amber-300'
+          : 'bg-[var(--app-surface-muted)] text-[var(--app-text-muted)]';
+        const routeLabel = formatAudioRouteLabel(effectiveRoute);
+        const videoOut =
+          modeBStatus?.outputWidth && modeBStatus?.outputHeight
+            ? `${modeBStatus.outputWidth}x${modeBStatus.outputHeight}${
+                modeBStatus.outputFps ? ` · ${modeBStatus.outputFps}fps` : ''
+              }`
+            : modeBStatus?.outputFps
+            ? `${modeBStatus.outputFps} fps`
+            : '—';
+
+        return (
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold text-[var(--app-text)]">
+                Mode B · RTMP Encoder
+              </span>
+              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${bBadgeClass}`}>
+                {bStatus.toUpperCase()}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5">
+              <div className="rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] px-2.5 py-2">
+                <div className="text-[10px] text-[var(--app-text-muted)]">Bitrate</div>
+                <div className="text-xs font-bold font-mono-num text-[var(--app-text)]">
+                  {modeBStatus && modeBStatus.bitrateKbps > 0
+                    ? `${modeBStatus.bitrateKbps} kbps`
+                    : '—'}
+                </div>
+              </div>
+              <div className="rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] px-2.5 py-2">
+                <div className="text-[10px] text-[var(--app-text-muted)]">Video Out</div>
+                <div className="text-xs font-bold font-mono-num text-[var(--app-text)]">
+                  {videoOut}
+                </div>
+              </div>
+              <div className="col-span-2 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] px-2.5 py-2">
+                <div className="text-[10px] text-[var(--app-text-muted)]">Rute Audio</div>
+                <div className="text-xs font-semibold text-[var(--app-text)]">
+                  {routeLabel}
+                  {modeBStatus?.audioFallbackActive ? ' (Fallback)' : ''}
+                </div>
+              </div>
+            </div>
+
+            {modeBMicSupported && onToggleMicMute && (
+              <button
+                type="button"
+                onClick={onToggleMicMute}
+                className={`w-full min-h-[40px] px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
+                  micMuted
+                    ? 'bg-rose-950/60 border-rose-700 text-rose-200'
+                    : 'bg-[var(--app-surface-elevated)] border-[var(--app-border)] text-[var(--app-text)]'
+                }`}
+              >
+                {micMuted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+                <span>{micMuted ? 'Unmute Mic' : 'Mute Mic'}</span>
+              </button>
+            )}
+          </div>
+        );
+      }
+
       case 'chat':
         return (
           <div className="space-y-2">
-            {recentAlerts.length === 0 ? (
+            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pb-1">
+              {(
+                [
+                  { id: 'all', label: `Semua (${alerts.length})` },
+                  { id: 'chat', label: 'Chat' },
+                  { id: 'gift', label: 'Gift' },
+                  { id: 'like', label: 'Like' },
+                  { id: 'follow', label: 'Follow' },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setChatTab(tab.id)}
+                  className={`shrink-0 px-2.5 py-1 rounded-lg text-[10px] font-semibold border transition-colors ${
+                    chatTab === tab.id
+                      ? 'bg-[var(--app-accent)] border-[var(--app-accent)] text-[var(--app-accent-ink)]'
+                      : 'bg-[var(--app-surface-muted)] border-[var(--app-border)] text-[var(--app-text-secondary)]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+            {filteredAlerts.length === 0 ? (
               <p className="text-xs text-[var(--app-text-muted)] leading-relaxed">
                 Belum ada event masuk. Chat, gift, dan follow akan muncul di sini setelah Mode A menerima event.
               </p>
             ) : (
-              recentAlerts.map((event) => (
+              filteredAlerts.map((event) => (
                 <div
                   key={event.id}
                   className="flex items-start gap-2 text-xs py-1.5 border-b border-[var(--app-border)] last:border-b-0"
@@ -205,15 +468,15 @@ export const FloatingHudPanel: React.FC<FloatingHudPanelProps> = ({
                 Belum ada sound. Tambahkan lewat Studio → Soundboard.
               </p>
             ) : (
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-3 gap-1.5">
                 {quickSounds.map((sound) => (
                   <button
                     key={sound.id}
                     type="button"
                     onClick={() => onPlaySound(sound.id)}
-                    className="min-h-[44px] px-3 py-2 rounded-xl bg-[var(--app-surface-muted)] hover:bg-[var(--app-surface-hover)] border border-[var(--app-border)] hover:border-[var(--app-accent-border)] text-left transition-colors"
+                    className="min-h-[46px] px-2 py-1.5 rounded-xl bg-[var(--app-surface-muted)] hover:bg-[var(--app-surface-hover)] border border-[var(--app-border)] hover:border-[var(--app-accent-border)] text-left transition-colors"
                   >
-                    <span className="block text-xs font-semibold text-[var(--app-text)] truncate">
+                    <span className="block text-[11px] font-semibold text-[var(--app-text)] truncate">
                       {sound.name}
                     </span>
                     <span className="block text-[10px] font-mono-num text-[var(--app-text-muted)]">
@@ -224,7 +487,7 @@ export const FloatingHudPanel: React.FC<FloatingHudPanelProps> = ({
               </div>
             )}
             <p className="text-[10px] text-[var(--app-text-muted)] pt-0.5 leading-relaxed">
-              Slot dan isi sound dikelola terpusat di Studio.
+              Favorit & quick-slot diprioritaskan; semua pad Studio tetap dapat dipicu.
             </p>
           </div>
         );
@@ -325,52 +588,48 @@ export const FloatingHudPanel: React.FC<FloatingHudPanelProps> = ({
               </p>
             )}
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+            <div className="grid grid-cols-4 gap-1.5">
               <button
                 type="button"
                 onClick={() => onPrevTrack?.()}
                 disabled={!onPrevTrack}
-                className="min-h-[38px] px-2 rounded-xl bg-[var(--app-surface-muted)] hover:bg-[var(--app-surface-hover)] disabled:opacity-50 border border-[var(--app-border)] text-[var(--app-text)] text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors"
+                className="min-h-[42px] px-2 rounded-xl bg-[var(--app-surface-muted)] hover:bg-[var(--app-surface-hover)] disabled:opacity-50 border border-[var(--app-border)] text-[var(--app-text)] flex items-center justify-center transition-colors"
                 aria-label="Lagu sebelumnya"
               >
-                <SkipBack className="w-3.5 h-3.5" />
-                <span>Prev</span>
+                <SkipBack className="w-4 h-4" />
               </button>
 
               <button
                 type="button"
                 onClick={onTogglePlayMusic}
                 disabled={!nowPlaying && queueCount === 0}
-                className="min-h-[38px] px-2 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] disabled:bg-[var(--app-surface-elevated)] disabled:text-[var(--app-text-muted)] text-[var(--app-accent-ink)] text-[11px] font-bold flex items-center justify-center gap-1 transition-colors"
+                className="min-h-[42px] px-2 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] disabled:bg-[var(--app-surface-elevated)] disabled:text-[var(--app-text-muted)] text-[var(--app-accent-ink)] flex items-center justify-center transition-colors"
                 aria-label={isPlayingMusic ? 'Jeda musik' : 'Putar musik'}
               >
-                {isPlayingMusic ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                <span>{isPlayingMusic ? 'Pause' : 'Play'}</span>
+                {isPlayingMusic ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
               </button>
 
               <button
                 type="button"
                 onClick={() => onNextTrack?.()}
                 disabled={!onNextTrack || (!nowPlaying && queueCount === 0)}
-                className="min-h-[38px] px-2 rounded-xl bg-[var(--app-surface-muted)] hover:bg-[var(--app-surface-hover)] disabled:opacity-50 border border-[var(--app-border)] text-[var(--app-text)] text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors"
+                className="min-h-[42px] px-2 rounded-xl bg-[var(--app-surface-muted)] hover:bg-[var(--app-surface-hover)] disabled:opacity-50 border border-[var(--app-border)] text-[var(--app-text)] flex items-center justify-center transition-colors"
                 aria-label="Lagu berikutnya"
               >
-                <SkipForward className="w-3.5 h-3.5" />
-                <span>Next</span>
+                <SkipForward className="w-4 h-4" />
               </button>
 
               <button
                 type="button"
                 onClick={() => (onToggleMusicMute ? onToggleMusicMute() : handleMuteToggle())}
-                className={`min-h-[38px] px-2 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1 transition-colors ${
+                className={`min-h-[42px] px-2 rounded-xl border flex items-center justify-center transition-colors ${
                   musicMuted
                     ? 'bg-rose-950/60 border-rose-700 text-rose-200'
                     : 'bg-[var(--app-surface-muted)] border-[var(--app-border)] text-[var(--app-text)] hover:bg-[var(--app-surface-hover)]'
                 }`}
                 aria-label={musicMuted ? 'Unmute musik' : 'Mute musik'}
               >
-                {musicMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
-                <span>{musicMuted ? 'Unmute' : 'Mute'}</span>
+                {musicMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
               </button>
             </div>
 
@@ -412,17 +671,33 @@ export const FloatingHudPanel: React.FC<FloatingHudPanelProps> = ({
         );
       }
 
-      case 'mixer':
+      case 'mixer': {
+        const audioRows: { key: HudMixerKey; label: string; value: number; max?: number }[] = [
+          { key: 'audioVolume', label: 'Musik', value: masterVolume },
+          { key: 'soundboardVolume', label: 'Soundboard', value: soundboardVolume },
+        ];
+        if (modeBMicSupported) {
+          audioRows.push({ key: 'micGain', label: 'Mic Gain', value: micGain, max: 200 });
+        }
+
         return (
-          <div className="space-y-3.5">
-            {(
-              [
-                { key: 'audioVolume', label: 'Master', value: masterVolume },
-                { key: 'soundboardVolume', label: 'Soundboard', value: soundboardVolume },
-                { key: 'micGain', label: 'Mic Gain', value: micGain, max: 200 },
-              ] satisfies { key: HudMixerKey; label: string; value: number; max?: number }[]
-            ).map((row) => (
-              <div key={row.key} className="space-y-1.5">
+          <div className="space-y-3">
+            {!isModeA && (
+              <div className="rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] px-2.5 py-2">
+                <div className="text-[11px] font-semibold text-[var(--app-text)]">
+                  Rute Audio: {formatAudioRouteLabel(effectiveRoute)}
+                  {modeBStatus?.audioFallbackActive ? ' (Fallback)' : ''}
+                </div>
+                <div className="text-[10px] text-[var(--app-text-muted)] leading-snug mt-0.5">
+                  {effectiveRoute === 'internal'
+                    ? 'Mode internal hanya menangkap audio perangkat; kontrol mic dinonaktifkan.'
+                    : 'Mute & gain hanya mengatur mikrofon; audio internal tetap penuh.'}
+                </div>
+              </div>
+            )}
+
+            {audioRows.map((row) => (
+              <div key={row.key} className="space-y-1">
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="text-[var(--app-text-secondary)] font-medium">{row.label}</span>
                   <span className="font-mono-num font-bold text-[var(--app-accent-text)]">
@@ -440,30 +715,66 @@ export const FloatingHudPanel: React.FC<FloatingHudPanelProps> = ({
                 />
               </div>
             ))}
-            <button
-              type="button"
-              onClick={handleMuteToggle}
-              className={`w-full min-h-[44px] py-2 rounded-xl border text-xs font-bold transition-colors ${
-                masterVolume === 0
-                  ? 'bg-rose-950/60 border-rose-700 text-rose-200 hover:bg-rose-900/60'
-                  : 'bg-[var(--app-surface-elevated)] border-[var(--app-border)] text-[var(--app-text)] hover:bg-[var(--app-surface-hover)]'
-              }`}
-            >
-              <span className="inline-flex items-center gap-1.5">
-                {masterVolume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-                {masterVolume === 0 ? 'Unmute Master' : 'Mute Master'}
-              </span>
-            </button>
-            <p className="text-[10px] text-[var(--app-text-muted)] leading-relaxed">
-              Mute menurunkan volume master ke 0 pada pemutar audio aktif.
-            </p>
+
+            {onTtsVolumeChange && (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-[var(--app-text-secondary)] font-medium">TTS Donasi</span>
+                  <span className="font-mono-num font-bold text-[var(--app-accent-text)]">
+                    {clampPercent(ttsVolume, 0, 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={clampPercent(ttsVolume, 0, 100)}
+                  onChange={(e) => onTtsVolumeChange(Number(e.target.value))}
+                  className="w-full h-2 rounded-lg cursor-pointer accent-[var(--app-accent)]"
+                  aria-label="Volume TTS Donasi"
+                />
+              </div>
+            )}
+
+            {modeBMicSupported && onToggleMicMute ? (
+              <button
+                type="button"
+                onClick={onToggleMicMute}
+                className={`w-full min-h-[44px] py-2 rounded-xl border text-xs font-bold transition-colors ${
+                  micMuted
+                    ? 'bg-rose-950/60 border-rose-700 text-rose-200 hover:bg-rose-900/60'
+                    : 'bg-[var(--app-surface-elevated)] border-[var(--app-border)] text-[var(--app-text)] hover:bg-[var(--app-surface-hover)]'
+                }`}
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  {micMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                  {micMuted ? 'Unmute Mic' : 'Mute Mic'}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleMuteToggle}
+                className={`w-full min-h-[44px] py-2 rounded-xl border text-xs font-bold transition-colors ${
+                  masterVolume === 0
+                    ? 'bg-rose-950/60 border-rose-700 text-rose-200 hover:bg-rose-900/60'
+                    : 'bg-[var(--app-surface-elevated)] border-[var(--app-border)] text-[var(--app-text)] hover:bg-[var(--app-surface-hover)]'
+                }`}
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  {masterVolume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                  {masterVolume === 0 ? 'Unmute Musik' : 'Mute Musik'}
+                </span>
+              </button>
+            )}
           </div>
         );
+      }
 
       case 'live':
         return (
           <div className="space-y-3">
-            {isModeAOperatingMode(operatingMode) ? (
+            {isModeA ? (
               <>
                 <p className="text-xs text-[var(--app-text-secondary)] leading-relaxed">
                   Mode A adalah pendamping TikTok LIVE. Siaran dikendalikan oleh aplikasi TikTok resmi — tidak ada start, pause, atau stop LIVE dari sini.
@@ -524,34 +835,52 @@ export const FloatingHudPanel: React.FC<FloatingHudPanelProps> = ({
     >
       {activePanel === null ? (
         <div
-          className="pointer-events-auto grid grid-cols-3 gap-1.5 p-2 rounded-2xl bg-[var(--app-surface)]/95 backdrop-blur-md border border-[var(--app-border-strong)]"
+          className="pointer-events-auto w-[14.5rem] space-y-1.5 p-2 rounded-2xl bg-[var(--app-surface)]/95 backdrop-blur-md border border-[var(--app-border-strong)]"
           style={{ boxShadow: 'var(--app-shadow)' }}
         >
-          {availablePanels.map((panel) => {
-            const meta = PANEL_META[panel];
-            const Icon = meta.icon;
-            return (
-              <button
-                key={panel}
-                type="button"
-                onClick={() => setActivePanel(panel)}
-                aria-label={meta.label}
-                className="min-w-[52px] min-h-[46px] flex flex-col items-center justify-center gap-1 rounded-xl text-[var(--app-text-secondary)] hover:text-[var(--app-accent-text)] hover:bg-[var(--app-surface-elevated)] active:bg-[var(--app-surface-hover)] transition-colors"
-              >
-                <Icon className="w-4 h-4" />
-                <span className="text-[10px] font-medium leading-none">{meta.label}</span>
-              </button>
-            );
-          })}
+          {includeOverview && (
+            <button
+              type="button"
+              onClick={() => setActivePanel('overview')}
+              aria-label="LIVE Overview"
+              className="w-full min-h-[46px] px-3 py-2 flex items-center justify-between gap-2 rounded-xl bg-[var(--app-accent)]/15 hover:bg-[var(--app-accent)]/25 border border-[var(--app-accent-border)] text-[var(--app-text)] transition-colors"
+            >
+              <span className="flex items-center gap-2">
+                <Activity className="w-4 h-4 text-[var(--app-accent-text)]" />
+                <span className="text-xs font-bold">LIVE Overview</span>
+              </span>
+              <span className="text-[10px] font-mono-num text-[var(--app-accent-text)]">
+                {isModeA ? 'Mode A' : 'Mode B'}
+              </span>
+            </button>
+          )}
+          <div className="grid grid-cols-2 gap-1.5">
+            {toolPanels.map((panel) => {
+              const meta = PANEL_META[panel];
+              const Icon = meta.icon;
+              return (
+                <button
+                  key={panel}
+                  type="button"
+                  onClick={() => setActivePanel(panel)}
+                  aria-label={meta.label}
+                  className="min-w-[52px] min-h-[46px] flex flex-col items-center justify-center gap-1 rounded-xl text-[var(--app-text-secondary)] hover:text-[var(--app-accent-text)] hover:bg-[var(--app-surface-elevated)] active:bg-[var(--app-surface-hover)] transition-colors"
+                >
+                  <Icon className="w-4 h-4" />
+                  <span className="text-[10px] font-medium leading-none">{meta.label}</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
       ) : (
         <div
-          className="pointer-events-auto w-[18.5rem] max-w-[calc(100vw-1.5rem)] rounded-2xl bg-[var(--app-surface)]/95 backdrop-blur-md border border-[var(--app-border-strong)] overflow-hidden"
+          className="pointer-events-auto w-[19rem] max-w-[calc(100vw-1.5rem)] rounded-2xl bg-[var(--app-surface)]/95 backdrop-blur-md border border-[var(--app-border-strong)] overflow-hidden"
           style={{ boxShadow: 'var(--app-shadow)' }}
         >
           <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-[var(--app-border)] bg-[var(--app-surface-muted)]">
             <span className="text-[10px] font-bold uppercase tracking-[0.12em] text-[var(--app-accent-text)]">
-              Floating HUD
+              {PANEL_META[activePanel]?.label || 'Floating HUD'}
             </span>
             <button
               type="button"

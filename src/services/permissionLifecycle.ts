@@ -519,6 +519,7 @@ export function resolveFloatingHudOptionsFromSettings(
     | 'hudButtonSize'
     | 'hudOpacity'
     | 'hudPosition'
+    | 'hudPanelOverview'
     | 'hudPanelChat'
     | 'hudPanelSoundboard'
     | 'hudPanelMusic'
@@ -534,12 +535,13 @@ export function resolveFloatingHudOptionsFromSettings(
     ? Math.max(30, Math.min(100, Math.round(rawOpacity)))
     : 92;
   const position = settings.hudPosition === 'left' ? 'left' : 'right';
+  const includeOverview = settings.hudPanelOverview !== false;
   const enabledPanels: NonNullable<FloatingHudOptions['enabledPanels']> = [];
   if (settings.hudPanelChat !== false) enabledPanels.push('chat');
   if (settings.hudPanelSoundboard !== false) enabledPanels.push('soundboard');
   if (settings.hudPanelMusic !== false) enabledPanels.push('music');
   if (settings.hudPanelMixer !== false) enabledPanels.push('mixer');
-  return { sizeDp, opacity, position, enabledPanels };
+  return { sizeDp, opacity, position, includeOverview, enabledPanels };
 }
 
 export type PendingStartOperationKind =

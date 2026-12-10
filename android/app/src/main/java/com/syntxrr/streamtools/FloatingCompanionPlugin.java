@@ -364,6 +364,13 @@ public class FloatingCompanionPlugin extends Plugin {
         return sSharedHudManager;
     }
 
+    public static void syncModeBStatusToHud(@Nullable ModeBStreamStatusSnapshot snapshot) {
+        FloatingHudManager hud = getSharedHudManagerIfCreated();
+        if (hud != null && snapshot != null) {
+            hud.updateNativeModeBState(snapshot);
+        }
+    }
+
     /**
      * Dipanggil ketika CompanionService benar-benar dihentikan (termasuk saat Activity
      * sudah dihancurkan): lepas listener native, hentikan konektor jika masih aktif, dan
@@ -862,6 +869,9 @@ public class FloatingCompanionPlugin extends Plugin {
                 if ("soundboard.play".equals(action)) {
                     String soundId = (id != null && !id.isEmpty()) ? id : "horn";
                     handledByNative = getSharedSoundPoolManager(appContext).playLoadedOrSynth(soundId, 1.0f);
+                    if (!handledByNative && currentHud != null) {
+                        currentHud.setSoundboardError("Efek suara tidak ditemukan atau belum siap diputar.");
+                    }
                 } else if ("music.toggle".equals(action)) {
                     if (!jsInteractive) {
                         handledByNative = applyNativeMusicCommand(currentHud, "music.toggle", value);
@@ -910,10 +920,37 @@ public class FloatingCompanionPlugin extends Plugin {
                         currentHud.setTtsVolume(value);
                     }
                     handledByNative = true;
+                } else if ("mixer.micGain".equals(action)) {
+                    int clampedGain = Math.max(0, Math.min(200, value));
+                    ModeBStreamStatusSnapshot modeBSnap = ModeBStreamService.getStatusSnapshot();
+                    if (isModeBSessionActiveSnapshot(modeBSnap)
+                            && ("microphone".equals(modeBSnap.activeAudioRoute)
+                            || "mix".equals(modeBSnap.activeAudioRoute)
+                            || modeBSnap.micControlSupported)) {
+                        ModeBStreamService.SetMicConfigResult micRes =
+                                ModeBStreamService.setRuntimeMicConfig(modeBSnap.micMuted, clampedGain);
+                        handledByNative = micRes.appliedToLiveEncoder;
+                        value = micRes.micGain;
+                        if (currentHud != null) {
+                            currentHud.setModeBMicGainSlider(micRes.micGain);
+                            currentHud.updateNativeModeBState(ModeBStreamService.getStatusSnapshot());
+                        }
+                        if (plugin != null) {
+                            plugin.syncHudMixerMicStatus();
+                        } else if (currentHud != null) {
+                            syncDetachedMixerMicStatus(appContext, currentHud);
+                        }
+                    } else {
+                        if (currentHud != null) {
+                            currentHud.setModeBMicGainSlider(clampedGain);
+                        }
+                    }
                 } else if ("chat.tab".equals(action)) {
                     if (currentHud == null || !currentHud.selectChatTab(id)) {
                         return;
                     }
+                } else if ("chat.pause".equals(action) || "chat.latest".equals(action) || "hud.openPanel".equals(action)) {
+                    handledByNative = true;
                 } else if ("mic.mute".equals(action)) {
                     ModeBStreamStatusSnapshot modeBSnap = ModeBStreamService.getStatusSnapshot();
                     if (isModeBSessionActiveSnapshot(modeBSnap)) {
@@ -924,6 +961,9 @@ public class FloatingCompanionPlugin extends Plugin {
                                     ModeBStreamService.setRuntimeMicConfig(!modeBSnap.micMuted, modeBSnap.micGain);
                             handledByNative = micRes.appliedToLiveEncoder;
                             value = micRes.micMuted ? 1 : 0;
+                        }
+                        if (currentHud != null) {
+                            currentHud.updateNativeModeBState(ModeBStreamService.getStatusSnapshot());
                         }
                         if (plugin != null) {
                             plugin.syncHudMixerMicStatus();
@@ -997,18 +1037,15 @@ public class FloatingCompanionPlugin extends Plugin {
                     false,
                     false,
                     0,
-                    "Mode B: Internal",
-                    "off",
-                    "Siaran Mode B merekam audio internal perangkat (mikrofon nonaktif)."
+                    "Internal Saja",
+                    "ok",
+                    "Siaran Mode B merekam audio internal perangkat (kontrol mikrofon nonaktif)."
             );
         } else if ("microphone".equals(modeBSnap.activeAudioRoute)) {
-            int displayLevel = modeBSnap.micMuted
-                    ? 0
-                    : Math.min(100, Math.round(modeBSnap.micGain / 2.0f));
             hud.updateMixerMicState(
-                    true,
+                    false,
                     modeBSnap.micMuted,
-                    displayLevel,
+                    0,
                     modeBSnap.micMuted ? "Mode B: Mic Mute" : "Mode B: Mic " + modeBSnap.micGain + "%",
                     modeBSnap.micMuted ? "warn" : "ok",
                     modeBSnap.micMuted
@@ -1016,13 +1053,10 @@ public class FloatingCompanionPlugin extends Plugin {
                             : "Mikrofon aktif pada encoder RTMP Mode B (gain " + modeBSnap.micGain + "%)."
             );
         } else {
-            int displayLevel = modeBSnap.micMuted
-                    ? 0
-                    : Math.min(100, Math.round(modeBSnap.micGain / 2.0f));
             hud.updateMixerMicState(
-                    true,
+                    false,
                     modeBSnap.micMuted,
-                    displayLevel,
+                    0,
                     modeBSnap.micMuted ? "Mix: Mic Mute" : "Mix: Mic " + modeBSnap.micGain + "%",
                     modeBSnap.micMuted ? "warn" : "ok",
                     modeBSnap.micMuted
@@ -1347,9 +1381,11 @@ public class FloatingCompanionPlugin extends Plugin {
         Integer sizeDpOpt = call.getInt("sizeDp", 56);
         Integer opacityOpt = call.getInt("opacity", 100);
         String positionOpt = call.getString("position", "right");
+        Boolean includeOverviewOpt = call.getBoolean("includeOverview", true);
         final int sizeDp = sizeDpOpt != null ? sizeDpOpt : 56;
         final int opacity = opacityOpt != null ? opacityOpt : 100;
         final boolean alignLeft = "left".equalsIgnoreCase(positionOpt);
+        final boolean includeOverview = includeOverviewOpt == null || includeOverviewOpt;
         final List<String> enabledPanels = readEnabledPanelsOption(call);
 
         // 1. Verifikasi izin overlay terlebih dahulu
@@ -1381,9 +1417,12 @@ public class FloatingCompanionPlugin extends Plugin {
             public void run() {
                 try {
                     FloatingHudManager hudMgr = getHudManager();
+                    hudMgr.setIncludeOverview(includeOverview);
                     if (enabledPanels != null) {
                         hudMgr.setEnabledPanels(enabledPanels);
                     }
+                    hudMgr.updateNativeTikTokState(getTikTokConnector().getStateSnapshot());
+                    hudMgr.updateNativeModeBState(ModeBStreamService.getStatusSnapshot());
                     boolean shown = hudMgr.showHud(sizeDp, opacity, alignLeft);
                     JSObject ret = new JSObject();
                     ret.put("success", shown);
@@ -1408,14 +1447,21 @@ public class FloatingCompanionPlugin extends Plugin {
         Integer sizeDpOpt = call.getInt("sizeDp", 56);
         Integer opacityOpt = call.getInt("opacity", 100);
         String positionOpt = call.getString("position", "right");
+        Boolean includeOverviewOpt = call.getBoolean("includeOverview", true);
         final int sizeDp = sizeDpOpt != null ? sizeDpOpt : 56;
         final int opacity = opacityOpt != null ? opacityOpt : 100;
         final boolean alignLeft = "left".equalsIgnoreCase(positionOpt);
+        final boolean includeOverview = includeOverviewOpt == null || includeOverviewOpt;
         final List<String> enabledPanels = readEnabledPanelsOption(call);
 
         FloatingHudManager existingHud = getSharedHudManagerIfCreated();
-        if (existingHud != null && enabledPanels != null) {
-            runOnUi(() -> existingHud.setEnabledPanels(enabledPanels));
+        if (existingHud != null) {
+            runOnUi(() -> {
+                existingHud.setIncludeOverview(includeOverview);
+                if (enabledPanels != null) {
+                    existingHud.setEnabledPanels(enabledPanels);
+                }
+            });
         }
         // Belum tampil: tidak perlu membuat overlay baru, nilai akan dipakai saat showHud.
         if (existingHud == null || !existingHud.isHudVisible()) {
@@ -1433,6 +1479,7 @@ public class FloatingCompanionPlugin extends Plugin {
             public void run() {
                 try {
                     FloatingHudManager hudMgr = getHudManager();
+                    hudMgr.setIncludeOverview(includeOverview);
                     if (enabledPanels != null) {
                         hudMgr.setEnabledPanels(enabledPanels);
                     }
@@ -1570,6 +1617,7 @@ public class FloatingCompanionPlugin extends Plugin {
         FloatingHudManager hud = getSharedHudManagerIfCreated();
         if (hud != null) {
             hud.updateNativeTikTokState(connector.getStateSnapshot());
+            hud.updateNativeModeBState(ModeBStreamService.getStatusSnapshot());
             hud.renderLastKnownModel(!liveActive);
             if (hud.isHudVisible() && "mixer".equals(hud.getActivePanel())) {
                 startNativeMicMonitorIfEligible();
@@ -1604,6 +1652,7 @@ public class FloatingCompanionPlugin extends Plugin {
         }
         FloatingHudManager hud = getSharedHudManagerIfCreated();
         if (hud != null) {
+            hud.updateNativeModeBState(ModeBStreamService.getStatusSnapshot());
             if (hud.isHudVisible() && "mixer".equals(hud.getActivePanel())) {
                 syncHudMixerMicStatus();
             }

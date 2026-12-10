@@ -563,7 +563,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const sizeDp = settings.hudButtonSize ?? 48;
     const opacity = settings.hudOpacity ?? 92;
     const position = (settings.hudPosition ?? 'right') as 'left' | 'right';
-    const signature = `${sizeDp}|${opacity}|${position}|${resolvedHudPanels.join(',')}`;
+    const includeOverview = settings.hudPanelOverview !== false;
+    const signature = `${sizeDp}|${opacity}|${position}|${includeOverview}|${resolvedHudPanels.join(',')}`;
     if (hudAppearanceSignatureRef.current === signature) return;
     const isBaseline = hudAppearanceSignatureRef.current === '';
     hudAppearanceSignatureRef.current = signature;
@@ -572,9 +573,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       sizeDp,
       opacity,
       position,
+      includeOverview,
       enabledPanels: resolvedHudPanels,
     }).catch(() => {});
-  }, [settings.hudButtonSize, settings.hudOpacity, settings.hudPosition, resolvedHudPanels]);
+  }, [
+    settings.hudButtonSize,
+    settings.hudOpacity,
+    settings.hudPosition,
+    settings.hudPanelOverview,
+    resolvedHudPanels,
+  ]);
 
   const nativeAndroid = useMemo(() => isNativeAndroid(), []);
 
@@ -1133,8 +1141,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const hudPanelMenus: Array<{ id: string; name: string; detail: string; status: UiStatus }> = [
     {
+      id: 'overview',
+      name: '1. LIVE Overview',
+      detail: isEnglish
+        ? 'Mode A/B status, viewers, bitrate & quick actions.'
+        : 'Status Mode A/B, penonton, bitrate & aksi cepat.',
+      status: nativeAndroid ? (settings.hudPanelOverview !== false ? 'functional' : 'not_connected') : 'not_supported',
+    },
+    {
       id: 'chat',
-      name: '1. Chat',
+      name: '2. Chat',
       detail: isEnglish
         ? 'Chat, gifts, likes & follows.'
         : 'Chat, gift, like & follow.',
@@ -1142,7 +1158,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     },
     {
       id: 'soundboard',
-      name: '2. Soundboard',
+      name: '3. Soundboard',
       detail: isEnglish
         ? 'Studio sounds & TTS volume.'
         : 'Suara Studio & volume TTS.',
@@ -1154,7 +1170,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     },
     {
       id: 'music',
-      name: '3. Music',
+      name: '4. Music',
       detail: isEnglish
         ? 'Playback, volume & queue.'
         : 'Pemutar, volume & antrean.',
@@ -1162,10 +1178,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     },
     {
       id: 'mixer',
-      name: '4. Audio Mixer',
+      name: '5. Audio Mixer',
       detail: isEnglish
-        ? 'Mic mute & music/SFX/TTS levels.'
-        : 'Mute mic & slider musik/SFX/TTS.',
+        ? 'Mode A/B mic mute, gain & music/SFX/TTS levels.'
+        : 'Mute & gain mic Mode B serta slider musik/SFX/TTS.',
       status: nativeAndroid ? (settings.hudPanelMixer !== false ? 'functional' : 'not_connected') : 'not_supported',
     },
   ];
@@ -1865,6 +1881,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <div className="grid grid-cols-2 gap-1.5">
                     {(
                       [
+                        { key: 'hudPanelOverview', label: 'LIVE Overview' },
                         { key: 'hudPanelChat', label: 'Chat' },
                         { key: 'hudPanelSoundboard', label: 'Soundboard' },
                         { key: 'hudPanelMusic', label: 'Music' },
@@ -1884,7 +1901,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               ? `Show ${panel.label} menu`
                               : `Tampilkan menu ${panel.label}`
                           }
-                          checked={!!settings[panel.key]}
+                          checked={settings[panel.key] !== false}
                           onChange={(value) => handleUpdate(panel.key, value)}
                         />
                       </div>
