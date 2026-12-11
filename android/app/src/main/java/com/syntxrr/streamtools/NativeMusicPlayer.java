@@ -1,6 +1,9 @@
 package com.syntxrr.streamtools;
 
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
@@ -18,6 +21,7 @@ import android.util.Log;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.core.content.ContextCompat;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -112,9 +116,21 @@ public class NativeMusicPlayer {
     private boolean mHasAudioFocus = false;
     private boolean mPausedByTransientAudioFocusLoss = false;
     private boolean mDuckedByAudioFocus = false;
+    private boolean mBecomingNoisyRegistered = false;
 
     private final AudioManager.OnAudioFocusChangeListener mAudioFocusChangeListener =
             this::handleAudioFocusChange;
+
+    private final BroadcastReceiver mBecomingNoisyReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null || !AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
+                return;
+            }
+            Log.i(TAG, "Audio becoming noisy (headset terputus); menjeda musik demi keamanan LIVE.");
+            pause();
+        }
+    };
 
     private String mTrackId = "";
     private String mTitle = "";
@@ -359,6 +375,7 @@ public class NativeMusicPlayer {
                         mDurationMs = actualDurationMs;
                         player.setVolume(computeEffectiveVolumeLocked(), computeEffectiveVolumeLocked());
                         player.start();
+                        registerBecomingNoisyReceiverLocked();
                         mStatus = "playing";
                         mLastError = null;
                         updateMediaSessionLocked(PlaybackState.STATE_PLAYING, 0L);
@@ -404,6 +421,7 @@ public class NativeMusicPlayer {
                         return;
                     }
                     cancelPrepareWatchdogLocked();
+                    unregisterBecomingNoisyReceiverLocked();
                     abandonAudioFocusLocked();
                     mBuffering = false;
                     mPausedByTransientAudioFocusLoss = false;
@@ -459,6 +477,7 @@ public class NativeMusicPlayer {
                 if (mMediaPlayer.isPlaying()) {
                     mMediaPlayer.pause();
                 }
+                unregisterBecomingNoisyReceiverLocked();
                 mPausedByTransientAudioFocusLoss = false;
                 mBuffering = false;
                 mStatus = "paused";
@@ -486,6 +505,7 @@ public class NativeMusicPlayer {
                 if (!mMediaPlayer.isPlaying()) {
                     mMediaPlayer.start();
                 }
+                registerBecomingNoisyReceiverLocked();
                 mBuffering = false;
                 mStatus = "playing";
                 mLastError = null;
@@ -504,6 +524,7 @@ public class NativeMusicPlayer {
         synchronized (mLock) {
             mSessionGeneration++;
             cancelPrepareWatchdogLocked();
+            unregisterBecomingNoisyReceiverLocked();
             abandonAudioFocusLocked();
             mPausedByTransientAudioFocusLoss = false;
             mDuckedByAudioFocus = false;
@@ -611,6 +632,7 @@ public class NativeMusicPlayer {
         synchronized (mLock) {
             mSessionGeneration++;
             cancelPrepareWatchdogLocked();
+            unregisterBecomingNoisyReceiverLocked();
             abandonAudioFocusLocked();
             mPausedByTransientAudioFocusLoss = false;
             mDuckedByAudioFocus = false;
@@ -726,6 +748,27 @@ public class NativeMusicPlayer {
             Log.w(TAG, "abandonAudioFocus gagal: " + e.getMessage());
         } finally {
             mHasAudioFocus = false;
+        }
+    }
+
+    private void registerBecomingNoisyReceiverLocked() {
+        if (mBecomingNoisyRegistered) return;
+        try {
+            IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+            ContextCompat.registerReceiver(mAppContext, mBecomingNoisyReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
+            mBecomingNoisyRegistered = true;
+        } catch (Exception e) {
+            Log.w(TAG, "Gagal mendaftarkan receiver AUDIO_BECOMING_NOISY: " + e.getMessage());
+        }
+    }
+
+    private void unregisterBecomingNoisyReceiverLocked() {
+        if (!mBecomingNoisyRegistered) return;
+        try {
+            mAppContext.unregisterReceiver(mBecomingNoisyReceiver);
+        } catch (Exception ignored) {
+        } finally {
+            mBecomingNoisyRegistered = false;
         }
     }
 
@@ -858,6 +901,7 @@ public class NativeMusicPlayer {
     private void setErrorLocked(@NonNull String trackId, @NonNull String message) {
         mSessionGeneration++;
         cancelPrepareWatchdogLocked();
+        unregisterBecomingNoisyReceiverLocked();
         abandonAudioFocusLocked();
         mPausedByTransientAudioFocusLoss = false;
         mDuckedByAudioFocus = false;

@@ -2,6 +2,9 @@
 // Catalog Metadata Search & Deep-Linking (Zero Audio Extraction)
 
 import { YouTubeSearchResult } from '../types';
+import { decodeBasicHtmlEntities } from './youtubeMusicService';
+
+const REQUEST_TIMEOUT_MS = 10_000;
 
 export interface YouTubeSearchResponse {
   success: boolean;
@@ -29,6 +32,10 @@ export const YouTubeService = {
       };
     }
 
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId =
+      controller !== null ? setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS) : null;
+
     try {
       const endpoint = new URL('https://www.googleapis.com/youtube/v3/search');
       endpoint.searchParams.set('part', 'snippet');
@@ -37,7 +44,10 @@ export const YouTubeService = {
       endpoint.searchParams.set('type', 'video');
       endpoint.searchParams.set('key', trimmedKey);
 
-      const res = await fetch(endpoint.toString());
+      const res = await fetch(
+        endpoint.toString(),
+        controller ? { signal: controller.signal } : undefined,
+      );
       if (!res.ok) {
         const errorData = await res.json().catch(() => ({}));
         const message =
@@ -55,13 +65,13 @@ export const YouTubeService = {
         const videoId = item.id?.videoId || '';
         return {
           id: videoId,
-          title: decodeHtmlEntities(item.snippet?.title || 'Unknown Title'),
-          channelTitle: decodeHtmlEntities(item.snippet?.channelTitle || 'Unknown Channel'),
+          title: decodeBasicHtmlEntities(item.snippet?.title || 'Unknown Title'),
+          channelTitle: decodeBasicHtmlEntities(item.snippet?.channelTitle || 'Unknown Channel'),
           thumbnailUrl:
             item.snippet?.thumbnails?.medium?.url ||
             item.snippet?.thumbnails?.default?.url ||
             '',
-          videoUrl: `https://www.youtube.com/watch?v=${videoId}`,
+          videoUrl: `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`,
           publishedAt: item.snippet?.publishedAt || '',
         };
       });
@@ -71,11 +81,18 @@ export const YouTubeService = {
         results,
       };
     } catch (err: any) {
+      const isAbort = err?.name === 'AbortError';
       return {
         success: false,
         results: [],
-        error: err?.message || 'Network error reaching YouTube Data API.',
+        error: isAbort
+          ? 'Permintaan pencarian YouTube melebihi batas waktu.'
+          : err?.message || 'Network error reaching YouTube Data API.',
       };
+    } finally {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+      }
     }
   },
 
@@ -86,10 +103,3 @@ export const YouTubeService = {
     }
   },
 };
-
-function decodeHtmlEntities(str: string): string {
-  if (typeof document === 'undefined') return str;
-  const txt = document.createElement('textarea');
-  txt.innerHTML = str;
-  return txt.value;
-}

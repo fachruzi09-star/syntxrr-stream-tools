@@ -196,6 +196,10 @@ final class ModeBSafeMixAudioSource extends AudioSource implements GetMicrophone
         return Math.round(micGainFactor * 100.0f);
     }
 
+    boolean isPlaybackCaptureSilenced(android.content.Context context) {
+        return microphone.isPlaybackCaptureSilenced(context);
+    }
+
     @Override
     public void inputPCMData(Frame frame) {
         ModeBAudioPcmFrameForwarder.forward(frame, output, screensaverAudioQueue, getSampleRate(), isStereo());

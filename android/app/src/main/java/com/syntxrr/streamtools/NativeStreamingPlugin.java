@@ -329,6 +329,8 @@ public final class NativeStreamingPlugin extends Plugin implements ModeBStreamSe
         serviceIntent.putExtra(ModeBStreamService.EXTRA_AUDIO_SOURCE, call.getString("audioSource", "mix"));
         serviceIntent.putExtra(ModeBStreamService.EXTRA_MIC_MUTED, call.getBoolean("micMuted", false));
         serviceIntent.putExtra(ModeBStreamService.EXTRA_MIC_GAIN, call.getInt("micGain", 100));
+        serviceIntent.putExtra(ModeBStreamService.EXTRA_ECHO_CANCELER, call.getBoolean("echoCanceler", true));
+        serviceIntent.putExtra(ModeBStreamService.EXTRA_NOISE_SUPPRESSOR, call.getBoolean("noiseSuppressor", true));
         JSONArray overlayElements = options == null ? null : options.optJSONArray("overlayElements");
         String overlayJson = overlayElements == null ? "[]" : overlayElements.toString();
         if (overlayJson.length() > 128_000) {
@@ -651,6 +653,12 @@ public final class NativeStreamingPlugin extends Plugin implements ModeBStreamSe
         payload.put("micMuted", snapshot.micMuted);
         payload.put("micGain", snapshot.micGain);
         payload.put("micControlSupported", snapshot.micControlSupported);
+        payload.put("reconnectAttempts", snapshot.reconnectAttempts);
+        payload.put("stallRecoveries", snapshot.stallRecoveries);
+        payload.put("encoderFallbackActive", snapshot.encoderFallbackActive);
+        if (snapshot.encoderFallbackReason != null && !snapshot.encoderFallbackReason.isEmpty()) {
+            payload.put("encoderFallbackReason", snapshot.encoderFallbackReason);
+        }
         if (snapshot.audioFallbackReason != null && !snapshot.audioFallbackReason.isEmpty()) {
             payload.put("audioFallbackReason", snapshot.audioFallbackReason);
         }

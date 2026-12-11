@@ -70,11 +70,9 @@ final class ModeBAudioPcmFrameForwarder {
         int end = offset + alignedBytes;
         for (int i = offset; i < end; i += 2) {
             int sample = (buffer[i] & 0xff) | (buffer[i + 1] << 8);
-            int scaled = Math.round(sample * clampedGain);
-            if (scaled > Short.MAX_VALUE) scaled = Short.MAX_VALUE;
-            else if (scaled < Short.MIN_VALUE) scaled = Short.MIN_VALUE;
-            buffer[i] = (byte) (scaled & 0xff);
-            buffer[i + 1] = (byte) ((scaled >>> 8) & 0xff);
+            int limited = ModeBAudioDspPolicy.limitPcm16Sample(Math.round((double) sample * clampedGain));
+            buffer[i] = (byte) (limited & 0xff);
+            buffer[i + 1] = (byte) ((limited >>> 8) & 0xff);
         }
     }
 

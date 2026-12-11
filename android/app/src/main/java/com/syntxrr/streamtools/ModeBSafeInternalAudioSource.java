@@ -167,6 +167,10 @@ final class ModeBSafeInternalAudioSource extends AudioSource implements GetMicro
         stop();
     }
 
+    boolean isPlaybackCaptureSilenced(android.content.Context context) {
+        return microphone.isPlaybackCaptureSilenced(context);
+    }
+
     @Override
     public void inputPCMData(Frame frame) {
         ModeBAudioPcmFrameForwarder.forward(frame, output, screensaverAudioQueue, getSampleRate(), isStereo());

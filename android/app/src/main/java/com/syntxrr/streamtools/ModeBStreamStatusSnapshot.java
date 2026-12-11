@@ -25,6 +25,10 @@ final class ModeBStreamStatusSnapshot {
     final boolean micMuted;
     final int micGain;
     final boolean micControlSupported;
+    final int reconnectAttempts;
+    final int stallRecoveries;
+    final boolean encoderFallbackActive;
+    final String encoderFallbackReason;
 
     private ModeBStreamStatusSnapshot(
             String status,
@@ -41,7 +45,11 @@ final class ModeBStreamStatusSnapshot {
             String audioFallbackReason,
             boolean micMuted,
             int micGain,
-            boolean micControlSupported) {
+            boolean micControlSupported,
+            int reconnectAttempts,
+            int stallRecoveries,
+            boolean encoderFallbackActive,
+            String encoderFallbackReason) {
         this.status = status == null || status.trim().isEmpty() ? "idle" : status;
         this.message = message == null ? "" : message;
         this.streaming = streaming;
@@ -62,6 +70,10 @@ final class ModeBStreamStatusSnapshot {
         this.micControlSupported = micControlSupported
                 || "microphone".equals(this.activeAudioRoute)
                 || "mix".equals(this.activeAudioRoute);
+        this.reconnectAttempts = Math.max(0, reconnectAttempts);
+        this.stallRecoveries = Math.max(0, stallRecoveries);
+        this.encoderFallbackActive = encoderFallbackActive;
+        this.encoderFallbackReason = encoderFallbackReason == null ? "" : encoderFallbackReason.trim();
     }
 
     private static String normalizeAudioRoute(String raw, String fallback) {
@@ -102,10 +114,15 @@ final class ModeBStreamStatusSnapshot {
         private final Object lock = new Object();
         private ModeBStreamStatusSnapshot current = new ModeBStreamStatusSnapshot(
                 "idle", "Mode B belum dimulai.", false, 0L, 0, 0, 0, null,
-                "mix", "mix", false, "", false, 100, false);
+                "mix", "mix", false, "", false, 100, false,
+                0, 0, false, "");
         private int configuredWidth;
         private int configuredHeight;
         private int configuredFps;
+        private int configuredReconnectAttempts;
+        private int configuredStallRecoveries;
+        private boolean configuredEncoderFallbackActive;
+        private String configuredEncoderFallbackReason = "";
 
         ModeBStreamStatusSnapshot get() {
             synchronized (lock) {
@@ -124,7 +141,9 @@ final class ModeBStreamStatusSnapshot {
                             0, 0, 0, current.captureDiagnostics,
                             current.requestedAudioSource, current.activeAudioRoute,
                             current.audioFallbackActive, current.audioFallbackReason,
-                            current.micMuted, current.micGain, current.micControlSupported);
+                            current.micMuted, current.micGain, current.micControlSupported,
+                            current.reconnectAttempts, current.stallRecoveries,
+                            current.encoderFallbackActive, current.encoderFallbackReason);
                 }
             }
         }
@@ -144,6 +163,23 @@ final class ModeBStreamStatusSnapshot {
                     configuredFps = 0;
                 }
             }
+        }
+
+        void setSessionHealthMetrics(
+                int reconnectAttempts,
+                int stallRecoveries,
+                boolean encoderFallbackActive,
+                String encoderFallbackReason) {
+            synchronized (lock) {
+                configuredReconnectAttempts = Math.max(0, reconnectAttempts);
+                configuredStallRecoveries = Math.max(0, stallRecoveries);
+                configuredEncoderFallbackActive = encoderFallbackActive;
+                configuredEncoderFallbackReason = encoderFallbackReason == null ? "" : encoderFallbackReason.trim();
+            }
+        }
+
+        void resetSessionHealthMetrics() {
+            setSessionHealthMetrics(0, 0, false, "");
         }
 
         ModeBStreamStatusSnapshot publish(String status, String message, boolean streaming, long bitrateKbps) {
@@ -180,7 +216,9 @@ final class ModeBStreamStatusSnapshot {
                         configuredWidth, configuredHeight, configuredFps,
                         diagnostics, requestedAudioSource, activeAudioRoute,
                         audioFallbackActive, audioFallbackReason,
-                        micMuted, micGain, micControlSupported);
+                        micMuted, micGain, micControlSupported,
+                        configuredReconnectAttempts, configuredStallRecoveries,
+                        configuredEncoderFallbackActive, configuredEncoderFallbackReason);
                 return current;
             }
         }

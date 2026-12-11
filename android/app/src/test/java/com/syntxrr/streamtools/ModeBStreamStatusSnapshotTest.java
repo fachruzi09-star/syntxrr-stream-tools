@@ -192,4 +192,22 @@ public class ModeBStreamStatusSnapshotTest {
         assertEquals(145, mixLive.micGain);
         assertTrue(mixLive.micControlSupported);
     }
+
+    @Test public void publishesStreamHealthTelemetryAndResetsForNewSession() {
+        ModeBStreamStatusSnapshot.Holder holder = new ModeBStreamStatusSnapshot.Holder();
+        holder.setEncoderOutputConfig(720, 1280, 30);
+        holder.setSessionHealthMetrics(2, 1, true, "Encoder fallback: output disesuaikan ke 720x1280 @ 30 fps.");
+        ModeBStreamStatusSnapshot live = holder.publish("live", "LIVE", true, 2400);
+        assertEquals(2, live.reconnectAttempts);
+        assertEquals(1, live.stallRecoveries);
+        assertTrue(live.encoderFallbackActive);
+        assertTrue(live.encoderFallbackReason.contains("720x1280"));
+
+        holder.resetSessionHealthMetrics();
+        ModeBStreamStatusSnapshot reset = holder.publish("idle", "Idle", false, 0);
+        assertEquals(0, reset.reconnectAttempts);
+        assertEquals(0, reset.stallRecoveries);
+        assertFalse(reset.encoderFallbackActive);
+        assertEquals("", reset.encoderFallbackReason);
+    }
 }

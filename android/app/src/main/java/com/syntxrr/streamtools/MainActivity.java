@@ -6,6 +6,9 @@ import com.getcapacitor.BridgeActivity;
 public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        try {
+            NativeCrashBreadcrumb.install(getApplicationContext());
+        } catch (Throwable ignored) { }
         registerPlugin(FloatingCompanionPlugin.class);
         registerPlugin(NativeAudioPlugin.class);
         registerPlugin(NativeStreamingPlugin.class);

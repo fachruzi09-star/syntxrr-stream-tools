@@ -6,6 +6,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
+import android.speech.tts.Voice;
 import android.util.Log;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -13,6 +14,7 @@ import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.Locale;
 import java.util.Queue;
+import java.util.Set;
 
 /**
  * NativeTtsManager
@@ -37,6 +39,9 @@ public class NativeTtsManager implements TextToSpeech.OnInitListener {
     private float mPitch = 1.0f;
     private float mVolume = 1.0f;
     private Locale mCurrentLocale = new Locale("id", "ID");
+    private boolean mCurrentVoiceOfflineReady = true;
+    @Nullable
+    private String mVoiceDiagnosticMessage = null;
 
     public interface OnTtsEventListener {
         void onTtsStart(String utteranceId);
@@ -119,6 +124,7 @@ public class NativeTtsManager implements TextToSpeech.OnInitListener {
                 mCurrentLocale = Locale.getDefault();
                 mTextToSpeech.setLanguage(mCurrentLocale);
             }
+            inspectVoiceReadinessLocked(mCurrentLocale);
 
             mTextToSpeech.setSpeechRate(mSpeechRate);
             mTextToSpeech.setPitch(mPitch);
@@ -198,6 +204,56 @@ public class NativeTtsManager implements TextToSpeech.OnInitListener {
         return mCurrentLocale != null ? mCurrentLocale.toLanguageTag() : "id-ID";
     }
 
+    public synchronized boolean isCurrentVoiceOfflineReady() {
+        return mCurrentVoiceOfflineReady;
+    }
+
+    @Nullable
+    public synchronized String getVoiceDiagnosticMessage() {
+        return mVoiceDiagnosticMessage;
+    }
+
+    private void inspectVoiceReadinessLocked(@Nullable Locale locale) {
+        if (mTextToSpeech == null || locale == null) {
+            mCurrentVoiceOfflineReady = true;
+            mVoiceDiagnosticMessage = null;
+            return;
+        }
+        try {
+            Set<Voice> voices = mTextToSpeech.getVoices();
+            if (voices == null || voices.isEmpty()) {
+                mCurrentVoiceOfflineReady = true;
+                mVoiceDiagnosticMessage = null;
+                return;
+            }
+            String targetLang = locale.getLanguage();
+            boolean foundLocaleVoice = false;
+            boolean foundInstalledOffline = false;
+            for (Voice v : voices) {
+                if (v == null || v.getLocale() == null) continue;
+                if (!targetLang.equalsIgnoreCase(v.getLocale().getLanguage())) continue;
+                foundLocaleVoice = true;
+                Set<String> features = v.getFeatures();
+                boolean notInstalled = features != null && features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED);
+                if (!notInstalled && !v.isNetworkConnectionRequired()) {
+                    foundInstalledOffline = true;
+                    break;
+                }
+            }
+            if (foundLocaleVoice && !foundInstalledOffline) {
+                mCurrentVoiceOfflineReady = false;
+                mVoiceDiagnosticMessage = "Data suara TTS offline untuk bahasa "
+                        + locale.toLanguageTag() + " belum terpasang; TTS membutuhkan koneksi jaringan.";
+                Log.w(TAG, mVoiceDiagnosticMessage);
+            } else {
+                mCurrentVoiceOfflineReady = true;
+                mVoiceDiagnosticMessage = null;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Gagal memeriksa daftar suara TTS: " + e.getMessage());
+        }
+    }
+
     public synchronized void setVolume(float volume) {
         if (Float.isNaN(volume) || Float.isInfinite(volume)) return;
         mVolume = Math.max(0.0f, Math.min(1.0f, volume));
@@ -259,6 +315,7 @@ public class NativeTtsManager implements TextToSpeech.OnInitListener {
                     int check = mTextToSpeech.setLanguage(targetLocale);
                     if (check != TextToSpeech.LANG_MISSING_DATA && check != TextToSpeech.LANG_NOT_SUPPORTED) {
                         mCurrentLocale = targetLocale;
+                        inspectVoiceReadinessLocked(targetLocale);
                     }
                 }
             }

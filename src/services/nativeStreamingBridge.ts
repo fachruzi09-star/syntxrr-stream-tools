@@ -40,6 +40,8 @@ export interface StartModeBStreamOptions {
   audioSource?: ModeBAudioSource;
   micMuted?: boolean;
   micGain?: number;
+  echoCanceler?: boolean;
+  noiseSuppressor?: boolean;
   overlayElements?: NativeModeBOverlayElement[];
   screenCaptureLayer?: NativeModeBScreenCaptureLayer;
   backgroundAssetId?: string;
@@ -98,6 +100,10 @@ export interface ModeBStreamSnapshot {
   micMuted?: boolean;
   micGain?: number;
   micControlSupported?: boolean;
+  reconnectAttempts?: number;
+  stallRecoveries?: number;
+  encoderFallbackActive?: boolean;
+  encoderFallbackReason?: string;
   timestamp?: number;
   diagnostics?: ModeBCaptureDiagnosticsSnapshot;
 }
@@ -432,6 +438,35 @@ export function normalizeModeBStreamSnapshot(snapshot: ModeBStreamSnapshot): Mod
     normalized.micControlSupported = true;
   } else {
     delete normalized.micControlSupported;
+  }
+
+  if (snapshot != null && typeof snapshot === 'object' && typeof snapshot.reconnectAttempts === 'number') {
+    normalized.reconnectAttempts = normalizeNonNegativeInt(snapshot.reconnectAttempts, 0);
+  } else {
+    delete normalized.reconnectAttempts;
+  }
+
+  if (snapshot != null && typeof snapshot === 'object' && typeof snapshot.stallRecoveries === 'number') {
+    normalized.stallRecoveries = normalizeNonNegativeInt(snapshot.stallRecoveries, 0);
+  } else {
+    delete normalized.stallRecoveries;
+  }
+
+  if (snapshot != null && typeof snapshot === 'object' && typeof snapshot.encoderFallbackActive === 'boolean') {
+    normalized.encoderFallbackActive = snapshot.encoderFallbackActive;
+  } else {
+    delete normalized.encoderFallbackActive;
+  }
+
+  if (
+    snapshot != null &&
+    typeof snapshot === 'object' &&
+    typeof snapshot.encoderFallbackReason === 'string' &&
+    snapshot.encoderFallbackReason.trim()
+  ) {
+    normalized.encoderFallbackReason = snapshot.encoderFallbackReason.trim();
+  } else {
+    delete normalized.encoderFallbackReason;
   }
 
   return normalized;

@@ -391,6 +391,30 @@ class ModeBSafeMicrophoneManager extends MicrophoneManager {
         }
     }
 
+    boolean isPlaybackCaptureSilenced(android.content.Context context) {
+        if (context == null || android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) {
+            return false;
+        }
+        AudioRecord pb = audioRecordDevice;
+        if (!isInitialized(pb)) return false;
+        try {
+            android.media.AudioManager am =
+                    (android.media.AudioManager) context.getApplicationContext().getSystemService(android.content.Context.AUDIO_SERVICE);
+            if (am == null) return false;
+            int targetSessionId = pb.getAudioSessionId();
+            java.util.List<android.media.AudioRecordingConfiguration> configs = am.getActiveRecordingConfigurations();
+            if (configs == null) return false;
+            for (android.media.AudioRecordingConfiguration cfg : configs) {
+                if (cfg != null && cfg.getClientAudioSessionId() == targetSessionId && cfg.isClientSilenced()) {
+                    return true;
+                }
+            }
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+        return false;
+    }
+
     private static AudioRecord releaseUninitialized(AudioRecord record) {
         if (record == null) return null;
         try {

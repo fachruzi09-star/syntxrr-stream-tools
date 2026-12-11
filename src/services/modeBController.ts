@@ -704,6 +704,8 @@ export async function prepareAndStartModeBStream(
       audioSource,
       micMuted: Boolean(params.micMuted),
       micGain: rawMicGain,
+      echoCanceler: settings.micEchoCancellation !== false,
+      noiseSuppressor: settings.noiseSuppression !== false,
       overlayElements,
       screenCaptureLayer,
       backgroundAssetId,

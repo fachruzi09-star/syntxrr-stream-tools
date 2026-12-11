@@ -2559,6 +2559,29 @@ public class FloatingCompanionPlugin extends Plugin {
         }
     }
 
+    @PluginMethod
+    public void getLastNativeCrash(PluginCall call) {
+        try {
+            String breadcrumb = NativeCrashBreadcrumb.readLastCrash(getContext().getApplicationContext());
+            JSObject ret = new JSObject();
+            ret.put("hasCrash", breadcrumb != null && !breadcrumb.isEmpty());
+            ret.put("report", breadcrumb == null ? "" : breadcrumb);
+            call.resolve(ret);
+        } catch (Exception err) {
+            call.reject("Gagal membaca log crash native: " + err.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void clearLastNativeCrash(PluginCall call) {
+        try {
+            boolean cleared = NativeCrashBreadcrumb.clearLastCrash(getContext().getApplicationContext());
+            call.resolve(new JSObject().put("success", cleared));
+        } catch (Exception err) {
+            call.reject("Gagal membersihkan log crash native: " + err.getMessage());
+        }
+    }
+
     /**
      * runtimeStatsJson() mengembalikan String agar runtime bebas dependensi JSON;
      * plugin mengubahnya menjadi objek sebelum dikirim ke JS.

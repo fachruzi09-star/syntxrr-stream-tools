@@ -88,6 +88,8 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
     public static final String EXTRA_AUDIO_SOURCE = "audioSource";
     public static final String EXTRA_MIC_MUTED = "micMuted";
     public static final String EXTRA_MIC_GAIN = "micGain";
+    public static final String EXTRA_ECHO_CANCELER = "echoCanceler";
+    public static final String EXTRA_NOISE_SUPPRESSOR = "noiseSuppressor";
     public static final String EXTRA_OVERLAY_ELEMENTS = "overlayElements";
     public static final String EXTRA_SCREEN_CAPTURE_LAYER = "screenCaptureLayer";
     public static final String EXTRA_BACKGROUND_ASSET_ID = "backgroundAssetId";
@@ -134,6 +136,11 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
     private volatile boolean micMuted = false;
     private volatile int micGainPercent = 100;
     private volatile AudioSource activeAudioSourceInstance = null;
+    private volatile int reconnectAttemptsCount = 0;
+    private volatile int stallRecoveriesCount = 0;
+    private volatile boolean encoderFallbackActive = false;
+    private volatile String encoderFallbackReason = "";
+    private volatile boolean playbackCaptureSilencedNotified = false;
     private final Object powerLockGuard = new Object();
     private PowerManager.WakeLock cpuWakeLock;
     private WifiManager.WifiLock wifiLock;
@@ -370,6 +377,11 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
                         service.streamOutputFps, bitrateKbps);
             }
         }
+        SNAPSHOT_HOLDER.setSessionHealthMetrics(
+                service != null ? service.reconnectAttemptsCount : 0,
+                service != null ? service.stallRecoveriesCount : 0,
+                service != null && service.encoderFallbackActive,
+                service != null ? service.encoderFallbackReason : "");
         final ModeBStreamStatusSnapshot snapshot =
                 SNAPSHOT_HOLDER.publish(status, message, streaming, bitrateKbps,
                         CAPTURE_DIAGNOSTICS.snapshot(), reqAudio, actAudio, fbActive, fbReason,
@@ -587,6 +599,13 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         audioFallbackReason = "";
         micMuted = intent.getBooleanExtra(EXTRA_MIC_MUTED, false);
         micGainPercent = clamp(intent.getIntExtra(EXTRA_MIC_GAIN, 100), 0, 200);
+        final boolean requestedEchoCanceler = intent.getBooleanExtra(EXTRA_ECHO_CANCELER, true);
+        final boolean requestedNoiseSuppressor = intent.getBooleanExtra(EXTRA_NOISE_SUPPRESSOR, true);
+        reconnectAttemptsCount = 0;
+        stallRecoveriesCount = 0;
+        encoderFallbackActive = false;
+        encoderFallbackReason = "";
+        playbackCaptureSilencedNotified = false;
         acquireOrRenewStreamLocks();
 
         ModeBScreenCaptureLayerSpec captureSpec = ModeBScreenCaptureLayerSpec.requireActiveFromJson(
@@ -680,10 +699,57 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         overlayFilterPosition = -1;
 
         stream = createStream(createVideoSource(captureEngine), selectedAudioSource, fps);
-        boolean videoPrepared = stream.prepareVideo(width, height, videoBitrate, fps, 2, 0);
+        final RtmpStream initialPreparedStream = stream;
+        ModeBEncoderFallbackPolicy.PreparationResult prepResult = ModeBEncoderFallbackPolicy.prepareWithFallback(
+                width,
+                height,
+                fps,
+                videoBitrate,
+                candidate -> initialPreparedStream.prepareVideo(
+                        candidate.width, candidate.height, candidate.videoBitrate, candidate.fps, 2, 0));
+        boolean videoPrepared = prepResult.prepared;
+        if (videoPrepared && prepResult.selected != null) {
+            if (prepResult.selected.fallback
+                    || prepResult.selected.width != width
+                    || prepResult.selected.height != height
+                    || prepResult.selected.fps != fps
+                    || prepResult.selected.videoBitrate != videoBitrate) {
+                boolean dimensionsChanged = prepResult.selected.width != width
+                        || prepResult.selected.height != height;
+                width = prepResult.selected.width;
+                height = prepResult.selected.height;
+                fps = prepResult.selected.fps;
+                videoBitrate = prepResult.selected.videoBitrate;
+                streamOutputWidth = width;
+                streamOutputHeight = height;
+                streamOutputFps = fps;
+                stream.getGlInterface().setForceRender(true, fps);
+                encoderFallbackActive = prepResult.selected.fallback;
+                encoderFallbackReason = prepResult.selected.reason;
+                if (dimensionsChanged) {
+                    ModeBScreenCaptureResizePolicy.Dimensions adjustedCaptureDims =
+                            ModeBScreenCaptureResizePolicy.resolveVirtualDisplaySize(
+                                    initialCaptureSize[0], initialCaptureSize[1], width, height);
+                    activeCaptureDisplayWidth = adjustedCaptureDims.width;
+                    activeCaptureDisplayHeight = adjustedCaptureDims.height;
+                    captureResizeCoordinator.beginGeneration(
+                            projectionGeneration,
+                            captureEngine == ModeBCaptureEnginePolicy.Engine.DIRECT_SCREEN_SOURCE,
+                            initialCaptureSize[0],
+                            initialCaptureSize[1],
+                            adjustedCaptureDims.width,
+                            adjustedCaptureDims.height);
+                    CAPTURE_DIAGNOSTICS.recordCapturedResize(
+                            projectionGeneration, activeCaptureDisplayWidth, activeCaptureDisplayHeight, false);
+                }
+            }
+        }
+
         boolean enableMicEffects = ModeBStreamPolicy.shouldEnableMicrophoneEffects(audioSource);
+        boolean enableAec = enableMicEffects && requestedEchoCanceler;
+        boolean enableNs = enableMicEffects && requestedNoiseSuppressor;
         boolean audioPrepared = videoPrepared && stream.prepareAudio(44_100, true, audioBitrate,
-                enableMicEffects, enableMicEffects);
+                enableAec, enableNs);
 
         // Mix mode is a convenience path: if Android allows mic capture but rejects
         // playback capture on this device/app, retry explicitly as microphone-only.
@@ -698,7 +764,8 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
             selectedAudioSource = new ModeBSafeMicrophoneSource(screensaverAudioQueue);
             stream = createStream(createVideoSource(captureEngine), selectedAudioSource, fps);
             videoPrepared = stream.prepareVideo(width, height, videoBitrate, fps, 2, 0);
-            audioPrepared = videoPrepared && stream.prepareAudio(44_100, true, audioBitrate, true, true);
+            audioPrepared = videoPrepared && stream.prepareAudio(44_100, true, audioBitrate,
+                    requestedEchoCanceler, requestedNoiseSuppressor);
             if (audioPrepared) {
                 audioNotice = "Audio campuran tidak didukung perangkat ini; siaran memakai mikrofon saja.";
             }
@@ -762,7 +829,8 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
                 selectedAudioSource = new ModeBSafeMicrophoneSource(screensaverAudioQueue);
                 stream = createStream(createVideoSource(captureEngine), selectedAudioSource, fps);
                 videoPrepared = stream.prepareVideo(width, height, videoBitrate, fps, 2, 0);
-                audioPrepared = videoPrepared && stream.prepareAudio(44_100, true, audioBitrate, true, true);
+                audioPrepared = videoPrepared && stream.prepareAudio(44_100, true, audioBitrate,
+                        requestedEchoCanceler, requestedNoiseSuppressor);
                 if (!videoPrepared || !audioPrepared) {
                     throw new IllegalStateException("Audio campuran ditolak Android dan mikrofon cadangan gagal disiapkan. "
                             + safeMessage(preflightFailure, "Periksa izin mikrofon dan perangkat audio."));
@@ -843,6 +911,7 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         String startMessage = audioNotice == null
                 ? "Compositor siap; sedang menghubungkan ke server RTMP."
                 : audioNotice + " Menghubungkan ke server RTMP.";
+        if (encoderFallbackActive && !encoderFallbackReason.isEmpty()) startMessage += " " + encoderFallbackReason;
         if (!captureLayerNotice.isEmpty()) startMessage += " " + captureLayerNotice;
         if (!overlayNotice.isEmpty()) startMessage += " " + overlayNotice;
         publish("connecting", startMessage, false, 0);
@@ -3101,6 +3170,12 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         activeAudioRoute = "mix";
         audioFallbackActive = false;
         audioFallbackReason = "";
+        reconnectAttemptsCount = 0;
+        stallRecoveriesCount = 0;
+        encoderFallbackActive = false;
+        encoderFallbackReason = "";
+        playbackCaptureSilencedNotified = false;
+        SNAPSHOT_HOLDER.resetSessionHealthMetrics();
         reshareWaitingView = null;
         reshareWaitingFilter = null;
         hideReshareFloatingControlInternal();
@@ -3594,11 +3669,27 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
             return;
         }
 
+        if (!playbackCaptureSilencedNotified) {
+            boolean playbackSilenced = false;
+            AudioSource source = activeAudioSourceInstance;
+            if (source instanceof ModeBSafeMixAudioSource) {
+                playbackSilenced = ((ModeBSafeMixAudioSource) source).isPlaybackCaptureSilenced(getApplicationContext());
+            } else if (source instanceof ModeBSafeInternalAudioSource) {
+                playbackSilenced = ((ModeBSafeInternalAudioSource) source).isPlaybackCaptureSilenced(getApplicationContext());
+            }
+            if (playbackSilenced) {
+                playbackCaptureSilencedNotified = true;
+                updateStreamingNotification("LIVE · audio internal terdeteksi dibisukan sistem");
+                MAIN.post(this::publishLiveWhenProjectionReady);
+            }
+        }
+
         if (ModeBStreamHealthPolicy.hasSendProgress(sentBytes, lastObservedSentBytes)) {
             lastObservedSentBytes = sentBytes;
             lastSendProgressAtMs = now;
         } else if (ModeBStreamHealthPolicy.isSendStalled(
                 now, lastSendProgressAtMs, STREAM_SEND_STALL_TIMEOUT_MS)) {
+            stallRecoveriesCount++;
             onConnectionFailed("RTMP send stalled: no successfully transmitted audio/video bytes for "
                     + (STREAM_SEND_STALL_TIMEOUT_MS / 1000L) + " seconds. Checking network and retrying.");
             return;
@@ -3653,6 +3744,12 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
         if (studioOverlayView != null) message += " " + studioOverlayView.getRenderSummary();
         else if (!overlayNotice.isEmpty()) message += " " + overlayNotice;
         if (!captureLayerNotice.isEmpty()) message += " " + captureLayerNotice;
+        if (playbackCaptureSilencedNotified) {
+            message += " Perhatian: audio internal terdeteksi dibisukan/dibatasi Android atau aplikasi sumber.";
+        }
+        if (encoderFallbackActive && !encoderFallbackReason.isEmpty()) {
+            message += " " + encoderFallbackReason;
+        }
         message += screensaverPolicy.runtimeNotice();
         if (hostWaitActive) {
             publish("host_wait", screensaverPolicy.text + " · LIVE tetap berjalan.", true, latestConnectedBitrateKbps);
@@ -3721,6 +3818,7 @@ public final class ModeBStreamService extends Service implements ConnectChecker 
             } catch (Exception ignored) { }
         }
         if (retryAccepted) {
+            reconnectAttemptsCount++;
             publish("connecting", "Koneksi RTMP terganggu. Mencoba sambung ulang (maksimal 3 percobaan)…", false, 0);
             return;
         }
