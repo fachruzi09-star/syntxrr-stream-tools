@@ -6,6 +6,10 @@ import {
 } from '../../types';
 import { StudioPresetMiniPreview } from './StudioPresetMiniPreview';
 import {
+  presetMatchesFilter,
+  type StudioTemplateKind,
+} from '../../services/studioCanvasLayout';
+import {
   AlertCircle,
   ArrowRight,
   Check,
@@ -69,10 +73,8 @@ export interface StudioPresetHubProps {
     orientation: CanvasOrientation,
     category: PresetCategory,
   ) => void;
-  presetTemplateInput: 'blank' | 'gaming' | 'chatting' | 'music';
-  onChangePresetTemplateInput: (
-    template: 'blank' | 'gaming' | 'chatting' | 'music',
-  ) => void;
+  presetTemplateInput: StudioTemplateKind;
+  onChangePresetTemplateInput: (template: StudioTemplateKind) => void;
   presetDescriptionInput: string;
   onChangePresetDescriptionInput: (value: string) => void;
   isCreatingPreset: boolean;
@@ -135,32 +137,21 @@ export const StudioPresetHub: React.FC<StudioPresetHubProps> = ({
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [actionSheetPresetId, setActionSheetPresetId] = useState<string | null>(null);
+  const [pendingDeletePresetId, setPendingDeletePresetId] = useState<string | null>(null);
 
-  const filteredPresets = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase();
-    return presets.filter((preset) => {
-      if (selectorFilterCategory === 'favorites' && !preset.isFavorite) {
-        return false;
-      }
-      if (
-        selectorFilterCategory !== 'all' &&
-        selectorFilterCategory !== 'favorites' &&
-        preset.category !== selectorFilterCategory
-      ) {
-        return false;
-      }
-      if (!query) return true;
-      return (
-        preset.name.toLowerCase().includes(query) ||
-        (preset.description || '').toLowerCase().includes(query) ||
-        preset.canvasOrientation.toLowerCase().includes(query)
-      );
-    });
-  }, [presets, selectorFilterCategory, searchQuery]);
+  const filteredPresets = useMemo(
+    () => presets.filter((preset) => presetMatchesFilter(preset, selectorFilterCategory, searchQuery)),
+    [presets, selectorFilterCategory, searchQuery],
+  );
 
   const actionSheetPreset = useMemo(
     () => (actionSheetPresetId ? presets.find((p) => p.id === actionSheetPresetId) || null : null),
     [actionSheetPresetId, presets],
+  );
+
+  const pendingDeletePreset = useMemo(
+    () => (pendingDeletePresetId ? presets.find((p) => p.id === pendingDeletePresetId) || null : null),
+    [pendingDeletePresetId, presets],
   );
 
   const renamingPreset = useMemo(
@@ -713,7 +704,7 @@ export const StudioPresetHub: React.FC<StudioPresetHubProps> = ({
                   onClick={() => {
                     const id = actionSheetPreset.id;
                     setActionSheetPresetId(null);
-                    onDeletePreset?.(id);
+                    setPendingDeletePresetId(id);
                   }}
                   className="btn-press w-full min-h-[44px] px-3.5 rounded-xl bg-[var(--app-error-soft)] border border-rose-500/35 text-[var(--app-error)] text-xs font-semibold flex items-center gap-2.5 disabled:opacity-40 disabled:cursor-not-allowed"
                 >
@@ -839,6 +830,7 @@ export const StudioPresetHub: React.FC<StudioPresetHubProps> = ({
                       { id: 'gaming', label: 'Mobile Gaming', desc: 'Screen + Facecam + Chat' },
                       { id: 'chatting', label: 'Just Chatting', desc: 'Kamera + Alert + Chat' },
                       { id: 'music', label: 'Music Stream', desc: 'Now Playing + Chat' },
+                      { id: 'podcast', label: 'Dual / Podcast', desc: 'Dual Cam / Tamu + Chat' },
                       { id: 'blank', label: 'Kanvas Kosong', desc: 'Mulai dari nol' },
                     ] as const
                   ).map((tmpl) => (
@@ -890,6 +882,50 @@ export const StudioPresetHub: React.FC<StudioPresetHubProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+      {/* In-App Delete Confirmation Modal */}
+      {pendingDeletePreset && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Konfirmasi hapus preset ${pendingDeletePreset.name}`}
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setPendingDeletePresetId(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-[var(--app-surface-elevated)] border border-[var(--app-border-strong)] rounded-2xl max-w-sm w-full p-5 shadow-2xl space-y-4 anim-pop-in"
+          >
+            <div className="space-y-1.5">
+              <h3 className="text-sm font-display font-bold text-[var(--app-text)]">
+                Hapus Preset Ini?
+              </h3>
+              <p className="text-xs text-[var(--app-text-secondary)] leading-relaxed">
+                Preset <span className="font-bold text-[var(--app-text)]">“{pendingDeletePreset.name}”</span> akan dihapus permanen dari penyimpanan lokal.
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDeletePresetId(null)}
+                className="btn-press min-h-[44px] px-4 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs font-semibold text-[var(--app-text-secondary)]"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const id = pendingDeletePreset.id;
+                  setPendingDeletePresetId(null);
+                  onDeletePreset?.(id);
+                }}
+                className="btn-press min-h-[44px] px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold"
+              >
+                Ya, Hapus
+              </button>
+            </div>
           </div>
         </div>
       )}

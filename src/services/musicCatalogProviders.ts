@@ -1057,7 +1057,9 @@ export class InternetArchiveMusicAdapter implements MusicCatalogAdapter {
         searchUrl.searchParams.set('output', 'json');
 
         const res = await fetch(searchUrl.toString(), { signal: controller.signal });
-        if (!res.ok) return [];
+        if (!res.ok) {
+          throw new Error(`Katalog Open CC Archive membalas HTTP ${res.status}.`);
+        }
         const payload = (await res.json()) as { response?: { docs?: ArchiveSearchDoc[] } };
         return Array.isArray(payload?.response?.docs) ? payload.response!.docs! : [];
       };
@@ -1078,8 +1080,13 @@ export class InternetArchiveMusicAdapter implements MusicCatalogAdapter {
         )
       );
       return settled.filter((t): t is NormalizedTrack => Boolean(t));
-    } catch {
-      return [];
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw new Error('Permintaan katalog Open CC Archive melewati batas waktu.');
+      }
+      throw error instanceof Error
+        ? error
+        : new Error('Permintaan katalog Open CC Archive gagal.');
     } finally {
       clearTimeout(timer);
     }
@@ -1413,7 +1420,9 @@ export class WikimediaCommonsMusicAdapter implements MusicCatalogAdapter {
       searchUrl.searchParams.set('origin', '*');
 
       const res = await fetch(searchUrl.toString(), { signal: controller.signal });
-      if (!res.ok) return [];
+      if (!res.ok) {
+        throw new Error(`Katalog Wikimedia Commons membalas HTTP ${res.status}.`);
+      }
       const payload = (await res.json()) as {
         query?: { pages?: Record<string, WikimediaAudioPage> };
       };
@@ -1515,8 +1524,13 @@ export class WikimediaCommonsMusicAdapter implements MusicCatalogAdapter {
         });
       }
       return results;
-    } catch {
-      return [];
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw new Error('Permintaan katalog Wikimedia Commons melewati batas waktu.');
+      }
+      throw error instanceof Error
+        ? error
+        : new Error('Permintaan katalog Wikimedia Commons gagal.');
     } finally {
       clearTimeout(timer);
     }

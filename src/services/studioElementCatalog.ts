@@ -884,14 +884,14 @@ export function createStudioElementFromSource(
   const defaultHeight = isFiniteNumber(overrides.height)
     ? overrides.height
     : entry.defaultDimensions.height;
+  const rawCascadeX = defaultWidth >= 100 ? 0 : 6 + (safeExisting.length % 5) * 4;
+  const rawCascadeY = defaultHeight >= 100 ? 0 : 12 + (safeExisting.length % 6) * 8;
   const defaultX = isFiniteNumber(overrides.x)
     ? overrides.x
-    : defaultWidth >= 100
-      ? 0
-      : 10;
+    : Math.max(0, Math.min(Math.max(0, 100 - defaultWidth), rawCascadeX));
   const defaultY = isFiniteNumber(overrides.y)
     ? overrides.y
-    : 18 + (safeExisting.length % 5) * 8;
+    : Math.max(0, Math.min(Math.max(0, 100 - defaultHeight), rawCascadeY));
   const defaultLayer = isFiniteNumber(overrides.layer)
     ? overrides.layer
     : safeExisting.length + 1;

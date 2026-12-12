@@ -199,7 +199,25 @@ import {
   Radio,
   MoreVertical,
   ArrowLeft,
+  Grid,
+  ChevronsUp,
+  ChevronsDown,
+  ChevronUp,
+  ChevronDown,
+  AlignCenter,
+  Maximize2,
+  Minimize2,
 } from 'lucide-react';
+import {
+  computeStudioStageCanvasLayout,
+  getStudioLogicalCanvasSpec,
+  getStudioSafeZoneSpec,
+  computeQuickAlignGeometry,
+  generateOrientationAwareTemplateElements,
+  presetMatchesFilter,
+  type StudioElementQuickAlignAction,
+  type StudioTemplateKind,
+} from '../services/studioCanvasLayout';
 
 interface StudioViewProps {
   elements: StudioElement[];
@@ -516,6 +534,12 @@ export const StudioView: React.FC<StudioViewProps> = ({
 
   // Presets Category Filter & Async Integrity States
   const [presetFilterCategory, setPresetFilterCategory] = useState<PresetCategory>('all');
+  const [presetSearchQuery, setPresetSearchQuery] = useState('');
+  const [pendingDeletePresetId, setPendingDeletePresetId] = useState<string | null>(null);
+  const [isPortraitSheetCompact, setIsPortraitSheetCompact] = useState<boolean>(false);
+  const [showSafeZoneGuide, setShowSafeZoneGuide] = useState<boolean>(true);
+  const [showGridOverlay, setShowGridOverlay] = useState<boolean>(false);
+  const [browserReloadToken, setBrowserReloadToken] = useState<Record<string, number>>({});
   const [newPresetModalOpen, setNewPresetModalOpen] = useState(false);
   const [newPresetNameInput, setNewPresetNameInput] = useState('');
   const [newPresetDescInput, setNewPresetDescInput] = useState('');
@@ -547,7 +571,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
   const [selectorCategory, setSelectorCategory] = useState<PresetCategory>('hp_screen');
   const [selectorOrientation, setSelectorOrientation] = useState<CanvasOrientation>('9:16');
   const [selectorDescription, setSelectorDescription] = useState('');
-  const [selectorTemplate, setSelectorTemplate] = useState<'blank' | 'gaming' | 'chatting' | 'music'>('gaming');
+  const [selectorTemplate, setSelectorTemplate] = useState<StudioTemplateKind>('gaming');
   const [selectorFilterCategory, setSelectorFilterCategory] = useState<PresetCategory>('all');
   const [editingPresetIdInSelector, setEditingPresetIdInSelector] = useState<string | null>(null);
   const [editingNameInSelector, setEditingNameInSelector] = useState('');
@@ -774,16 +798,25 @@ export const StudioView: React.FC<StudioViewProps> = ({
 
     updateSize();
 
+    const vv = typeof window !== 'undefined' ? window.visualViewport : null;
     if (typeof ResizeObserver !== 'undefined') {
       const observer = new ResizeObserver(() => {
         updateSize();
       });
       observer.observe(node);
-      return () => observer.disconnect();
+      vv?.addEventListener('resize', updateSize);
+      return () => {
+        observer.disconnect();
+        vv?.removeEventListener('resize', updateSize);
+      };
     }
 
     window.addEventListener('resize', updateSize);
-    return () => window.removeEventListener('resize', updateSize);
+    vv?.addEventListener('resize', updateSize);
+    return () => {
+      window.removeEventListener('resize', updateSize);
+      vv?.removeEventListener('resize', updateSize);
+    };
   }, [showPresetSelector]);
 
   const activeGroups = activePreset?.groups || [];
@@ -2042,6 +2075,123 @@ export const StudioView: React.FC<StudioViewProps> = ({
     commitElements(reordered);
   };
 
+  const handleMoveLayerEdge = (id: string, edge: 'top' | 'bottom') => {
+    const target = elements.find((e) => e.id === id);
+    if (
+      !target ||
+      isStudioElementReadOnly({
+        elementLocked: target.locked,
+        isElementGroupLocked: isElementLockedByGroup(id),
+        isStrictModeBLocked,
+      })
+    ) {
+      return;
+    }
+    const index = elements.findIndex((e) => e.id === id);
+    if (index === -1) return;
+    if (edge === 'top' && index === elements.length - 1) return;
+    if (edge === 'bottom' && index === 0) return;
+
+    const remaining = elements.filter((e) => e.id !== id);
+    const updated = edge === 'top' ? [...remaining, target] : [target, ...remaining];
+    const reordered = updated.map((e, idx) => ({ ...e, layer: idx + 1 }));
+    commitElements(reordered);
+  };
+
+  const handleQuickAlignSelected = (action: StudioElementQuickAlignAction) => {
+    if (!selectedElement || isSelectedElementReadOnly) return;
+    const geom = computeQuickAlignGeometry(selectedElement, action);
+    const updated = elements.map((elem) =>
+      elem.id === selectedElement.id
+        ? {
+            ...elem,
+            x: geom.x ?? elem.x,
+            y: geom.y ?? elem.y,
+            width: geom.width ?? elem.width,
+            height: geom.height ?? elem.height,
+          }
+        : elem,
+    );
+    commitElements(updated);
+  };
+
+  const handlePreviewSoundboardElement = (elem: StudioElement) => {
+    const sfxPlan = resolveSoundboardControlModel(normalizeStudioElementProperties(elem).properties);
+    if (!sfxPlan.isSupported) return;
+    if (sfxPlan.mode === 'custom_url') {
+      void soundboardEngine.playCustomFile(elem.id, sfxPlan.audioUrl, sfxPlan.volumeUnit);
+    } else {
+      void soundboardEngine.playSynthesizedSFX(sfxPlan.sfxType, sfxPlan.volumeUnit);
+    }
+  };
+
+  const handleBatchDuplicateSelectedLayers = () => {
+    if (isStrictModeBLocked || selectedLayerElementIds.length === 0) return;
+    const targets = elements.filter((elem) => selectedLayerElementIds.includes(elem.id));
+    if (targets.length === 0) return;
+    const clones: StudioElement[] = targets.map((elem, idx) => ({
+      ...elem,
+      id: `elem_${elem.type}_${Date.now()}_${idx}_${Math.random().toString(36).substring(2, 6)}`,
+      name: `${elem.name} (Copy)`,
+      x: Math.max(0, Math.min(100 - elem.width, Math.round((elem.x + 3) * 10) / 10)),
+      y: Math.max(0, Math.min(100 - elem.height, Math.round((elem.y + 3) * 10) / 10)),
+      layer: elements.length + idx + 1,
+      properties: { ...elem.properties },
+      triggerConfig: elem.triggerConfig ? { ...elem.triggerConfig } : undefined,
+    }));
+    const batchCheck = validateModeBScreenCaptureBatch(effectiveElements, clones, isModeBSelected);
+    if (!batchCheck.allowed) {
+      showInAppNotice({
+        tone: 'error',
+        title: 'Batas Tangkapan Layar Mode B',
+        message: batchCheck.message,
+      });
+      return;
+    }
+    commitElements([...elements, ...clones]);
+    setSelectedLayerElementIds([]);
+  };
+
+  const handleBatchDeleteSelectedLayers = () => {
+    if (isStrictModeBLocked || selectedLayerElementIds.length === 0) return;
+    const deletableIds = new Set(
+      elements
+        .filter(
+          (elem) =>
+            selectedLayerElementIds.includes(elem.id) &&
+            !isStudioElementReadOnly({
+              elementLocked: elem.locked,
+              isElementGroupLocked: isElementLockedByGroup(elem.id),
+              isStrictModeBLocked,
+            }),
+        )
+        .map((elem) => elem.id),
+    );
+    if (deletableIds.size === 0) {
+      showInAppNotice({
+        tone: 'warn',
+        title: 'Elemen terkunci',
+        message: 'Semua elemen yang dipilih sedang terkunci. Buka kunci terlebih dahulu.',
+      });
+      return;
+    }
+    for (const delId of deletableIds) {
+      if (activeCameraStreamsRef.current[delId]) {
+        stopCameraPreview(delId);
+      }
+      if (screenCaptureOwnerIdRef.current === delId || screenCaptureRequestStateRef.current.ownerElemId === delId) {
+        stopScreenCapturePreview();
+      }
+    }
+    const updated = elements.filter((e) => !deletableIds.has(e.id));
+    commitElements(updated);
+    setSelectedLayerElementIds((prev) => prev.filter((id) => !deletableIds.has(id)));
+    if (selectedId && deletableIds.has(selectedId)) {
+      setSelectedId(null);
+      setSelectedGroupId(null);
+    }
+  };
+
   // UNIFIED POINTER TAP, DRAG & RESIZE SYSTEM (TAP <= 8px OPENS INSPECTOR, DRAG > 8px MOVES ELEMENT)
   const handleElementPointerDown = (e: React.PointerEvent, elem: StudioElement) => {
     if (isCanvasLivePreview || e.button !== 0) return;
@@ -2931,6 +3081,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
                   <span className="truncate font-mono">{urlCheck.hostname}</span>
                 </div>
                 <iframe
+                  key={`${normalizedElem.id}-${browserReloadToken[normalizedElem.id] || 0}`}
                   src={urlCheck.safeUrl}
                   title={normalizedElem.name}
                   sandbox="allow-scripts"
@@ -3079,7 +3230,17 @@ export const StudioView: React.FC<StudioViewProps> = ({
                     </span>
                   )}
                   <span className="font-bold text-[#F2C230]">@{chat.user}:</span>
-                  <span className="text-zinc-200 truncate">{chat.text}</span>
+                  <span
+                    className="truncate"
+                    style={{
+                      color:
+                        typeof props.textColor === 'string' && props.textColor.trim()
+                          ? props.textColor
+                          : '#E4E4E7',
+                    }}
+                  >
+                    {chat.text}
+                  </span>
                 </div>
               ))
             )}
@@ -3312,6 +3473,14 @@ export const StudioView: React.FC<StudioViewProps> = ({
                 className={`text-[11px] font-semibold text-white leading-snug ${
                   lyricsModel.synced ? 'line-clamp-2' : 'line-clamp-3 whitespace-pre-line'
                 }`}
+                style={{
+                  ...(typeof props.fontSize === 'number' && Number.isFinite(props.fontSize) && props.fontSize > 0
+                    ? { fontSize: `${props.fontSize}px` }
+                    : {}),
+                  ...(typeof props.highlightColor === 'string' && props.highlightColor.trim()
+                    ? { color: props.highlightColor }
+                    : {}),
+                }}
               >
                 {lyricsModel.primaryText}
               </div>
@@ -3364,14 +3533,28 @@ export const StudioView: React.FC<StudioViewProps> = ({
           typeof props.backgroundColor === 'string' && props.backgroundColor.trim()
             ? props.backgroundColor
             : 'transparent';
+        const textAlign =
+          props.textAlign === 'left'
+            ? 'justify-start text-left'
+            : props.textAlign === 'right'
+              ? 'justify-end text-right'
+              : 'justify-center text-center';
+        const textRadius =
+          typeof props.borderRadius === 'number' && Number.isFinite(props.borderRadius) && props.borderRadius >= 0
+            ? props.borderRadius
+            : 8;
         return (
           <div
-            className={`w-full h-full flex items-center justify-center text-center px-2 select-none ${animClass}`}
+            className={`w-full h-full flex items-center ${textAlign} px-2 select-none ${animClass}`}
             style={{
               color: textColor,
               fontSize: `${props.fontSize || 16}px`,
               fontWeight: props.fontWeight === 'normal' ? 500 : 700,
               backgroundColor: bgColor,
+              borderRadius: `${textRadius}px`,
+              ...(props.textOutline === true
+                ? { textShadow: '0 1px 3px rgba(0,0,0,0.95), 0 0 2px rgba(0,0,0,0.95)' }
+                : {}),
             }}
           >
             {props.text || normalizedElem.name}
@@ -3425,9 +3608,14 @@ export const StudioView: React.FC<StudioViewProps> = ({
 
       case 'username': {
         const userModel = resolveActiveUsernameModel(studioEventHistory, props);
+        const customUserBg =
+          typeof props.bgColor === 'string' && props.bgColor.trim() ? props.bgColor : undefined;
+        const customUserColor =
+          typeof props.textColor === 'string' && props.textColor.trim() ? props.textColor : undefined;
         return (
           <div
             className={`w-full h-full rounded-xl bg-zinc-950/90 border border-emerald-500/40 px-2.5 py-1.5 flex items-center justify-between gap-2 text-left ${animClass}`}
+            style={customUserBg ? { backgroundColor: customUserBg } : undefined}
           >
             <div className="flex items-center gap-1.5 min-w-0">
               <User className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
@@ -3435,6 +3623,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
                 className={`text-xs font-bold truncate ${
                   userModel.hasEvent ? 'text-white' : 'text-zinc-400 font-medium'
                 }`}
+                style={customUserColor ? { color: customUserColor } : undefined}
               >
                 {userModel.displayText}
               </span>
@@ -3519,10 +3708,16 @@ export const StudioView: React.FC<StudioViewProps> = ({
           typeof props.barColor === 'string' && props.barColor.trim()
             ? props.barColor
             : '#F2C230';
+        const customLabel = typeof props.label === 'string' ? props.label.trim() : '';
         return (
           <div
             className={`w-full h-full rounded-xl bg-zinc-950/90 border border-zinc-800 px-3 py-1.5 flex flex-col justify-center gap-1 text-left ${animClass}`}
           >
+            {customLabel && (
+              <div className="text-[8px] uppercase tracking-wider font-bold text-zinc-400 truncate">
+                {customLabel}
+              </div>
+            )}
             <div className="flex items-center justify-between gap-2 text-[9px] font-bold">
               <span className="text-zinc-200 truncate">
                 {progress.formattedCurrent} / {progress.formattedTarget}
@@ -3634,12 +3829,26 @@ export const StudioView: React.FC<StudioViewProps> = ({
           typeof props.borderRadius === 'number' && Number.isFinite(props.borderRadius) && props.borderRadius >= 0
             ? props.borderRadius
             : 8;
+        const imgBorderWidth =
+          typeof props.borderWidth === 'number' && Number.isFinite(props.borderWidth) && props.borderWidth > 0
+            ? props.borderWidth
+            : 0;
+        const imgBorderColor =
+          typeof props.borderColor === 'string' && props.borderColor.trim() ? props.borderColor : '#F2C230';
+        const flipScaleX = props.flipH ? -1 : 1;
+        const flipScaleY = props.flipV ? -1 : 1;
         return resolvedImgSrc ? (
           <img
             src={resolvedImgSrc}
             alt={normalizedElem.name}
             className={`w-full h-full ${fitClass} select-none pointer-events-none ${animClass}`}
-            style={{ borderRadius: `${imgRadius}px` }}
+            style={{
+              borderRadius: `${imgRadius}px`,
+              ...(imgBorderWidth > 0 ? { border: `${imgBorderWidth}px solid ${imgBorderColor}` } : {}),
+              ...(flipScaleX !== 1 || flipScaleY !== 1
+                ? { transform: `scale(${flipScaleX}, ${flipScaleY})` }
+                : {}),
+            }}
           />
         ) : (
           <div className="w-full h-full rounded bg-zinc-900/90 border border-[#F2C230]/40 flex flex-col items-center justify-center text-[#F2C230]">
@@ -3675,6 +3884,11 @@ export const StudioView: React.FC<StudioViewProps> = ({
 
       case 'video': {
         const resolvedVideoSrc = resolveStudioElementMediaSrc(normalizedElem, 'video');
+        const videoFitClass = props.fit === 'contain' ? 'object-contain' : 'object-cover';
+        const videoRadius =
+          typeof props.borderRadius === 'number' && Number.isFinite(props.borderRadius) && props.borderRadius >= 0
+            ? props.borderRadius
+            : 8;
         return resolvedVideoSrc ? (
           <video
             src={resolvedVideoSrc}
@@ -3682,7 +3896,8 @@ export const StudioView: React.FC<StudioViewProps> = ({
             loop={props.loop !== false}
             muted={props.muted !== false}
             playsInline
-            className="w-full h-full object-cover rounded pointer-events-none"
+            style={{ borderRadius: `${videoRadius}px` }}
+            className={`w-full h-full ${videoFitClass} pointer-events-none ${animClass}`}
           />
         ) : (
           <div className="w-full h-full rounded-xl bg-zinc-900 border border-zinc-800 flex flex-col items-center justify-center text-[#F2C230]">
@@ -3713,66 +3928,56 @@ export const StudioView: React.FC<StudioViewProps> = ({
     return 'aspect-square w-full max-w-[360px]';
   };
 
-  const fittedCanvasDimensions = (() => {
-    if (!stageSize) return null;
-    const availW = Math.max(120, stageSize.width - 8);
-    const availH = Math.max(120, stageSize.height - 8);
-    const ratio =
-      canvasOrientation === '9:16'
-        ? 9 / 16
-        : canvasOrientation === '16:9'
-          ? 16 / 9
-          : 1;
+  const stageLayout = stageSize
+    ? computeStudioStageCanvasLayout({
+        stageWidth: stageSize.width,
+        stageHeight: stageSize.height,
+        orientation: canvasOrientation,
+        topInsetPx: isCanvasLivePreview ? 8 : 54,
+        bottomInsetPx: isCanvasLivePreview ? 8 : 56,
+        leftInsetPx: isCanvasLivePreview ? 8 : 12,
+        rightInsetPx: isCanvasLivePreview ? 8 : 12,
+      })
+    : null;
 
-    let width = availW;
-    let height = width / ratio;
-    if (height > availH) {
-      height = availH;
-      width = height * ratio;
-    }
+  const fittedCanvasDimensions = stageLayout
+    ? {
+        width: stageLayout.displayWidth,
+        height: stageLayout.displayHeight,
+      }
+    : null;
 
-    return {
-      width: Math.max(120, Math.floor(width)),
-      height: Math.max(120, Math.floor(height)),
-    };
+  const activeSafeZoneSpec = getStudioSafeZoneSpec(canvasOrientation);
+
+  const activePresetBackground = (() => {
+    const rawUri = activePreset?.backgroundUri?.trim();
+    if (!rawUri) return { src: '', isVideo: false };
+    const assetId = getStudioMediaAssetIdFromUri(rawUri);
+    const resolved = resolveStudioMediaSrc({
+      assetId: assetId || undefined,
+      rawUrl: rawUri,
+      library: mediaLibrary,
+      cachedUrl: assetId ? createdObjectUrlsRef.current.get(assetId) : undefined,
+    });
+    const matchedItem = assetId
+      ? mediaLibrary.find((item) => item.assetId === assetId || item.id === assetId)
+      : undefined;
+    const isVideo =
+      matchedItem?.type === 'video' ||
+      Boolean(matchedItem?.mimeType?.startsWith('video/')) ||
+      /\.(mp4|webm|mov)(\?.*)?$/i.test(rawUri);
+    return { src: resolved.src, isVideo };
   })();
 
-  const filteredPresets = presets.filter((p) => {
-    if (presetFilterCategory === 'favorites') return p.isFavorite;
-    if (presetFilterCategory === 'all') return true;
-    return p.category === presetFilterCategory;
-  });
+  const filteredPresets = presets.filter((p) =>
+    presetMatchesFilter(p, presetFilterCategory, presetSearchQuery),
+  );
 
-  // --- Preset Selector: filtered list for entry screen ---
-  const selectorFilteredPresets = presets.filter((p) => {
-    if (selectorFilterCategory === 'favorites') return p.isFavorite;
-    if (selectorFilterCategory === 'all') return true;
-    return p.category === selectorFilterCategory;
-  });
-
-  // --- Preset Selector: template generator (mirrors PresetManagerView) ---
-  const generateTemplateElements = (template: 'blank' | 'gaming' | 'chatting' | 'music'): StudioElement[] => {
-    if (template === 'gaming') {
-      return [
-        { id: `elem_screen_${Date.now()}`, name: 'Layar Game (Screen Capture)', type: 'screen_capture', x: 0, y: 20, width: 100, height: 56, layer: 1, visible: true, locked: true, opacity: 100, rotation: 0, properties: { fps: 60 } },
-        { id: `elem_cam_${Date.now()}`, name: 'Facecam Bulat', type: 'camera', x: 6, y: 4, width: 28, height: 15, layer: 2, visible: true, locked: false, opacity: 100, rotation: 0, properties: { borderRadius: 16, borderColor: '#F2C230' } },
-        { id: `elem_chat_${Date.now()}`, name: 'Live Chat Penonton', type: 'chat_message', x: 6, y: 78, width: 88, height: 20, layer: 3, visible: true, locked: false, opacity: 90, rotation: 0, properties: { maxMessages: 4 } },
-      ];
-    }
-    if (template === 'chatting') {
-      return [
-        { id: `elem_cam_${Date.now()}`, name: 'Kamera Utama Full Frame', type: 'camera', x: 0, y: 0, width: 100, height: 100, layer: 1, visible: true, locked: true, opacity: 100, rotation: 0, properties: { facingMode: 'user' } },
-        { id: `elem_chat_${Date.now()}`, name: 'Kotak Chat Kaca', type: 'chat_message', x: 6, y: 60, width: 88, height: 30, layer: 2, visible: true, locked: false, opacity: 85, rotation: 0, properties: { maxMessages: 6 } },
-        { id: `elem_alert_${Date.now()}`, name: 'Alert Gift & Follow', type: 'event_alert', x: 10, y: 10, width: 80, height: 12, layer: 3, visible: true, locked: false, opacity: 100, rotation: 0, properties: { soundEnabled: true } },
-      ];
-    }
-    if (template === 'music') {
-      return [
-        { id: `elem_song_${Date.now()}`, name: 'Now Playing Widget', type: 'song_request', x: 6, y: 40, width: 88, height: 16, layer: 2, visible: true, locked: false, opacity: 100, rotation: 0, properties: { showAlbumArt: true } },
-        { id: `elem_chat_${Date.now()}`, name: 'Request Queue Chat', type: 'chat_message', x: 6, y: 65, width: 88, height: 25, layer: 3, visible: true, locked: false, opacity: 90, rotation: 0, properties: { maxMessages: 5 } },
-      ];
-    }
-    return [];
+  const generateTemplateElements = (
+    template: StudioTemplateKind,
+    orientation: CanvasOrientation = selectorOrientation,
+  ): StudioElement[] => {
+    return generateOrientationAwareTemplateElements(template, orientation);
   };
 
   // --- Preset Selector & Save Handlers ---
@@ -3980,7 +4185,9 @@ export const StudioView: React.FC<StudioViewProps> = ({
     setSelectorCreateError(null);
     setIsCreatingSelectorPreset(true);
     try {
-      const templateElements = ensureUniqueElementIds(generateTemplateElements(selectorTemplate));
+      const templateElements = ensureUniqueElementIds(
+        generateTemplateElements(selectorTemplate, selectorOrientation),
+      );
       const result = await submitAsyncPresetCreation(() =>
         onCreatePreset({
           name: trimmedName,
@@ -4135,12 +4342,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
         ? saveState.errorMessage || 'Gagal menyimpan perubahan Studio.'
         : null;
 
-  const canvasResolutionLabel =
-    canvasOrientation === '16:9'
-      ? '1920×1080'
-      : canvasOrientation === '1:1'
-        ? '1080×1080'
-        : '1080×1920';
+  const canvasResolutionLabel = getStudioLogicalCanvasSpec(canvasOrientation).resolutionLabel;
 
   return (
     <div
@@ -4287,16 +4489,85 @@ export const StudioView: React.FC<StudioViewProps> = ({
                 }
               }}
             >
-              {/* Safe-Zone Guide Margins for TikTok / Live Stream (hidden during Preview LIVE) */}
-              {!isCanvasLivePreview && (
+              {/* Optional Active Preset Background Studio Layer */}
+              {activePresetBackground.src && (
+                activePresetBackground.isVideo ? (
+                  <video
+                    src={activePresetBackground.src}
+                    autoPlay
+                    loop
+                    muted
+                    playsInline
+                    className="absolute inset-0 w-full h-full object-cover pointer-events-none"
+                    style={{ zIndex: 0 }}
+                  />
+                ) : (
+                  <img
+                    src={activePresetBackground.src}
+                    alt="Background Studio"
+                    className="absolute inset-0 w-full h-full object-cover pointer-events-none select-none"
+                    style={{ zIndex: 0 }}
+                  />
+                )
+              )}
+
+              {/* Optional Rule-of-Thirds Alignment Grid (hidden during Preview LIVE) */}
+              {!isCanvasLivePreview && showGridOverlay && (
+                <div className="absolute inset-0 pointer-events-none" style={{ zIndex: 9990 }}>
+                  <div className="absolute inset-y-0 left-1/3 w-px bg-white/15" />
+                  <div className="absolute inset-y-0 left-2/3 w-px bg-white/15" />
+                  <div className="absolute inset-x-0 top-1/3 h-px bg-white/15" />
+                  <div className="absolute inset-x-0 top-2/3 h-px bg-white/15" />
+                  <div className="absolute inset-y-0 left-1/2 w-px border-l border-dashed border-[var(--app-accent)]/35" />
+                  <div className="absolute inset-x-0 top-1/2 h-px border-t border-dashed border-[var(--app-accent)]/35" />
+                </div>
+              )}
+
+              {/* Orientation-Specific Safe-Zone Guide Margins (hidden during Preview LIVE) */}
+              {!isCanvasLivePreview && showSafeZoneGuide && (
                 <>
-                  <div className="absolute inset-x-2 top-2 h-6 border border-dashed border-[var(--app-accent-border)] rounded flex items-center justify-center pointer-events-none">
-                    <span className="text-[8px] font-mono text-[var(--app-accent)]/60">SAFE ZONE HEADER</span>
+                  <div
+                    className="absolute inset-x-2 top-1.5 border border-dashed border-[var(--app-accent-border)] rounded flex items-center justify-center pointer-events-none"
+                    style={{ height: `${activeSafeZoneSpec.topClearancePct}%`, zIndex: 9991 }}
+                  >
+                    <span className="text-[7px] font-mono text-[var(--app-accent)]/70 uppercase tracking-wider px-1 truncate">
+                      {activeSafeZoneSpec.topLabel}
+                    </span>
                   </div>
-                  <div className="absolute inset-x-2 bottom-2 h-8 border border-dashed border-rose-500/30 rounded flex items-center justify-center pointer-events-none">
-                    <span className="text-[8px] font-mono text-rose-400/60">SAFE ZONE FOOTER</span>
+                  <div
+                    className="absolute inset-x-2 bottom-1.5 border border-dashed border-rose-500/35 rounded flex items-center justify-center pointer-events-none"
+                    style={{ height: `${activeSafeZoneSpec.bottomClearancePct}%`, zIndex: 9991 }}
+                  >
+                    <span className="text-[7px] font-mono text-rose-400/75 uppercase tracking-wider px-1 truncate">
+                      {activeSafeZoneSpec.bottomLabel}
+                    </span>
                   </div>
+                  {activeSafeZoneSpec.rightActionClearancePct > 0 && (
+                    <div
+                      className="absolute right-1.5 border border-dashed border-amber-400/30 rounded flex items-center justify-center pointer-events-none"
+                      style={{
+                        top: `${activeSafeZoneSpec.topClearancePct + 2}%`,
+                        bottom: `${activeSafeZoneSpec.bottomClearancePct + 2}%`,
+                        width: `${activeSafeZoneSpec.rightActionClearancePct}%`,
+                        zIndex: 9991,
+                      }}
+                    >
+                      <span className="text-[7px] font-mono text-amber-300/70 -rotate-90 whitespace-nowrap">
+                        {activeSafeZoneSpec.rightLabel}
+                      </span>
+                    </div>
+                  )}
                 </>
+              )}
+
+              {/* Edit-Only Screensaver Ready Indicator */}
+              {!isCanvasLivePreview && activePreset && toStudioScreensaverSettings(activePreset.screensaver).on && (
+                <div
+                  className="absolute top-2 right-2 px-1.5 py-0.5 rounded bg-emerald-950/85 border border-emerald-500/40 text-[8px] font-mono font-bold text-emerald-300 pointer-events-none"
+                  style={{ zIndex: 9992 }}
+                >
+                  SCREENSAVER SIAP
+                </div>
               )}
 
               {/* Elements Layer Rendering with UNIFIED POINTER EVENTS */}
@@ -4496,7 +4767,10 @@ export const StudioView: React.FC<StudioViewProps> = ({
               {activePreset?.name || 'Studio Produksi'}
             </span>
             <div className="flex items-center gap-1 text-[9px] tabular-metrics text-[var(--app-text-muted)] whitespace-nowrap">
-              <span className="shrink-0">{canvasResolutionLabel}</span>
+              <span className="shrink-0">
+                {canvasResolutionLabel}
+                {stageLayout ? ` · ${stageLayout.scalePercent}%` : ''}
+              </span>
               <span
                 data-save-status={resolvedSaveStatus}
                 title={
@@ -4623,6 +4897,42 @@ export const StudioView: React.FC<StudioViewProps> = ({
                         {opt.label}
                       </button>
                     ))}
+                  </div>
+                </div>
+
+                <div className="space-y-1 border-t border-[var(--app-border)] pt-1.5">
+                  <div className="px-2 pt-0.5 text-[10px] font-bold uppercase tracking-wider text-[var(--app-text-muted)]">
+                    Bantuan Kanvas
+                  </div>
+                  <div className="grid grid-cols-2 gap-1">
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={showSafeZoneGuide}
+                      onClick={() => setShowSafeZoneGuide((v) => !v)}
+                      className={`btn-press min-h-[40px] px-2 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1.5 ${
+                        showSafeZoneGuide
+                          ? 'bg-[var(--app-accent-soft)] border-[var(--app-accent-border)] text-[var(--app-accent-text)]'
+                          : 'bg-[var(--app-surface-muted)] border-[var(--app-border)] text-[var(--app-text-secondary)]'
+                      }`}
+                    >
+                      <Layout className="w-3.5 h-3.5 shrink-0" />
+                      <span>Safe Zone</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={showGridOverlay}
+                      onClick={() => setShowGridOverlay((v) => !v)}
+                      className={`btn-press min-h-[40px] px-2 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1.5 ${
+                        showGridOverlay
+                          ? 'bg-[var(--app-accent-soft)] border-[var(--app-accent-border)] text-[var(--app-accent-text)]'
+                          : 'bg-[var(--app-surface-muted)] border-[var(--app-border)] text-[var(--app-text-secondary)]'
+                      }`}
+                    >
+                      <Grid className="w-3.5 h-3.5 shrink-0" />
+                      <span>Grid 3x3</span>
+                    </button>
                   </div>
                 </div>
 
@@ -4900,9 +5210,9 @@ export const StudioView: React.FC<StudioViewProps> = ({
         <div
           aria-hidden="true"
           onClick={() => setIsMobilePanelOpen(false)}
-          className={`fixed inset-0 z-40 bg-black/50 backdrop-blur-[1px] ${
-            activeSidePanel === 'properties' ? 'landscape:hidden md:hidden' : ''
-          }`}
+          className={`fixed inset-0 z-40 ${
+            activeSidePanel === 'properties' ? 'bg-black/15' : 'bg-black/50 backdrop-blur-[1px]'
+          } ${activeSidePanel === 'properties' ? 'landscape:hidden md:hidden' : ''}`}
         />
       )}
 
@@ -4912,13 +5222,15 @@ export const StudioView: React.FC<StudioViewProps> = ({
         className={`${
           !isCanvasLivePreview && isMobilePanelOpen
             ? activeSidePanel === 'properties'
-              ? 'fixed inset-x-0 bottom-0 pb-safe z-50 rounded-t-3xl border-t border-x border-[var(--app-accent-border)] bg-[var(--app-surface-elevated)] shadow-2xl max-h-[74dvh] landscape:inset-y-0 landscape:left-0 landscape:right-auto landscape:w-[340px] landscape:sm:w-[360px] landscape:max-w-[42vw] landscape:max-h-full landscape:rounded-none landscape:rounded-r-2xl landscape:border-t-0 landscape:border-l-0 landscape:border-r md:inset-y-0 md:left-0 md:right-auto md:w-[360px] md:max-w-[42vw] md:max-h-full md:rounded-none md:rounded-r-2xl md:border-t-0 md:border-l-0 md:border-r flex flex-col overflow-hidden anim-sheet-up'
+              ? `fixed inset-x-0 bottom-0 pb-safe z-50 rounded-t-3xl border-t border-x border-[var(--app-accent-border)] bg-[var(--app-surface-elevated)] shadow-2xl ${
+                  isPortraitSheetCompact ? 'max-h-[46dvh]' : 'max-h-[74dvh]'
+                } landscape:inset-y-0 landscape:left-0 landscape:right-auto landscape:w-[340px] landscape:sm:w-[360px] landscape:max-w-[42vw] landscape:max-h-full landscape:rounded-none landscape:rounded-r-2xl landscape:border-t-0 landscape:border-l-0 landscape:border-r md:inset-y-0 md:left-0 md:right-auto md:w-[360px] md:max-w-[42vw] md:max-h-full md:rounded-none md:rounded-r-2xl md:border-t-0 md:border-l-0 md:border-r flex flex-col overflow-hidden anim-sheet-up`
               : 'fixed inset-x-0 bottom-0 pb-safe z-50 rounded-t-3xl border-t border-x border-[var(--app-accent-border)] bg-[var(--app-surface-elevated)] shadow-2xl max-h-[74dvh] landscape:inset-y-0 landscape:right-0 landscape:left-auto landscape:w-[360px] landscape:sm:w-[400px] landscape:max-w-[88vw] landscape:max-h-full landscape:rounded-none landscape:rounded-l-2xl landscape:border-t-0 landscape:border-l md:inset-y-0 md:right-0 md:left-auto md:w-[400px] md:max-w-[88vw] md:max-h-full md:rounded-none md:rounded-l-2xl md:border-t-0 md:border-l flex flex-col overflow-hidden anim-sheet-up'
             : 'hidden'
         }`}
       >
         {/* Overlay Panel Header */}
-        <div className="flex items-center justify-between px-4 pt-2.5 pb-1.5 border-b border-[var(--app-border)] shrink-0">
+        <div className="flex items-center justify-between px-4 pt-2.5 pb-1.5 border-b border-[var(--app-border)] shrink-0 gap-1.5">
           <div className="flex items-center gap-2 min-w-0">
             <span className="w-8 h-1 rounded-full bg-[var(--app-border-strong)] shrink-0 landscape:hidden md:hidden" />
             <span className="text-xs font-display font-bold text-[var(--app-text)] truncate">
@@ -4939,14 +5251,42 @@ export const StudioView: React.FC<StudioViewProps> = ({
                           : 'Marketplace Overlay'}
             </span>
           </div>
-          <button
-            type="button"
-            onClick={() => setIsMobilePanelOpen(false)}
-            aria-label="Tutup panel Studio"
-            className="btn-press min-h-[44px] min-w-[44px] -mr-2 rounded-xl text-[var(--app-text-muted)] hover:text-[var(--app-text)] flex items-center justify-center shrink-0"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            {activeSidePanel === 'properties' && selectedElement && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setIsPortraitSheetCompact((v) => !v)}
+                  className="btn-press landscape:hidden md:hidden min-h-[36px] px-2 rounded-lg bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-[10px] font-semibold text-[var(--app-text-secondary)] flex items-center gap-1"
+                  title={isPortraitSheetCompact ? 'Perluas panel properti' : 'Perkecil panel agar kanvas terlihat'}
+                >
+                  {isPortraitSheetCompact ? (
+                    <Maximize2 className="w-3 h-3" />
+                  ) : (
+                    <Minimize2 className="w-3 h-3" />
+                  )}
+                  <span>{isPortraitSheetCompact ? 'Luas' : 'Ringkas'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveSidePanel('elements')}
+                  className="btn-press min-h-[36px] px-2.5 rounded-lg bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-[10px] font-bold text-[var(--app-accent-text)] flex items-center gap-1"
+                  title="Kembali ke semua tab alat Studio"
+                >
+                  <ArrowLeft className="w-3 h-3" />
+                  <span>Menu</span>
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => setIsMobilePanelOpen(false)}
+              aria-label="Tutup panel Studio"
+              className="btn-press min-h-[44px] min-w-[44px] -mr-2 rounded-xl text-[var(--app-text-muted)] hover:text-[var(--app-text)] flex items-center justify-center shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
           {/* Main Module Tabs */}
@@ -5373,6 +5713,70 @@ export const StudioView: React.FC<StudioViewProps> = ({
                         </div>
 
                         <div>
+                          <label className="text-[11px] font-bold text-[var(--app-text-secondary)]">Pesan Cadangan / Default</label>
+                          <input
+                            type="text"
+                            value={selectedElement.properties.alertMessage || ''}
+                            onChange={(e) => updateElementProperty(selectedElement.id, 'alertMessage', e.target.value)}
+                            placeholder="Menunggu event Gift / Follow / Donasi..."
+                            className="w-full min-h-[44px] mt-1 px-3 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] focus:outline-none focus:border-[var(--app-accent)]"
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-3">
+                          <div>
+                            <label className="text-[11px] font-bold text-[var(--app-text-secondary)]">Warna Aksen Alert</label>
+                            <input
+                              type="color"
+                              value={toSafeHexColor(
+                                selectedElement.properties.badgeColor || selectedElement.properties.accentColor,
+                                '#F2C230',
+                              )}
+                              onChange={(e) => updateElementProperty(selectedElement.id, 'badgeColor', e.target.value)}
+                              className="w-full min-h-[44px] mt-1 p-1 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] cursor-pointer"
+                            />
+                          </div>
+
+                          <div>
+                            <label className="text-[11px] font-bold text-[var(--app-text-secondary)]">Animasi Masuk</label>
+                            <select
+                              value={
+                                typeof selectedElement.properties.animationEffect === 'string'
+                                  ? selectedElement.properties.animationEffect
+                                  : 'bounce'
+                              }
+                              onChange={(e) => updateElementProperty(selectedElement.id, 'animationEffect', e.target.value)}
+                              className="w-full min-h-[44px] mt-1 px-2.5 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] focus:outline-none focus:border-[var(--app-accent)]"
+                            >
+                              <option value="bounce">Bounce (Memantul)</option>
+                              <option value="pulse">Pulse (Berdenyut)</option>
+                              <option value="ping">Ping (Sorot)</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between pt-1 gap-2">
+                          <span className="text-xs text-[var(--app-text-secondary)]">Efek Suara Chime Alert</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateElementProperty(
+                                selectedElement.id,
+                                'soundEnabled',
+                                !(selectedElement.properties.soundEnabled !== false),
+                              )
+                            }
+                            className={`btn-press min-h-[44px] px-3.5 rounded-xl text-xs font-bold transition-colors ${
+                              selectedElement.properties.soundEnabled !== false
+                                ? 'bg-[var(--app-accent)] text-[var(--app-accent-ink)]'
+                                : 'bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-[var(--app-text-secondary)]'
+                            }`}
+                          >
+                            {selectedElement.properties.soundEnabled !== false ? 'Aktif' : 'Nonaktif'}
+                          </button>
+                        </div>
+
+                        <div>
                           <div className="flex items-center justify-between text-[11px] font-bold text-[var(--app-text-secondary)]">
                             <span>Durasi Muncul (Detik)</span>
                             <span className="tabular-metrics text-[var(--app-accent-text)]">
@@ -5388,6 +5792,25 @@ export const StudioView: React.FC<StudioViewProps> = ({
                             className="w-full mt-2 accent-[var(--app-accent)] cursor-pointer"
                           />
                         </div>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            triggerSimulation(
+                              ((selectedElement.triggerConfig?.eventType === 'follow' ||
+                              selectedElement.triggerConfig?.eventType === 'donation'
+                                ? selectedElement.triggerConfig.eventType
+                                : 'gift') as StreamEventType),
+                              'Tester_Studio',
+                              selectedElement.properties.alertMessage || 'Uji Alert Overlay Studio!',
+                              100,
+                            )
+                          }
+                          className="btn-press w-full min-h-[44px] rounded-xl bg-[var(--app-warn-soft)] border border-amber-500/40 text-[var(--app-warn)] text-xs font-bold flex items-center justify-center gap-1.5"
+                        >
+                          <Sparkles className="w-3.5 h-3.5" />
+                          <span>Uji Alert Ini ([SIMULASI])</span>
+                        </button>
                       </div>
                     )}
 
@@ -5420,6 +5843,40 @@ export const StudioView: React.FC<StudioViewProps> = ({
                               elementId={selectedElement.id}
                               properties={selectedElement.properties}
                               onCommit={updateElementProperties}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-3">
+                          <div>
+                            <label className="text-[11px] font-bold text-[var(--app-text-secondary)]">Ukuran Font (px)</label>
+                            <input
+                              type="number"
+                              min={9}
+                              max={24}
+                              value={
+                                typeof selectedElement.properties.fontSize === 'number' &&
+                                Number.isFinite(selectedElement.properties.fontSize)
+                                  ? selectedElement.properties.fontSize
+                                  : 11
+                              }
+                              onChange={(e) =>
+                                updateElementProperty(
+                                  selectedElement.id,
+                                  'fontSize',
+                                  clampNumericRange(e.target.value, 9, 24, 11),
+                                )
+                              }
+                              className="w-full min-h-[44px] mt-1 px-3 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] tabular-metrics"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[11px] font-bold text-[var(--app-text-secondary)]">Warna Pesan</label>
+                            <input
+                              type="color"
+                              value={toSafeHexColor(selectedElement.properties.textColor, '#E4E4E7')}
+                              onChange={(e) => updateElementProperty(selectedElement.id, 'textColor', e.target.value)}
+                              className="w-full min-h-[44px] mt-1 p-1 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] cursor-pointer"
                             />
                           </div>
                         </div>
@@ -5549,6 +6006,70 @@ export const StudioView: React.FC<StudioViewProps> = ({
                             </div>
                           </div>
                         </div>
+
+                        <div className="grid grid-cols-2 gap-3">
+                          <div>
+                            <label className="text-[11px] font-bold text-[var(--app-text-secondary)]">Perataan Teks</label>
+                            <select
+                              value={
+                                selectedElement.properties.textAlign === 'left' ||
+                                selectedElement.properties.textAlign === 'right'
+                                  ? selectedElement.properties.textAlign
+                                  : 'center'
+                              }
+                              onChange={(e) => updateElementProperty(selectedElement.id, 'textAlign', e.target.value)}
+                              className="w-full min-h-[44px] mt-1 px-3 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] focus:outline-none focus:border-[var(--app-accent)]"
+                            >
+                              <option value="left">Rata Kiri</option>
+                              <option value="center">Rata Tengah</option>
+                              <option value="right">Rata Kanan</option>
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="text-[11px] font-bold text-[var(--app-text-secondary)]">Radius Sudut (px)</label>
+                            <input
+                              type="number"
+                              min={0}
+                              max={40}
+                              value={
+                                typeof selectedElement.properties.borderRadius === 'number' &&
+                                Number.isFinite(selectedElement.properties.borderRadius)
+                                  ? selectedElement.properties.borderRadius
+                                  : 8
+                              }
+                              onChange={(e) =>
+                                updateElementProperty(
+                                  selectedElement.id,
+                                  'borderRadius',
+                                  clampNumericRange(e.target.value, 0, 40, 8),
+                                )
+                              }
+                              className="w-full min-h-[44px] mt-1 px-3 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] tabular-metrics focus:outline-none focus:border-[var(--app-accent)]"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between pt-1">
+                          <span className="text-xs text-[var(--app-text-secondary)]">Garis Luar (Text Outline)</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateElementProperty(
+                                selectedElement.id,
+                                'textOutline',
+                                !(selectedElement.properties.textOutline === true),
+                              )
+                            }
+                            className={`btn-press min-h-[44px] px-3.5 rounded-xl text-xs font-bold transition-colors ${
+                              selectedElement.properties.textOutline === true
+                                ? 'bg-[var(--app-accent)] text-[var(--app-accent-ink)]'
+                                : 'bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-[var(--app-text-secondary)]'
+                            }`}
+                          >
+                            {selectedElement.properties.textOutline === true ? 'Aktif' : 'Nonaktif'}
+                          </button>
+                        </div>
                       </div>
                     )}
 
@@ -5650,6 +6171,24 @@ export const StudioView: React.FC<StudioViewProps> = ({
                               className="w-full min-h-[44px] mt-1 px-2.5 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] tabular-metrics focus:outline-none focus:border-[var(--app-accent)]"
                             />
                           </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 pt-1">
+                          <span className="text-[10px] font-bold text-[var(--app-text-secondary)] mr-1">Sudut Cepat:</span>
+                          {[
+                            { label: 'Tajam', radius: 0 },
+                            { label: 'Tumpul', radius: 12 },
+                            { label: 'Kapsul', radius: 100 },
+                          ].map((preset) => (
+                            <button
+                              key={preset.label}
+                              type="button"
+                              onClick={() => updateElementProperty(selectedElement.id, 'borderRadius', preset.radius)}
+                              className="btn-press min-h-[36px] px-2.5 rounded-lg bg-[var(--app-surface-muted)] border border-[var(--app-border)] hover:border-[var(--app-accent-border)] text-[11px] font-semibold text-[var(--app-text-secondary)] hover:text-[var(--app-text)]"
+                            >
+                              {preset.label}
+                            </button>
+                          ))}
                         </div>
                       </div>
                     )}
@@ -5800,6 +6339,25 @@ export const StudioView: React.FC<StudioViewProps> = ({
                               </>
                             )}
                           </div>
+
+                          <div className="flex items-center justify-between gap-2 pt-1">
+                            <span className="text-[10px] text-[var(--app-text-muted)]">
+                              Mode B Android merender overlay browser via WebView sandbox.
+                            </span>
+                            <button
+                              type="button"
+                              disabled={!embedValidation.isValid}
+                              onClick={() =>
+                                setBrowserReloadToken((prev) => ({
+                                  ...prev,
+                                  [selectedElement.id]: (prev[selectedElement.id] || 0) + 1,
+                                }))
+                              }
+                              className="btn-press min-h-[38px] px-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-[11px] font-bold text-[var(--app-text)] shrink-0 disabled:opacity-40"
+                            >
+                              Muat Ulang Pratinjau
+                            </button>
+                          </div>
                         </div>
                       );
                     })()}
@@ -5879,6 +6437,15 @@ export const StudioView: React.FC<StudioViewProps> = ({
                               className="w-full min-h-[44px] mt-1 px-3 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] focus:outline-none focus:border-[var(--app-accent)]"
                             />
                           </div>
+
+                          <button
+                            type="button"
+                            onClick={() => handlePreviewSoundboardElement(selectedElement)}
+                            className="btn-press w-full min-h-[44px] rounded-xl bg-pink-500/15 hover:bg-pink-500/25 border border-pink-500/40 text-pink-300 text-xs font-bold flex items-center justify-center gap-1.5"
+                          >
+                            <Play className="w-3.5 h-3.5" />
+                            <span>Uji Suara SFX</span>
+                          </button>
                         </div>
                       );
                     })()}
@@ -5919,51 +6486,113 @@ export const StudioView: React.FC<StudioViewProps> = ({
 
                         {/* Image Display Options */}
                         {selectedElement.type === 'image' && (
-                          <div className="grid grid-cols-2 gap-3 pt-2 border-t border-[var(--app-border)]">
-                            <div>
-                              <label className="text-[11px] font-bold text-[var(--app-text-secondary)]">Mode Tampilan (Fit)</label>
-                              <select
-                                value={
-                                  selectedElement.properties.fit === 'cover' || selectedElement.properties.fit === 'fill'
-                                    ? selectedElement.properties.fit
-                                    : 'contain'
-                                }
-                                onChange={(e) =>
-                                  updateElementProperty(
-                                    selectedElement.id,
-                                    'fit',
-                                    e.target.value as 'contain' | 'cover' | 'fill',
-                                  )
-                                }
-                                className="w-full min-h-[44px] mt-1 px-2.5 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] focus:outline-none focus:border-[var(--app-accent)]"
-                              >
-                                <option value="contain">Contain (Utuh)</option>
-                                <option value="cover">Cover (Penuh)</option>
-                                <option value="fill">Fill (Regang)</option>
-                              </select>
+                          <div className="space-y-3 pt-2 border-t border-[var(--app-border)]">
+                            <div className="grid grid-cols-2 gap-3">
+                              <div>
+                                <label className="text-[11px] font-bold text-[var(--app-text-secondary)]">Mode Tampilan (Fit)</label>
+                                <select
+                                  value={
+                                    selectedElement.properties.fit === 'cover' || selectedElement.properties.fit === 'fill'
+                                      ? selectedElement.properties.fit
+                                      : 'contain'
+                                  }
+                                  onChange={(e) =>
+                                    updateElementProperty(
+                                      selectedElement.id,
+                                      'fit',
+                                      e.target.value as 'contain' | 'cover' | 'fill',
+                                    )
+                                  }
+                                  className="w-full min-h-[44px] mt-1 px-2.5 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] focus:outline-none focus:border-[var(--app-accent)]"
+                                >
+                                  <option value="contain">Contain (Utuh)</option>
+                                  <option value="cover">Cover (Penuh)</option>
+                                  <option value="fill">Fill (Regang)</option>
+                                </select>
+                              </div>
+
+                              <div>
+                                <label className="text-[11px] font-bold text-[var(--app-text-secondary)]">Radius Sudut (px)</label>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={100}
+                                  value={
+                                    typeof selectedElement.properties.borderRadius === 'number' &&
+                                    Number.isFinite(selectedElement.properties.borderRadius)
+                                      ? selectedElement.properties.borderRadius
+                                      : 8
+                                  }
+                                  onChange={(e) =>
+                                    updateElementProperty(
+                                      selectedElement.id,
+                                      'borderRadius',
+                                      clampNumericRange(e.target.value, 0, 100, 8),
+                                    )
+                                  }
+                                  className="w-full min-h-[44px] mt-1 px-3 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] tabular-metrics focus:outline-none focus:border-[var(--app-accent)]"
+                                />
+                              </div>
                             </div>
 
-                            <div>
-                              <label className="text-[11px] font-bold text-[var(--app-text-secondary)]">Radius Sudut (px)</label>
-                              <input
-                                type="number"
-                                min={0}
-                                max={100}
-                                value={
-                                  typeof selectedElement.properties.borderRadius === 'number' &&
-                                  Number.isFinite(selectedElement.properties.borderRadius)
-                                    ? selectedElement.properties.borderRadius
-                                    : 8
-                                }
-                                onChange={(e) =>
-                                  updateElementProperty(
-                                    selectedElement.id,
-                                    'borderRadius',
-                                    clampNumericRange(e.target.value, 0, 100, 8),
-                                  )
-                                }
-                                className="w-full min-h-[44px] mt-1 px-3 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] tabular-metrics focus:outline-none focus:border-[var(--app-accent)]"
-                              />
+                            <div className="grid grid-cols-2 gap-3">
+                              <div>
+                                <label className="text-[11px] font-bold text-[var(--app-text-secondary)]">Tebal Border (px)</label>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={20}
+                                  value={
+                                    typeof selectedElement.properties.borderWidth === 'number' &&
+                                    Number.isFinite(selectedElement.properties.borderWidth)
+                                      ? selectedElement.properties.borderWidth
+                                      : 0
+                                  }
+                                  onChange={(e) =>
+                                    updateElementProperty(
+                                      selectedElement.id,
+                                      'borderWidth',
+                                      clampNumericRange(e.target.value, 0, 20, 0),
+                                    )
+                                  }
+                                  className="w-full min-h-[44px] mt-1 px-3 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] tabular-metrics focus:outline-none focus:border-[var(--app-accent)]"
+                                />
+                              </div>
+
+                              <div>
+                                <label className="text-[11px] font-bold text-[var(--app-text-secondary)]">Warna Border</label>
+                                <input
+                                  type="color"
+                                  value={toSafeHexColor(selectedElement.properties.borderColor, '#F2C230')}
+                                  onChange={(e) => updateElementProperty(selectedElement.id, 'borderColor', e.target.value)}
+                                  className="w-full min-h-[44px] mt-1 p-1 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] cursor-pointer"
+                                />
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-2">
+                              <button
+                                type="button"
+                                onClick={() => updateElementProperty(selectedElement.id, 'flipH', !selectedElement.properties.flipH)}
+                                className={`btn-press min-h-[40px] px-3 rounded-xl text-xs font-bold border ${
+                                  selectedElement.properties.flipH
+                                    ? 'bg-[var(--app-accent)] border-[var(--app-accent)] text-[var(--app-accent-ink)]'
+                                    : 'bg-[var(--app-surface-muted)] border-[var(--app-border)] text-[var(--app-text-secondary)]'
+                                }`}
+                              >
+                                Balik Horizontal
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => updateElementProperty(selectedElement.id, 'flipV', !selectedElement.properties.flipV)}
+                                className={`btn-press min-h-[40px] px-3 rounded-xl text-xs font-bold border ${
+                                  selectedElement.properties.flipV
+                                    ? 'bg-[var(--app-accent)] border-[var(--app-accent)] text-[var(--app-accent-ink)]'
+                                    : 'bg-[var(--app-surface-muted)] border-[var(--app-border)] text-[var(--app-text-secondary)]'
+                                }`}
+                              >
+                                Balik Vertikal
+                              </button>
                             </div>
                           </div>
                         )}
@@ -6024,7 +6653,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
                                     !(selectedElement.properties.muted !== false),
                                   )
                                 }
-                                className={`btn-press min-h-[44px] px-3.5 rounded-xl text-xs font-bold transition-colors ${
+                              className={`btn-press min-h-[44px] px-3.5 rounded-xl text-xs font-bold transition-colors ${
                                   selectedElement.properties.muted !== false
                                     ? 'bg-[var(--app-accent)] text-[var(--app-accent-ink)]'
                                     : 'bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-[var(--app-text-secondary)]'
@@ -6032,6 +6661,42 @@ export const StudioView: React.FC<StudioViewProps> = ({
                               >
                                 {selectedElement.properties.muted !== false ? 'Aktif' : 'Nonaktif'}
                               </button>
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-3 pt-1">
+                              <div>
+                                <label className="text-[11px] font-bold text-[var(--app-text-secondary)]">Mode Tampilan (Fit)</label>
+                                <select
+                                  value={selectedElement.properties.fit === 'contain' ? 'contain' : 'cover'}
+                                  onChange={(e) => updateElementProperty(selectedElement.id, 'fit', e.target.value)}
+                                  className="w-full min-h-[44px] mt-1 px-2.5 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] focus:outline-none focus:border-[var(--app-accent)]"
+                                >
+                                  <option value="cover">Cover (Penuh)</option>
+                                  <option value="contain">Contain (Utuh)</option>
+                                </select>
+                              </div>
+                              <div>
+                                <label className="text-[11px] font-bold text-[var(--app-text-secondary)]">Radius Sudut (px)</label>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={100}
+                                  value={
+                                    typeof selectedElement.properties.borderRadius === 'number' &&
+                                    Number.isFinite(selectedElement.properties.borderRadius)
+                                      ? selectedElement.properties.borderRadius
+                                      : 8
+                                  }
+                                  onChange={(e) =>
+                                    updateElementProperty(
+                                      selectedElement.id,
+                                      'borderRadius',
+                                      clampNumericRange(e.target.value, 0, 100, 8),
+                                    )
+                                  }
+                                  className="w-full min-h-[44px] mt-1 px-3 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] tabular-metrics focus:outline-none focus:border-[var(--app-accent)]"
+                                />
+                              </div>
                             </div>
                           </div>
                         )}
@@ -6173,6 +6838,36 @@ export const StudioView: React.FC<StudioViewProps> = ({
                         )}
 
                         <div className="flex items-center justify-between pt-1">
+                          <span className="text-xs text-[var(--app-text-secondary)]">Tampilkan Sampul / Ikon Lagu</span>
+                          <button
+                            type="button"
+                            onClick={() => updateElementProperty(selectedElement.id, 'showArt', !(selectedElement.properties.showArt !== false && selectedElement.properties.showAlbumArt !== false))}
+                            className={`btn-press min-h-[44px] px-3.5 rounded-xl text-xs font-bold ${
+                              selectedElement.properties.showArt !== false && selectedElement.properties.showAlbumArt !== false
+                                ? 'bg-[var(--app-accent)] text-[var(--app-accent-ink)]'
+                                : 'bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-[var(--app-text-secondary)]'
+                            }`}
+                          >
+                            {selectedElement.properties.showArt !== false && selectedElement.properties.showAlbumArt !== false ? 'Aktif' : 'Nonaktif'}
+                          </button>
+                        </div>
+
+                        <div className="flex items-center justify-between pt-1">
+                          <span className="text-xs text-[var(--app-text-secondary)]">Tampilkan Jumlah Antrean</span>
+                          <button
+                            type="button"
+                            onClick={() => updateElementProperty(selectedElement.id, 'showQueueCount', !(selectedElement.properties.showQueueCount !== false))}
+                            className={`btn-press min-h-[44px] px-3.5 rounded-xl text-xs font-bold ${
+                              selectedElement.properties.showQueueCount !== false
+                                ? 'bg-[var(--app-accent)] text-[var(--app-accent-ink)]'
+                                : 'bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-[var(--app-text-secondary)]'
+                            }`}
+                          >
+                            {selectedElement.properties.showQueueCount !== false ? 'Aktif' : 'Nonaktif'}
+                          </button>
+                        </div>
+
+                        <div className="flex items-center justify-between pt-1">
                           <span className="text-xs text-[var(--app-text-secondary)]">Tampilkan Nama Pengirim Request</span>
                           <button
                             type="button"
@@ -6244,6 +6939,57 @@ export const StudioView: React.FC<StudioViewProps> = ({
                               placeholder="Kosongkan untuk pencarian otomatis LRCLIB, atau isi format LRC [mm:ss.xx] / teks biasa..."
                               className="w-full mt-1 px-3 py-2 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] font-mono focus:outline-none focus:border-[var(--app-accent)]"
                             />
+                          </div>
+
+                          <div className="grid grid-cols-3 gap-2">
+                            <div>
+                              <label className="text-[11px] font-semibold text-[var(--app-text-secondary)]">Perataan</label>
+                              <select
+                                value={
+                                  selectedElement.properties.align === 'left' ||
+                                  selectedElement.properties.align === 'right'
+                                    ? selectedElement.properties.align
+                                    : 'center'
+                                }
+                                onChange={(e) => updateElementProperty(selectedElement.id, 'align', e.target.value)}
+                                className="w-full min-h-[44px] mt-1 px-2 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)]"
+                              >
+                                <option value="left">Kiri</option>
+                                <option value="center">Tengah</option>
+                                <option value="right">Kanan</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="text-[11px] font-semibold text-[var(--app-text-secondary)]">Font (px)</label>
+                              <input
+                                type="number"
+                                min={9}
+                                max={24}
+                                value={
+                                  typeof selectedElement.properties.fontSize === 'number' &&
+                                  Number.isFinite(selectedElement.properties.fontSize)
+                                    ? selectedElement.properties.fontSize
+                                    : 11
+                                }
+                                onChange={(e) =>
+                                  updateElementProperty(
+                                    selectedElement.id,
+                                    'fontSize',
+                                    clampNumericRange(e.target.value, 9, 24, 11),
+                                  )
+                                }
+                                className="w-full min-h-[44px] mt-1 px-2.5 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] tabular-metrics"
+                              />
+                            </div>
+                            <div>
+                              <label className="text-[11px] font-semibold text-[var(--app-text-secondary)]">Sorot Teks</label>
+                              <input
+                                type="color"
+                                value={toSafeHexColor(selectedElement.properties.highlightColor, '#FFFFFF')}
+                                onChange={(e) => updateElementProperty(selectedElement.id, 'highlightColor', e.target.value)}
+                                className="w-full min-h-[44px] mt-1 p-1 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] cursor-pointer"
+                              />
+                            </div>
                           </div>
                         </div>
                       );
@@ -6569,6 +7315,39 @@ export const StudioView: React.FC<StudioViewProps> = ({
                             />
                           </div>
                         </div>
+                        <div className="grid grid-cols-2 gap-3">
+                          <div>
+                            <label className="text-[11px] font-bold text-[var(--app-text-secondary)]">Ukuran Font (px)</label>
+                            <input
+                              type="number"
+                              min={10}
+                              max={36}
+                              value={
+                                typeof selectedElement.properties.fontSize === 'number' &&
+                                Number.isFinite(selectedElement.properties.fontSize)
+                                  ? selectedElement.properties.fontSize
+                                  : 12
+                              }
+                              onChange={(e) =>
+                                updateElementProperty(
+                                  selectedElement.id,
+                                  'fontSize',
+                                  clampNumericRange(e.target.value, 10, 36, 12),
+                                )
+                              }
+                              className="w-full min-h-[44px] mt-1 px-3 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] tabular-metrics"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[11px] font-bold text-[var(--app-text-secondary)]">Warna Latar</label>
+                            <input
+                              type="color"
+                              value={toSafeHexColor(selectedElement.properties.bgColor, '#0F1115')}
+                              onChange={(e) => updateElementProperty(selectedElement.id, 'bgColor', e.target.value)}
+                              className="w-full min-h-[44px] mt-1 p-1 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] cursor-pointer"
+                            />
+                          </div>
+                        </div>
                       </div>
                     )}
 
@@ -6786,6 +7565,27 @@ export const StudioView: React.FC<StudioViewProps> = ({
                             placeholder="Contoh: VIP Supporter (kosongkan untuk sembunyi)"
                             className="w-full min-h-[44px] mt-1 px-3 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] focus:outline-none focus:border-[var(--app-accent)]"
                           />
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-3">
+                          <div>
+                            <label className="text-[11px] font-bold text-[var(--app-text-secondary)]">Warna Teks</label>
+                            <input
+                              type="color"
+                              value={toSafeHexColor(selectedElement.properties.textColor, '#FFFFFF')}
+                              onChange={(e) => updateElementProperty(selectedElement.id, 'textColor', e.target.value)}
+                              className="w-full min-h-[44px] mt-1 p-1 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] cursor-pointer"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[11px] font-bold text-[var(--app-text-secondary)]">Warna Latar</label>
+                            <input
+                              type="color"
+                              value={toSafeHexColor(selectedElement.properties.bgColor, '#09090B')}
+                              onChange={(e) => updateElementProperty(selectedElement.id, 'bgColor', e.target.value)}
+                              className="w-full min-h-[44px] mt-1 p-1 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] cursor-pointer"
+                            />
+                          </div>
                         </div>
 
                         <p className="text-[10px] text-[var(--app-text-muted)] leading-relaxed">
@@ -7112,6 +7912,19 @@ export const StudioView: React.FC<StudioViewProps> = ({
                           <span className="text-xs font-bold text-[var(--app-accent-text)] flex items-center gap-1.5">
                             <TrendingUp className="w-4 h-4" /> Pengaturan Progress Bar Donasi
                           </span>
+
+                          <div>
+                            <label className="text-[11px] font-bold text-[var(--app-text-secondary)]">
+                              Judul Target / Label (Opsional)
+                            </label>
+                            <input
+                              type="text"
+                              value={typeof propsObj.label === 'string' ? propsObj.label : ''}
+                              onChange={(e) => updateElementProperty(selectedElement.id, 'label', e.target.value)}
+                              placeholder="Contoh: Target Upgrade Mic"
+                              className="w-full min-h-[44px] mt-1 px-3 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] focus:outline-none focus:border-[var(--app-accent)]"
+                            />
+                          </div>
 
                           <div className="grid grid-cols-2 gap-3">
                             <div>
@@ -7585,25 +8398,172 @@ export const StudioView: React.FC<StudioViewProps> = ({
                         <span className="text-[11px] text-[var(--app-text-secondary)] tabular-metrics">
                           Urutan Lapisan (Layer #{selectedElement.layer})
                         </span>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1">
                           <button
                             type="button"
-                            onClick={() => handleMoveLayer(selectedElement.id, 'up')}
-                            disabled={!canMoveSelectedLayerUp}
-                            className="btn-press min-h-[44px] px-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs text-[var(--app-text-secondary)] hover:text-[var(--app-text)] disabled:opacity-35 disabled:cursor-not-allowed"
+                            onClick={() => handleMoveLayerEdge(selectedElement.id, 'bottom')}
+                            disabled={!canMoveSelectedLayerDown}
+                            className="btn-press min-h-[40px] px-2 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-[11px] text-[var(--app-text-secondary)] hover:text-[var(--app-text)] disabled:opacity-35 disabled:cursor-not-allowed"
+                            title="Ke Paling Bawah"
                           >
-                            Ke Atas
+                            <ChevronsDown className="w-3.5 h-3.5" />
                           </button>
                           <button
                             type="button"
                             onClick={() => handleMoveLayer(selectedElement.id, 'down')}
                             disabled={!canMoveSelectedLayerDown}
-                            className="btn-press min-h-[44px] px-3 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs text-[var(--app-text-secondary)] hover:text-[var(--app-text)] disabled:opacity-35 disabled:cursor-not-allowed"
+                            className="btn-press min-h-[40px] px-2.5 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs text-[var(--app-text-secondary)] hover:text-[var(--app-text)] disabled:opacity-35 disabled:cursor-not-allowed"
                           >
                             Ke Bawah
                           </button>
+                          <button
+                            type="button"
+                            onClick={() => handleMoveLayer(selectedElement.id, 'up')}
+                            disabled={!canMoveSelectedLayerUp}
+                            className="btn-press min-h-[40px] px-2.5 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs text-[var(--app-text-secondary)] hover:text-[var(--app-text)] disabled:opacity-35 disabled:cursor-not-allowed"
+                          >
+                            Ke Atas
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleMoveLayerEdge(selectedElement.id, 'top')}
+                            disabled={!canMoveSelectedLayerUp}
+                            className="btn-press min-h-[40px] px-2 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-[11px] text-[var(--app-text-secondary)] hover:text-[var(--app-text)] disabled:opacity-35 disabled:cursor-not-allowed"
+                            title="Ke Paling Depan"
+                          >
+                            <ChevronsUp className="w-3.5 h-3.5" />
+                          </button>
                         </div>
                       </div>
+
+                      {/* Universal Element Name & Quick Align */}
+                      <div className="pt-3 border-t border-[var(--app-border)] space-y-2.5">
+                        <div>
+                          <label className="text-[11px] font-bold text-[var(--app-text-secondary)]">
+                            Nama Elemen (Label Lapisan)
+                          </label>
+                          <input
+                            type="text"
+                            value={selectedElement.name}
+                            onChange={(e) => updateElementField(selectedElement.id, 'name', e.target.value)}
+                            className="w-full min-h-[40px] mt-1 px-3 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] focus:outline-none focus:border-[var(--app-accent)]"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <span className="text-[11px] font-bold text-[var(--app-text-secondary)] flex items-center gap-1">
+                            <AlignCenter className="w-3.5 h-3.5 text-[var(--app-accent-text)]" /> Posisi Cepat Kanvas
+                          </span>
+                          <div className="grid grid-cols-5 gap-1">
+                            {(
+                              [
+                                { id: 'center_h', label: 'Tengah H' },
+                                { id: 'center_v', label: 'Tengah V' },
+                                { id: 'center_both', label: 'Pusat' },
+                                { id: 'fit_safe', label: 'Safe' },
+                                { id: 'fill', label: 'Penuh' },
+                              ] as const
+                            ).map((act) => (
+                              <button
+                                key={act.id}
+                                type="button"
+                                onClick={() => handleQuickAlignSelected(act.id)}
+                                className="btn-press min-h-[36px] px-1 rounded-lg bg-[var(--app-surface-muted)] border border-[var(--app-border)] hover:border-[var(--app-accent-border)] text-[10px] font-semibold text-[var(--app-text-secondary)] hover:text-[var(--app-text)] truncate"
+                              >
+                                {act.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Universal Event Trigger Configuration */}
+                      {selectedElement.type !== 'screen_capture' && selectedElement.type !== 'camera' && (
+                        <div className="pt-3 border-t border-[var(--app-border)] space-y-2.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-bold text-[var(--app-accent-text)] flex items-center gap-1">
+                              <Zap className="w-3.5 h-3.5" /> Aturan Pemicu Event (Auto-Trigger)
+                            </span>
+                            {selectedElement.triggerConfig && (
+                              <button
+                                type="button"
+                                onClick={() => updateElementField(selectedElement.id, 'triggerConfig', undefined)}
+                                className="text-[10px] text-rose-400 hover:underline font-semibold"
+                              >
+                                Reset
+                              </button>
+                            )}
+                          </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            <div>
+                              <label className="text-[10px] font-bold text-[var(--app-text-secondary)]">Jenis Event</label>
+                              <select
+                                value={selectedElement.triggerConfig?.eventType || ''}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  if (!val) {
+                                    updateElementField(selectedElement.id, 'triggerConfig', undefined);
+                                  } else {
+                                    updateElementTrigger(selectedElement.id, { eventType: val });
+                                  }
+                                }}
+                                className="w-full min-h-[40px] mt-1 px-2 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)]"
+                              >
+                                <option value="">Tanpa Pemicu Khusus</option>
+                                <option value="gift">Gift / Koin</option>
+                                <option value="follow">Follower Baru</option>
+                                <option value="like">Like / Tap Layar</option>
+                                <option value="chat">Komentar Chat</option>
+                                <option value="donation">Donasi</option>
+                                <option value="all">Semua Event</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="text-[10px] font-bold text-[var(--app-text-secondary)]">Minimal Koin/Jumlah</label>
+                              <input
+                                type="number"
+                                min={0}
+                                value={selectedElement.triggerConfig?.minAmount ?? 0}
+                                onChange={(e) =>
+                                  updateElementTrigger(selectedElement.id, {
+                                    minAmount: clampNumericRange(e.target.value, 0, 1000000, 0),
+                                  })
+                                }
+                                className="w-full min-h-[40px] mt-1 px-2.5 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] tabular-metrics"
+                              />
+                            </div>
+                          </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            <div>
+                              <label className="text-[10px] font-bold text-[var(--app-text-secondary)]">Kata Kunci Chat</label>
+                              <input
+                                type="text"
+                                value={selectedElement.triggerConfig?.matchKeyword || ''}
+                                onChange={(e) =>
+                                  updateElementTrigger(selectedElement.id, { matchKeyword: e.target.value })
+                                }
+                                placeholder="Contoh: !gg atau mawar"
+                                className="w-full min-h-[40px] mt-1 px-2.5 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)]"
+                              />
+                            </div>
+                            <div>
+                              <label className="text-[10px] font-bold text-[var(--app-text-secondary)]">Cooldown (Detik)</label>
+                              <input
+                                type="number"
+                                min={0}
+                                max={300}
+                                value={selectedElement.triggerConfig?.cooldownSec ?? 0}
+                                onChange={(e) =>
+                                  updateElementTrigger(selectedElement.id, {
+                                    cooldownSec: clampNumericRange(e.target.value, 0, 300, 0),
+                                  })
+                                }
+                                className="w-full min-h-[40px] mt-1 px-2.5 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] tabular-metrics"
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   </fieldset>
                 </>
@@ -7919,7 +8879,7 @@ export const StudioView: React.FC<StudioViewProps> = ({
           {/* TAB 3: ONE SHARED PRESET SYSTEM */}
           {activeSidePanel === 'presets' && (
             <div className="space-y-4 lg:max-h-[520px] lg:overflow-y-auto lg:pr-1">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-xs font-bold text-[var(--app-text)] flex items-center gap-1.5">
                     <FolderOpen className="w-4 h-4 text-[var(--app-accent-text)]" /> Pustaka Preset Bersama
@@ -7928,35 +8888,69 @@ export const StudioView: React.FC<StudioViewProps> = ({
                     Pilih preset untuk diterapkan ke canvas atau simpan scene aktif
                   </p>
                 </div>
-                <button
-                  type="button"
-                  disabled={isModeBMutationLocked}
-                  onClick={() => {
-                    setSidebarCreateError(null);
-                    setNewPresetModalOpen(true);
-                  }}
-                  className="btn-press min-h-[44px] px-3.5 bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] text-[var(--app-accent-ink)] rounded-xl text-xs font-bold flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
-                >
-                  <Plus className="w-3.5 h-3.5" /> Baru
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {onSaveActivePreset && (
+                    <button
+                      type="button"
+                      disabled={isStrictModeBLocked || isSavingActivePreset}
+                      onClick={() => void handleSaveActivePresetClick()}
+                      className="btn-press min-h-[40px] px-3 bg-[var(--app-surface-muted)] hover:bg-[var(--app-surface-hover)] border border-[var(--app-border)] text-[var(--app-text)] rounded-xl text-[11px] font-bold flex items-center gap-1 disabled:opacity-40"
+                    >
+                      <Check className="w-3.5 h-3.5 text-[var(--app-ok)]" />
+                      <span>Simpan Aktif</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={isModeBMutationLocked}
+                    onClick={() => {
+                      setSidebarCreateError(null);
+                      setNewPresetModalOpen(true);
+                    }}
+                    className="btn-press min-h-[40px] px-3 bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] text-[var(--app-accent-ink)] rounded-xl text-[11px] font-bold flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Preset Baru
+                  </button>
+                </div>
               </div>
 
-              {/* Preset Category Filter */}
-              <div className="flex items-center p-1 bg-[var(--app-surface-muted)] rounded-xl border border-[var(--app-border)] text-[11px] font-semibold">
-                {(['all', 'hp_screen', 'landscape', 'favorites'] as PresetCategory[]).map((cat) => (
-                  <button
-                    key={cat}
-                    type="button"
-                    onClick={() => setPresetFilterCategory(cat)}
-                    className={`btn-press flex-1 min-h-[44px] rounded-lg transition-colors capitalize ${
-                      presetFilterCategory === cat
-                        ? 'bg-[var(--app-accent)] text-[var(--app-accent-ink)] font-bold'
-                        : 'text-[var(--app-text-secondary)] hover:text-[var(--app-text)]'
-                    }`}
-                  >
-                    {cat === 'all' ? 'Semua' : cat === 'hp_screen' ? '9:16 HP' : cat === 'landscape' ? '16:9 PC' : 'Favorit'}
-                  </button>
-                ))}
+              {/* Preset Search & Category Filter */}
+              <div className="space-y-2">
+                <div className="relative">
+                  <input
+                    type="text"
+                    value={presetSearchQuery}
+                    onChange={(e) => setPresetSearchQuery(e.target.value)}
+                    placeholder="Cari nama, deskripsi, atau rasio (9:16, 16:9, 1:1)..."
+                    className="w-full min-h-[42px] pl-9 pr-3 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] placeholder-[var(--app-text-muted)] focus:outline-none focus:border-[var(--app-accent)]"
+                  />
+                  <Search className="w-4 h-4 text-[var(--app-text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
+                </div>
+
+                <div className="flex items-center p-1 bg-[var(--app-surface-muted)] rounded-xl border border-[var(--app-border)] text-[11px] font-semibold overflow-x-auto no-scrollbar">
+                  {(['all', 'hp_screen', 'landscape', 'portrait', 'favorites'] as PresetCategory[]).map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setPresetFilterCategory(cat)}
+                      className={`btn-press flex-1 min-h-[40px] px-2 rounded-lg transition-colors whitespace-nowrap ${
+                        presetFilterCategory === cat
+                          ? 'bg-[var(--app-accent)] text-[var(--app-accent-ink)] font-bold'
+                          : 'text-[var(--app-text-secondary)] hover:text-[var(--app-text)]'
+                      }`}
+                    >
+                      {cat === 'all'
+                        ? 'Semua'
+                        : cat === 'hp_screen'
+                          ? '9:16 HP'
+                          : cat === 'landscape'
+                            ? '16:9 PC'
+                            : cat === 'portrait'
+                              ? '1:1'
+                              : 'Favorit'}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               {/* Presets List */}
@@ -8031,26 +9025,48 @@ export const StudioView: React.FC<StudioViewProps> = ({
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-1.5 shrink-0">
+                        <div className="flex items-center gap-1 shrink-0">
                           {onToggleFavoritePreset && (
                             <button
                               type="button"
                               onClick={() => onToggleFavoritePreset(preset.id)}
-                              className={`btn-press min-h-[44px] min-w-[44px] rounded-xl border text-xs flex items-center justify-center ${
+                              className={`btn-press min-h-[40px] min-w-[40px] rounded-xl border text-xs flex items-center justify-center ${
                                 preset.isFavorite
                                   ? 'text-[var(--app-accent-text)] border-[var(--app-accent-border)] bg-[var(--app-accent-soft)]'
                                   : 'text-[var(--app-text-muted)] border-[var(--app-border)] bg-[var(--app-surface-muted)]'
                               }`}
                               title="Favorit"
                             >
-                              <Star className="w-4 h-4 fill-current" />
+                              <Star className="w-3.5 h-3.5 fill-current" />
+                            </button>
+                          )}
+                          {onDuplicatePreset && (
+                            <button
+                              type="button"
+                              disabled={isModeBMutationLocked}
+                              onClick={() => onDuplicatePreset(preset.id)}
+                              className="btn-press min-h-[40px] min-w-[40px] rounded-xl border border-[var(--app-border)] bg-[var(--app-surface-muted)] text-[var(--app-text-secondary)] hover:text-[var(--app-text)] flex items-center justify-center disabled:opacity-40"
+                              title="Duplikasi Preset"
+                            >
+                              <Copy className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {onDeletePreset && presets.length > 1 && (
+                            <button
+                              type="button"
+                              disabled={isModeBMutationLocked}
+                              onClick={() => setPendingDeletePresetId(preset.id)}
+                              className="btn-press min-h-[40px] min-w-[40px] rounded-xl border border-rose-500/35 bg-[var(--app-error-soft)] text-[var(--app-error)] flex items-center justify-center disabled:opacity-40"
+                              title="Hapus Preset"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
                             </button>
                           )}
                           <button
                             type="button"
                             disabled={isStrictModeBLocked || isModeBActionPending}
                             onClick={() => handleApplyPresetToScene(preset)}
-                            className="btn-press min-h-[44px] px-3 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] text-[var(--app-accent-ink)] text-[11px] font-bold disabled:opacity-40 disabled:cursor-not-allowed"
+                            className="btn-press min-h-[40px] px-2.5 rounded-xl bg-[var(--app-accent)] hover:bg-[var(--app-accent-hover)] text-[var(--app-accent-ink)] text-[11px] font-bold disabled:opacity-40 disabled:cursor-not-allowed"
                           >
                             Terapkan
                           </button>
@@ -8059,6 +9075,11 @@ export const StudioView: React.FC<StudioViewProps> = ({
                     </div>
                   );
                 })}
+                {filteredPresets.length === 0 && (
+                  <div className="py-5 text-center text-xs text-[var(--app-text-muted)]">
+                    Tidak ada preset yang cocok dengan pencarian atau filter ini.
+                  </div>
+                )}
               </div>
 
               {/* Active Preset Mode B Background & Screensaver Settings */}
@@ -8580,6 +9601,39 @@ export const StudioView: React.FC<StudioViewProps> = ({
                 </button>
               </div>
 
+              {selectedLayerElementIds.length > 0 && (
+                <div className="p-2.5 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-accent-border)] flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-[var(--app-accent-text)] tabular-metrics">
+                    {selectedLayerElementIds.length} elemen terpilih
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={isStrictModeBLocked}
+                      onClick={handleBatchDuplicateSelectedLayers}
+                      className="btn-press min-h-[36px] px-2.5 rounded-lg bg-[var(--app-surface)] border border-[var(--app-border)] text-[var(--app-text)] text-[11px] font-semibold flex items-center gap-1 disabled:opacity-40"
+                    >
+                      <Copy className="w-3 h-3" /> Duplikasi
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isStrictModeBLocked}
+                      onClick={handleBatchDeleteSelectedLayers}
+                      className="btn-press min-h-[36px] px-2.5 rounded-lg bg-[var(--app-error-soft)] border border-rose-500/35 text-[var(--app-error)] text-[11px] font-semibold flex items-center gap-1 disabled:opacity-40"
+                    >
+                      <Trash2 className="w-3 h-3" /> Hapus
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedLayerElementIds([])}
+                      className="btn-press min-h-[36px] px-2 rounded-lg text-[var(--app-text-muted)] hover:text-[var(--app-text)] text-[11px]"
+                    >
+                      Batal
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {!activePreset && (
                 <div className="p-2.5 rounded-xl bg-[var(--app-warn-soft)] border border-amber-500/35 text-[11px] text-[var(--app-warn)]">
                   Pilih preset aktif untuk mengelola struktur grup.
@@ -8825,6 +9879,33 @@ export const StudioView: React.FC<StudioViewProps> = ({
                             title={elem.locked ? 'Buka kunci' : 'Kunci'}
                           >
                             {elem.locked ? <Lock className="w-4 h-4" /> : <Unlock className="w-4 h-4" />}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isStrictModeBLocked || elem.locked || isGroupLocked}
+                            onClick={() => handleMoveLayer(elem.id, 'up')}
+                            className="btn-press min-h-[40px] min-w-[34px] rounded-lg text-[var(--app-text-secondary)] hover:text-[var(--app-text)] flex items-center justify-center disabled:opacity-35 disabled:cursor-not-allowed"
+                            title="Naikkan lapisan"
+                          >
+                            <ChevronUp className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isStrictModeBLocked || elem.locked || isGroupLocked}
+                            onClick={() => handleMoveLayer(elem.id, 'down')}
+                            className="btn-press min-h-[40px] min-w-[34px] rounded-lg text-[var(--app-text-secondary)] hover:text-[var(--app-text)] flex items-center justify-center disabled:opacity-35 disabled:cursor-not-allowed"
+                            title="Turunkan lapisan"
+                          >
+                            <ChevronDown className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isStrictModeBLocked || elem.locked || isGroupLocked}
+                            onClick={() => handleDelete(elem.id)}
+                            className="btn-press min-h-[40px] min-w-[34px] rounded-lg text-[var(--app-text-muted)] hover:text-[var(--app-error)] flex items-center justify-center disabled:opacity-35 disabled:cursor-not-allowed"
+                            title="Hapus elemen"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         </div>
                       );
@@ -9139,6 +10220,54 @@ export const StudioView: React.FC<StudioViewProps> = ({
           </div>
         </div>
       )}
+      {/* In-App Delete Preset Confirmation Dialog */}
+      {pendingDeletePresetId && (() => {
+        const targetPreset = presets.find((p) => p.id === pendingDeletePresetId);
+        if (!targetPreset) return null;
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Konfirmasi hapus preset"
+            className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+            onClick={() => setPendingDeletePresetId(null)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="anim-pop-in w-full max-w-sm rounded-2xl bg-[var(--app-surface-elevated)] border border-[var(--app-border-strong)] p-5 space-y-4 shadow-2xl"
+            >
+              <div className="space-y-1.5">
+                <h3 className="text-sm font-display font-bold text-[var(--app-text)] flex items-center gap-2">
+                  <Trash2 className="w-4 h-4 text-[var(--app-error)]" />
+                  <span>Hapus Preset?</span>
+                </h3>
+                <p className="text-xs text-[var(--app-text-secondary)] leading-relaxed">
+                  Preset <strong className="text-[var(--app-text)]">&ldquo;{targetPreset.name}&rdquo;</strong> ({targetPreset.elements.length} elemen) akan dihapus secara permanen dari pustaka lokal.
+                </p>
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPendingDeletePresetId(null)}
+                  className="btn-press min-h-[44px] px-4 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs font-semibold text-[var(--app-text-secondary)] hover:text-[var(--app-text)]"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onDeletePreset?.(targetPreset.id);
+                    setPendingDeletePresetId(null);
+                  }}
+                  className="btn-press min-h-[44px] px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold"
+                >
+                  Ya, Hapus Preset
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
       </>
       )}
     </div>

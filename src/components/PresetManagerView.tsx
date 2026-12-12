@@ -3,10 +3,14 @@ import {
   StudioPreset,
   PresetCategory,
   CanvasOrientation,
-  StudioElement,
 } from '../types';
 import { importPresetPackageFile, exportPresetPackageFile } from '../services/presetTransfer';
 import { StorageService } from '../services/storage';
+import {
+  generateOrientationAwareTemplateElements,
+  presetMatchesFilter,
+  type StudioTemplateKind,
+} from '../services/studioCanvasLayout';
 import {
   Layout,
   Plus,
@@ -22,6 +26,7 @@ import {
   X,
   Download,
   Upload,
+  Search,
 } from 'lucide-react';
 
 interface PresetManagerViewProps {
@@ -84,9 +89,11 @@ export const PresetManagerView: React.FC<PresetManagerViewProps> = ({
   onNavigateToStudio,
 }) => {
   const [activeCategory, setActiveCategory] = useState<PresetCategory>('all');
+  const [searchQuery, setSearchQuery] = useState('');
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [editingPresetId, setEditingPresetId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState('');
+  const [pendingDeletePresetId, setPendingDeletePresetId] = useState<string | null>(null);
   const presetImportInputRef = useRef<HTMLInputElement>(null);
   const isTransferringRef = useRef(false);
   const [isTransferringPreset, setIsTransferringPreset] = useState(false);
@@ -100,15 +107,14 @@ export const PresetManagerView: React.FC<PresetManagerViewProps> = ({
   const [newCategory, setNewCategory] = useState<PresetCategory>('hp_screen');
   const [newOrientation, setNewOrientation] = useState<CanvasOrientation>('9:16');
   const [newDescription, setNewDescription] = useState('');
-  const [starterTemplate, setStarterTemplate] = useState<
-    'blank' | 'gaming' | 'chatting' | 'music'
-  >('gaming');
+  const [starterTemplate, setStarterTemplate] = useState<StudioTemplateKind>('gaming');
 
-  const filteredPresets = presets.filter((p) => {
-    if (activeCategory === 'favorites') return p.isFavorite;
-    if (activeCategory === 'all') return true;
-    return p.category === activeCategory;
-  });
+  const filteredPresets = presets.filter((p) =>
+    presetMatchesFilter(p, activeCategory, searchQuery)
+  );
+  const pendingDeletePreset = pendingDeletePresetId
+    ? presets.find((p) => p.id === pendingDeletePresetId) || null
+    : null;
 
   const notifyLockedModeB = () => {
     setTransferNotice({
@@ -249,138 +255,7 @@ export const PresetManagerView: React.FC<PresetManagerViewProps> = ({
       return;
     }
 
-    let elements: StudioElement[] = [];
-
-    if (starterTemplate === 'gaming') {
-      elements = [
-        {
-          id: `elem_screen_${Date.now()}`,
-          name: 'Layar Game (Screen Capture)',
-          type: 'screen_capture',
-          x: 0,
-          y: 20,
-          width: 100,
-          height: 56,
-          layer: 1,
-          visible: true,
-          locked: true,
-          opacity: 100,
-          rotation: 0,
-          properties: { fps: 60 },
-        },
-        {
-          id: `elem_cam_${Date.now()}`,
-          name: 'Facecam Bulat',
-          type: 'camera',
-          x: 6,
-          y: 4,
-          width: 28,
-          height: 15,
-          layer: 2,
-          visible: true,
-          locked: false,
-          opacity: 100,
-          rotation: 0,
-          properties: { borderRadius: 16, borderColor: '#F2C230' },
-        },
-        {
-          id: `elem_chat_${Date.now()}`,
-          name: 'Live Chat Penonton',
-          type: 'chat_message',
-          x: 6,
-          y: 78,
-          width: 88,
-          height: 20,
-          layer: 3,
-          visible: true,
-          locked: false,
-          opacity: 90,
-          rotation: 0,
-          properties: { maxMessages: 4 },
-        },
-      ];
-    } else if (starterTemplate === 'chatting') {
-      elements = [
-        {
-          id: `elem_cam_${Date.now()}`,
-          name: 'Kamera Utama Full Frame',
-          type: 'camera',
-          x: 0,
-          y: 0,
-          width: 100,
-          height: 100,
-          layer: 1,
-          visible: true,
-          locked: true,
-          opacity: 100,
-          rotation: 0,
-          properties: { facingMode: 'user' },
-        },
-        {
-          id: `elem_chat_${Date.now()}`,
-          name: 'Kotak Chat Kaca',
-          type: 'chat_message',
-          x: 6,
-          y: 60,
-          width: 88,
-          height: 30,
-          layer: 2,
-          visible: true,
-          locked: false,
-          opacity: 85,
-          rotation: 0,
-          properties: { maxMessages: 6 },
-        },
-        {
-          id: `elem_alert_${Date.now()}`,
-          name: 'Alert Gift & Follow',
-          type: 'event_alert',
-          x: 10,
-          y: 10,
-          width: 80,
-          height: 12,
-          layer: 3,
-          visible: true,
-          locked: false,
-          opacity: 100,
-          rotation: 0,
-          properties: { soundEnabled: true },
-        },
-      ];
-    } else if (starterTemplate === 'music') {
-      elements = [
-        {
-          id: `elem_song_${Date.now()}`,
-          name: 'Now Playing Widget',
-          type: 'song_request',
-          x: 6,
-          y: 40,
-          width: 88,
-          height: 16,
-          layer: 2,
-          visible: true,
-          locked: false,
-          opacity: 100,
-          rotation: 0,
-          properties: { showAlbumArt: true },
-        },
-        {
-          id: `elem_chat_${Date.now()}`,
-          name: 'Request Queue Chat',
-          type: 'chat_message',
-          x: 6,
-          y: 65,
-          width: 88,
-          height: 25,
-          layer: 3,
-          visible: true,
-          locked: false,
-          opacity: 90,
-          rotation: 0,
-          properties: { maxMessages: 5 },
-        },
-      ];
-    }
+    const elements = generateOrientationAwareTemplateElements(starterTemplate, newOrientation);
 
     isTransferringRef.current = true;
     setIsTransferringPreset(true);
@@ -473,15 +348,15 @@ export const PresetManagerView: React.FC<PresetManagerViewProps> = ({
           </div>
         </div>
 
-        {/* Category Segmented Bar */}
-        <div className="pt-2.5 border-t border-[var(--app-border)] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        {/* Category Segmented Bar + Search */}
+        <div className="pt-2.5 border-t border-[var(--app-border)] flex flex-col md:flex-row md:items-center justify-between gap-2">
           <div className="flex items-center gap-1 p-1 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] overflow-x-auto no-scrollbar">
             {(
               [
                 { id: 'all', label: 'Semua' },
                 { id: 'hp_screen', label: '9:16 HP' },
                 { id: 'landscape', label: '16:9 PC' },
-                { id: 'portrait', label: 'Portrait' },
+                { id: 'portrait', label: '1:1' },
                 { id: 'favorites', label: 'Favorit' },
               ] as const
             ).map((cat) => (
@@ -500,9 +375,26 @@ export const PresetManagerView: React.FC<PresetManagerViewProps> = ({
             ))}
           </div>
 
-          <p className="text-[11px] text-[var(--app-text-muted)]">
-            Ekspor JSON membawa seluruh elemen &amp; media lokal.
-          </p>
+          <div className="relative md:w-64 shrink-0">
+            <Search className="w-3.5 h-3.5 text-[var(--app-text-muted)] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Cari nama preset..."
+              className="w-full min-h-[44px] pl-8 pr-8 bg-[var(--app-surface-muted)] border border-[var(--app-border)] rounded-xl text-xs text-[var(--app-text)] placeholder-[var(--app-text-muted)] focus:outline-none focus:border-[var(--app-accent)]"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Hapus pencarian preset"
+                className="min-h-[36px] min-w-[36px] absolute right-1 top-1/2 -translate-y-1/2 rounded-lg text-[var(--app-text-muted)] hover:text-[var(--app-text)] flex items-center justify-center"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
         </div>
 
         {transferNotice && (
@@ -529,7 +421,28 @@ export const PresetManagerView: React.FC<PresetManagerViewProps> = ({
         )}
       </header>
 
-      {/* Preset Cards Grid */}
+      {/* Filtered Empty State */}
+      {filteredPresets.length === 0 ? (
+        <section className="rounded-2xl bg-[var(--app-surface)] border border-[var(--app-border)] p-6 text-center space-y-2">
+          <p className="text-sm font-bold text-[var(--app-text)]">
+            Tidak ada preset yang cocok dengan filter saat ini
+          </p>
+          <p className="text-xs text-[var(--app-text-secondary)]">
+            Coba ubah kategori atau kata kunci pencarian untuk melihat preset yang tersimpan.
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveCategory('all');
+              setSearchQuery('');
+            }}
+            className="btn-press mt-2 min-h-[44px] px-4 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs font-semibold text-[var(--app-text)]"
+          >
+            Tampilkan Semua Preset
+          </button>
+        </section>
+      ) : (
+      /* Preset Cards Grid */
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
         {filteredPresets.map((preset) => {
           const isActive = preset.id === activePresetId;
@@ -660,7 +573,7 @@ export const PresetManagerView: React.FC<PresetManagerViewProps> = ({
                           notifyLockedModeB();
                           return;
                         }
-                        onDeletePreset(preset.id);
+                        setPendingDeletePresetId(preset.id);
                       }}
                       className="btn-press min-w-[44px] min-h-[44px] rounded-xl bg-[var(--app-surface)] hover:bg-rose-950/60 border border-[var(--app-border)] hover:border-rose-700/60 text-[var(--app-text-muted)] hover:text-rose-300 disabled:opacity-40 flex items-center justify-center"
                       aria-label={`Hapus ${preset.name}`}
@@ -701,6 +614,7 @@ export const PresetManagerView: React.FC<PresetManagerViewProps> = ({
           );
         })}
       </div>
+      )}
 
       {/* Create Preset Modal */}
       {isCreateModalOpen && (
@@ -799,6 +713,7 @@ export const PresetManagerView: React.FC<PresetManagerViewProps> = ({
                       { id: 'gaming', label: 'Mobile Gaming', desc: 'Screen + Facecam + Chat' },
                       { id: 'chatting', label: 'Just Chatting', desc: 'Kamera + Alert + Chat' },
                       { id: 'music', label: 'Music Stream', desc: 'Now Playing + Chat' },
+                      { id: 'podcast', label: 'Dual / Podcast', desc: 'Dual Cam / Tamu + Chat' },
                       { id: 'blank', label: 'Kanvas Kosong', desc: 'Mulai dari nol' },
                     ] as const
                   ).map((tmpl) => (
@@ -860,6 +775,50 @@ export const PresetManagerView: React.FC<PresetManagerViewProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+      {/* In-App Delete Confirmation Modal */}
+      {pendingDeletePreset && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Konfirmasi hapus preset ${pendingDeletePreset.name}`}
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setPendingDeletePresetId(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-[var(--app-surface-elevated)] border border-[var(--app-border-strong)] rounded-2xl max-w-sm w-full p-5 shadow-2xl space-y-4 anim-pop-in"
+          >
+            <div className="space-y-1.5">
+              <h3 className="text-sm font-display font-bold text-[var(--app-text)]">
+                Hapus Preset Ini?
+              </h3>
+              <p className="text-xs text-[var(--app-text-secondary)] leading-relaxed">
+                Preset <span className="font-bold text-[var(--app-text)]">“{pendingDeletePreset.name}”</span> akan dihapus permanen dari penyimpanan lokal.
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDeletePresetId(null)}
+                className="btn-press min-h-[44px] px-4 rounded-xl bg-[var(--app-surface-muted)] border border-[var(--app-border)] text-xs font-semibold text-[var(--app-text-secondary)]"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const id = pendingDeletePreset.id;
+                  setPendingDeletePresetId(null);
+                  onDeletePreset(id);
+                }}
+                className="btn-press min-h-[44px] px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold"
+              >
+                Ya, Hapus
+              </button>
+            </div>
           </div>
         </div>
       )}
