@@ -105,6 +105,7 @@ import {
   applyBackgroundRuntimeSettings,
   exportJsonFileNative,
   getNativeSongRequestStateNative,
+  getStagedLocalSongRequestAudioKeysNative,
   hideFloatingHud,
   isFloatingHudVisible,
   onFloatingHudClick,
@@ -113,6 +114,7 @@ import {
   onHudResync,
   pushHudState,
   showFloatingHud,
+  stageLocalSongRequestAudioNative,
   syncHudCustomSoundsNative,
   syncSongRequestStateNative,
   updateFloatingHud,
@@ -121,6 +123,12 @@ import {
   type NativeSongRequestQueueEntry,
   type NativeSongRequestStateSnapshot,
 } from './services/nativeCompanionBridge';
+import {
+  collectLocalStagingWarnings,
+  ensureLocalItemsStagedForNative,
+  mapSongRequestItemToNativeEntry,
+  type LocalNativeStageRecord,
+} from './services/nativeSongRequestSync';
 import {
   canChangeActivePresetDuringModeB,
   forwardModeBOverlayEvent,
@@ -2981,31 +2989,66 @@ export default function App() {
     [isNativeAndroidPlatform]
   );
 
+  // Stage authorized local audio assets once into Android app-private storage for background playback
+  const stagedLocalSrAudioCacheRef = useRef<Map<string, LocalNativeStageRecord>>(new Map());
+  const stagingLocalSrInFlightRef = useRef<Set<string>>(new Set());
+  const shownLocalSrWarningSetRef = useRef<Set<string>>(new Set());
+  const [localSrStageRevision, setLocalSrStageRevision] = useState<number>(0);
+
+  useEffect(() => {
+    if (!isNativeAndroidPlatform) return;
+    let cancelled = false;
+    const allItems: Array<SongRequestItem | null | undefined> = [
+      srState.currentTrack,
+      ...srState.queue,
+    ];
+    void (async () => {
+      const { newlyResolvedCount, warnings } = await ensureLocalItemsStagedForNative(
+        allItems,
+        stagedLocalSrAudioCacheRef.current,
+        {
+          loadStudioAssetBlob: async (assetId: string) => {
+            const assets = await StorageService.getStudioMediaAssetsForPresetTransfer([assetId]);
+            const match = assets.find((asset) => asset.id === assetId) || assets[0];
+            return match?.blob
+              ? { blob: match.blob, mimeType: match.mimeType, name: match.name }
+              : null;
+          },
+          getSessionLocalFile: (trackId: string) => localFilesMapRef.current.get(trackId),
+          stageAudio: stageLocalSongRequestAudioNative,
+          getStagedKeys: getStagedLocalSongRequestAudioKeysNative,
+        },
+        stagingLocalSrInFlightRef.current
+      );
+      if (cancelled) return;
+      for (const warning of warnings) {
+        if (!shownLocalSrWarningSetRef.current.has(warning)) {
+          shownLocalSrWarningSetRef.current.add(warning);
+          showInAppNotice({
+            tone: 'warn',
+            title: 'Audio Lokal Background',
+            message: warning,
+          });
+        }
+      }
+      if (newlyResolvedCount > 0) {
+        setLocalSrStageRevision((rev) => rev + 1);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isNativeAndroidPlatform, srState.queue, srState.currentTrack]);
+
   // Synchronize Song Request state & policy to NativeSongRequestManager for background Android execution
   const lastNativeSrSyncJsonRef = useRef<string>('');
   useEffect(() => {
     if (!isNativeAndroidPlatform || nativeSrReconcileInFlightRef.current) return;
-    const mapItemToNative = (item: SongRequestItem | null | undefined): NativeSongRequestQueueEntry | null => {
-      if (!item || !item.audioUrl) return null;
-      const lowerUrl = item.audioUrl.trim().toLowerCase();
-      if (!lowerUrl.startsWith('http://') && !lowerUrl.startsWith('https://')) return null;
-      return {
-        id: item.id,
-        title: item.title,
-        artist: item.artist || 'Unknown Artist',
-        provider: item.provider,
-        providerTrackId: item.providerTrackId || item.id,
-        sourceType: item.sourceType,
-        url: item.audioUrl,
-        mimeType: item.mimeType || 'audio/mpeg',
-        durationSec: Number.isFinite(item.durationSec) ? Math.max(0, Math.round(item.durationSec)) : 0,
-        requester: item.requester || 'Viewer',
-        licenseType: item.licenseType || '',
-        attribution: item.attribution || '',
-        ...(item.externalUrl ? { externalUrl: item.externalUrl } : {}),
-        requestedAt: item.requestedAt || Date.now(),
-      };
-    };
+    const cache = stagedLocalSrAudioCacheRef.current;
+    const localStagingWarnings = collectLocalStagingWarnings(
+      [srState.currentTrack, ...srState.queue],
+      cache
+    );
 
     const payload = {
       enabled: srState.policy.enabled,
@@ -3022,9 +3065,10 @@ export default function App() {
       enableWikimediaCatalog: true,
       enableOpenCcCatalog: true,
       queue: srState.queue
-        .map(mapItemToNative)
+        .map((item) => mapSongRequestItemToNativeEntry(item, cache))
         .filter((entry): entry is NativeSongRequestQueueEntry => entry !== null),
-      currentTrack: mapItemToNative(srState.currentTrack),
+      currentTrack: mapSongRequestItemToNativeEntry(srState.currentTrack, cache),
+      ...(localStagingWarnings.length > 0 ? { localStagingWarnings } : {}),
     };
 
     const serialized = JSON.stringify(payload);
@@ -3042,6 +3086,7 @@ export default function App() {
     musicMuted,
     settings.audioVolume,
     settings.operatingMode,
+    localSrStageRevision,
   ]);
 
   // Synchronize custom imported Soundboard blobs to Android native SoundPool when soundboard changes

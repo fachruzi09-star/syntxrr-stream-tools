@@ -5358,6 +5358,7 @@ export class SongRequestEngine {
       artist: string;
       provider: string;
       providerTrackId?: string;
+      sourceType?: string;
       url: string;
       mimeType?: string;
       durationSec?: number;
@@ -5366,6 +5367,9 @@ export class SongRequestEngine {
       attribution?: string;
       externalUrl?: string;
       requestedAt?: number;
+      localAssetId?: string;
+      localSessionTrackId?: string;
+      localAssetKey?: string;
     } | null;
     queue?: Array<{
       id: string;
@@ -5373,6 +5377,7 @@ export class SongRequestEngine {
       artist: string;
       provider: string;
       providerTrackId?: string;
+      sourceType?: string;
       url: string;
       mimeType?: string;
       durationSec?: number;
@@ -5381,6 +5386,9 @@ export class SongRequestEngine {
       attribution?: string;
       externalUrl?: string;
       requestedAt?: number;
+      localAssetId?: string;
+      localSessionTrackId?: string;
+      localAssetKey?: string;
     }>;
     notices?: Array<{ message: string; timestamp?: number }>;
     player?: {
@@ -5396,14 +5404,66 @@ export class SongRequestEngine {
     if (!snapshot || typeof snapshot !== 'object') return false;
 
     const mapNativeEntry = (entry: NonNullable<typeof snapshot.currentTrack>): SongRequestItem | null => {
-      if (!entry || !entry.id || !entry.title || !isPlayableAudioStreamUrl(entry.url, entry.mimeType)) {
+      if (!entry || !entry.id || !entry.title) {
         return null;
       }
-      const provider = normalizeSongRequestProvider(entry.provider, 'remote_url');
+      const trimmedUrl = typeof entry.url === 'string' ? entry.url.trim() : '';
+      const isLocalEntry =
+        entry.sourceType === 'authorized_local_asset' ||
+        entry.provider === 'local_authorized' ||
+        trimmedUrl.startsWith('native-local://');
+
       const durSec =
         typeof entry.durationSec === 'number' && Number.isFinite(entry.durationSec)
           ? Math.max(0, Math.round(entry.durationSec))
           : 0;
+
+      if (isLocalEntry) {
+        const keyFromUrl = trimmedUrl.startsWith('native-local://')
+          ? trimmedUrl.slice('native-local://'.length).trim()
+          : '';
+        const localAssetId =
+          typeof entry.localAssetId === 'string' && entry.localAssetId.trim()
+            ? entry.localAssetId.trim()
+            : keyFromUrl.startsWith('studio_')
+            ? keyFromUrl.slice('studio_'.length)
+            : '';
+        const localSessionTrackId =
+          typeof entry.localSessionTrackId === 'string' && entry.localSessionTrackId.trim()
+            ? entry.localSessionTrackId.trim()
+            : keyFromUrl.startsWith('session_')
+            ? keyFromUrl.slice('session_'.length)
+            : '';
+        if (!localAssetId && !localSessionTrackId) {
+          return null;
+        }
+        return {
+          id: entry.id,
+          title: entry.title,
+          artist: entry.artist || 'Local Audio',
+          requester: entry.requester || 'Viewer',
+          durationSec: durSec,
+          durationSource: durSec > 0 ? 'provider_metadata' : 'media_player_prepared',
+          requestedAt: entry.requestedAt || Date.now(),
+          sourceType: 'authorized_local_asset',
+          provider: 'local_authorized',
+          providerTrackId: entry.providerTrackId || localAssetId || localSessionTrackId || entry.id,
+          playable: true,
+          ...(localAssetId ? { localAssetId } : {}),
+          ...(localSessionTrackId ? { localSessionTrackId } : {}),
+          ...(entry.mimeType ? { mimeType: entry.mimeType } : {}),
+          platform: 'Local',
+          licenseType: entry.licenseType || 'Local Authorized Asset',
+          ...(entry.attribution ? { attribution: entry.attribution } : {}),
+          canonicalStatus: 'playable',
+          commercialCleared: true,
+        };
+      }
+
+      if (!isPlayableAudioStreamUrl(trimmedUrl, entry.mimeType)) {
+        return null;
+      }
+      const provider = normalizeSongRequestProvider(entry.provider, 'remote_url');
       const platform: SongRequestItem['platform'] =
         provider === 'backend_catalog'
           ? 'Backend'
@@ -5428,7 +5488,7 @@ export class SongRequestEngine {
         provider,
         ...(entry.providerTrackId ? { providerTrackId: entry.providerTrackId } : {}),
         playable: durSec >= MIN_FULL_LENGTH_DURATION_SEC,
-        audioUrl: entry.url,
+        audioUrl: trimmedUrl,
         ...(entry.externalUrl ? { externalUrl: entry.externalUrl, sourcePageUrl: entry.externalUrl } : {}),
         ...(entry.mimeType ? { mimeType: entry.mimeType } : {}),
         platform,

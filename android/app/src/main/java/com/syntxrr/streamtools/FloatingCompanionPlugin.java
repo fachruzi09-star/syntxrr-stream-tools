@@ -2456,6 +2456,40 @@ public class FloatingCompanionPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void stageLocalSongRequestAudio(PluginCall call) {
+        Context appCtx = getContext().getApplicationContext();
+        NativeSongRequestManager manager = NativeSongRequestManager.getInstance(appCtx);
+        String assetKey = call.getString("assetKey", "");
+        String dataBase64 = call.getString("dataBase64", "");
+        String mimeType = call.getString("mimeType", "audio/mpeg");
+        String fileName = call.getString("fileName", "");
+        NativeSongRequestManager.LocalStagingResult res =
+                manager.stageLocalAudioFromBase64(assetKey, dataBase64, mimeType, fileName);
+        JSObject ret = new JSObject();
+        ret.put("staged", res.staged);
+        ret.put("assetKey", res.assetKey);
+        ret.put("nativeUri", res.nativeUri);
+        ret.put("sizeBytes", res.sizeBytes);
+        ret.put("mimeType", res.mimeType);
+        ret.put("error", res.error);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getStagedLocalSongRequestAudioKeys(PluginCall call) {
+        Context appCtx = getContext().getApplicationContext();
+        NativeSongRequestManager manager = NativeSongRequestManager.getInstance(appCtx);
+        List<String> keys = manager.getStagedLocalAudioKeys();
+        JSArray arr = new JSArray();
+        for (String key : keys) {
+            arr.put(key);
+        }
+        JSObject ret = new JSObject();
+        ret.put("keys", arr);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
     public void syncHudCustomSounds(PluginCall call) {
         Context appCtx = getContext().getApplicationContext();
         NativeSoundPoolManager pool = getSharedSoundPoolManager(appCtx);

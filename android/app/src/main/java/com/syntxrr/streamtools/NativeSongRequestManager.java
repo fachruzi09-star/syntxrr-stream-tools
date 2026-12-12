@@ -3,6 +3,7 @@ package com.syntxrr.streamtools;
 import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Base64;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
@@ -13,12 +14,18 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -26,9 +33,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.regex.Matcher;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 
 /**
@@ -50,9 +58,10 @@ import java.util.regex.Pattern;
  *         CC0 / CC BY / CC BY-SA, `is_streamable=true`, `!is_delete`, `!is_stream_gated`,
  *         durasi >= 45 detik)
  *      4. Internet Archive Open CC Audio & Wikimedia Commons CC Audio (durasi >= 45 detik)
- *  - Antrean terkelola, pemutaran langsung lewat {@link NativeMusicPlayer}, auto-advance
- *    saat trek selesai, dan sinkronisasi panel Music ke {@link FloatingHudManager} serta
- *    rekonsiliasi state ke JS ketika WebView kembali interaktif.
+ *  - Antrean terkelola, pemutaran lagu jarak jauh maupun audio lokal ter-stage via
+ *    {@link NativeMusicPlayer}, auto-advance saat trek selesai, dan sinkronisasi panel
+ *    Music ke {@link FloatingHudManager} serta rekonsiliasi state ke JS ketika WebView
+ *    kembali interaktif.
  */
 public class NativeSongRequestManager {
 
@@ -64,10 +73,138 @@ public class NativeSongRequestManager {
     private static final int MAX_HISTORY_ENTRIES = 40;
     private static final String AUDIUS_APP_NAME = "SYNTXRR_STREAM";
 
+    static final String NATIVE_LOCAL_URI_PREFIX = "native-local://";
+    private static final String STAGED_AUDIO_SUBDIR = "song_request_audio";
+    static final int MAX_LOCAL_AUDIO_BYTES = 25 * 1024 * 1024; // 25 MB per track
+    static final long MAX_STAGED_STORAGE_BYTES = 150L * 1024L * 1024L; // 150 MB total cache
+    private static final long STAGED_PRUNE_GRACE_MS = 30_000L;
+
     private static final Pattern CC_URL_ZERO = Pattern.compile("^/publicdomain/zero/1\\.0/?$", Pattern.CASE_INSENSITIVE);
     private static final Pattern CC_URL_BY = Pattern.compile("^/licenses/by/(1\\.0|2\\.0|2\\.1|2\\.5|3\\.0|4\\.0)/?$", Pattern.CASE_INSENSITIVE);
     private static final Pattern CC_URL_BY_SA = Pattern.compile("^/licenses/by-sa/(1\\.0|2\\.0|2\\.1|2\\.5|3\\.0|4\\.0)/?$", Pattern.CASE_INSENSITIVE);
     private static final Pattern CC_URL_PDM = Pattern.compile("^/publicdomain/mark/1\\.0/?$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern SAFE_LOCAL_ASSET_KEY = Pattern.compile("^[a-zA-Z0-9_-]{1,96}$");
+    private static final String[] ALLOWED_LOCAL_EXTENSIONS = {
+            "mp3", "m4a", "aac", "ogg", "opus", "wav", "flac", "webm"
+    };
+
+    static final class HttpJsonResponse {
+        final int statusCode;
+        @Nullable
+        final JSONObject body;
+
+        HttpJsonResponse(int statusCode, @Nullable JSONObject body) {
+            this.statusCode = statusCode;
+            this.body = body;
+        }
+    }
+
+    static final class CatalogProviderException extends Exception {
+        final String providerName;
+        final int httpStatus;
+        final boolean retryableServiceFailure;
+
+        CatalogProviderException(
+                @NonNull String providerName,
+                int httpStatus,
+                boolean retryableServiceFailure,
+                @NonNull String message
+        ) {
+            super(message);
+            this.providerName = providerName;
+            this.httpStatus = httpStatus;
+            this.retryableServiceFailure = retryableServiceFailure;
+        }
+    }
+
+    interface HttpJsonTransport {
+        @NonNull
+        HttpJsonResponse getJson(@NonNull String urlString) throws IOException;
+    }
+
+    interface MusicPlayerGateway {
+        void setBackgroundEventListener(@Nullable NativeMusicPlayer.OnMusicEventListener listener);
+
+        boolean playUri(
+                @NonNull String trackId,
+                @NonNull String title,
+                @NonNull String artist,
+                @NonNull String sourceUri,
+                float volume,
+                long minimumDurationMs
+        );
+
+        void stop();
+
+        @Nullable
+        NativeMusicPlayer.MusicSnapshot getStatus();
+
+        boolean isMuted();
+
+        float getVolume();
+    }
+
+    interface MainThreadPoster {
+        void post(@NonNull Runnable action);
+    }
+
+    interface LiveRoomContext {
+        boolean isLiveConnected();
+
+        @NonNull
+        String getRoomOwnerUserId();
+
+        @NonNull
+        String getRoomId();
+    }
+
+    interface InteractiveStateSupplier {
+        boolean isJsInteractive();
+    }
+
+    static final class LocalStagingResult {
+        final boolean staged;
+        @NonNull
+        final String assetKey;
+        @NonNull
+        final String nativeUri;
+        final long sizeBytes;
+        @NonNull
+        final String mimeType;
+        @NonNull
+        final String error;
+
+        LocalStagingResult(
+                boolean staged,
+                @NonNull String assetKey,
+                @NonNull String nativeUri,
+                long sizeBytes,
+                @NonNull String mimeType,
+                @NonNull String error
+        ) {
+            this.staged = staged;
+            this.assetKey = assetKey;
+            this.nativeUri = nativeUri;
+            this.sizeBytes = sizeBytes;
+            this.mimeType = mimeType;
+            this.error = error;
+        }
+    }
+
+    static final class CatalogSearchResult {
+        @NonNull
+        final List<NativeQueueItem> items;
+        @NonNull
+        final List<CatalogProviderException> providerFailures;
+
+        CatalogSearchResult(
+                @NonNull List<NativeQueueItem> items,
+                @NonNull List<CatalogProviderException> providerFailures
+        ) {
+            this.items = items;
+            this.providerFailures = providerFailures;
+        }
+    }
 
     static final class NativeQueueItem {
         final String id;
@@ -85,6 +222,9 @@ public class NativeSongRequestManager {
         final String attribution;
         final String externalUrl;
         final long requestedAtMs;
+        final String localAssetId;
+        final String localSessionTrackId;
+        final String localAssetKey;
 
         NativeQueueItem(
                 @NonNull String id,
@@ -103,6 +243,48 @@ public class NativeSongRequestManager {
                 @NonNull String externalUrl,
                 long requestedAtMs
         ) {
+            this(
+                    id,
+                    title,
+                    artist,
+                    provider,
+                    providerTrackId,
+                    sourceType,
+                    url,
+                    mimeType,
+                    durationSec,
+                    requester,
+                    requesterUserId,
+                    licenseType,
+                    attribution,
+                    externalUrl,
+                    requestedAtMs,
+                    "",
+                    "",
+                    ""
+            );
+        }
+
+        NativeQueueItem(
+                @NonNull String id,
+                @NonNull String title,
+                @NonNull String artist,
+                @NonNull String provider,
+                @NonNull String providerTrackId,
+                @NonNull String sourceType,
+                @NonNull String url,
+                @NonNull String mimeType,
+                long durationSec,
+                @NonNull String requester,
+                @NonNull String requesterUserId,
+                @NonNull String licenseType,
+                @NonNull String attribution,
+                @NonNull String externalUrl,
+                long requestedAtMs,
+                @NonNull String localAssetId,
+                @NonNull String localSessionTrackId,
+                @NonNull String localAssetKey
+        ) {
             this.id = id;
             this.title = title;
             this.artist = artist;
@@ -118,6 +300,16 @@ public class NativeSongRequestManager {
             this.attribution = attribution;
             this.externalUrl = externalUrl;
             this.requestedAtMs = requestedAtMs;
+            this.localAssetId = localAssetId;
+            this.localSessionTrackId = localSessionTrackId;
+            this.localAssetKey = localAssetKey;
+        }
+
+        boolean isLocalStagedAsset() {
+            return !localAssetKey.isEmpty()
+                    || "authorized_local_asset".equals(sourceType)
+                    || "local_authorized".equals(provider)
+                    || url.startsWith(NATIVE_LOCAL_URI_PREFIX);
         }
 
         @NonNull
@@ -138,27 +330,80 @@ public class NativeSongRequestManager {
             obj.put("attribution", attribution);
             obj.put("externalUrl", externalUrl);
             obj.put("requestedAt", requestedAtMs);
+            if (!localAssetId.isEmpty()) obj.put("localAssetId", localAssetId);
+            if (!localSessionTrackId.isEmpty()) obj.put("localSessionTrackId", localSessionTrackId);
+            if (!localAssetKey.isEmpty()) obj.put("localAssetKey", localAssetKey);
             return obj;
         }
 
         @Nullable
         static NativeQueueItem fromJson(@Nullable JSONObject obj) {
+            return fromJson(obj, null);
+        }
+
+        @Nullable
+        static NativeQueueItem fromJson(@Nullable JSONObject obj, @Nullable File stagedAudioDir) {
             if (obj == null) return null;
             String id = obj.optString("id", "").trim();
             String title = obj.optString("title", "").trim();
             String url = obj.optString("url", "").trim();
             if (id.isEmpty() || title.isEmpty() || url.isEmpty()) return null;
-            // Hanya URL http/https langsung yang dapat diputar di background tanpa Blob IndexedDB JS
-            if (!url.startsWith("http://") && !url.startsWith("https://")) return null;
+
+            String provider = obj.optString("provider", "open_cc").trim();
+            String sourceType = obj.optString("sourceType", "open_cc").trim();
             long dur = Math.max(0L, obj.optLong("durationSec", 0L));
+
+            if (url.startsWith(NATIVE_LOCAL_URI_PREFIX)) {
+                String keyFromUrl = extractSafeLocalAssetKey(url);
+                if (keyFromUrl.isEmpty()) return null;
+                String explicitKey = obj.optString("localAssetKey", "").trim();
+                if (!explicitKey.isEmpty() && !explicitKey.equals(keyFromUrl)) return null;
+                if (stagedAudioDir != null && resolveExistingStagedAudioFile(stagedAudioDir, keyFromUrl) == null) {
+                    return null;
+                }
+                String localAssetId = obj.optString("localAssetId", "").trim();
+                String localSessionTrackId = obj.optString("localSessionTrackId", "").trim();
+                if (localAssetId.isEmpty() && keyFromUrl.startsWith("studio_")) {
+                    localAssetId = keyFromUrl.substring("studio_".length());
+                }
+                if (localSessionTrackId.isEmpty() && keyFromUrl.startsWith("session_")) {
+                    localSessionTrackId = keyFromUrl.substring("session_".length());
+                }
+                if (localAssetId.isEmpty() && localSessionTrackId.isEmpty()) {
+                    return null;
+                }
+                return new NativeQueueItem(
+                        id,
+                        title,
+                        obj.optString("artist", "Local Audio").trim(),
+                        provider.isEmpty() ? "local_authorized" : provider,
+                        obj.optString("providerTrackId", id),
+                        "authorized_local_asset",
+                        NATIVE_LOCAL_URI_PREFIX + keyFromUrl,
+                        obj.optString("mimeType", "audio/mpeg"),
+                        dur,
+                        obj.optString("requester", "Viewer"),
+                        obj.optString("requesterUserId", ""),
+                        obj.optString("licenseType", "Local Authorized Asset"),
+                        obj.optString("attribution", ""),
+                        obj.optString("externalUrl", ""),
+                        obj.optLong("requestedAt", System.currentTimeMillis()),
+                        localAssetId,
+                        localSessionTrackId,
+                        keyFromUrl
+                );
+            }
+
+            // Hanya URL http/https langsung yang dapat diputar sebagai sumber remote
+            if (!isDirectPlayableUrl(url)) return null;
             if (dur > 0 && dur < MIN_DURATION_SEC) return null;
             return new NativeQueueItem(
                     id,
                     title,
                     obj.optString("artist", "Unknown Artist").trim(),
-                    obj.optString("provider", "open_cc"),
+                    provider,
                     obj.optString("providerTrackId", id),
-                    obj.optString("sourceType", "open_cc"),
+                    sourceType,
                     url,
                     obj.optString("mimeType", "audio/mpeg"),
                     dur,
@@ -184,10 +429,23 @@ public class NativeSongRequestManager {
         }
     }
 
+    @Nullable
     private final Context mAppContext;
-    private final Handler mMainHandler = new Handler(Looper.getMainLooper());
-    private final ExecutorService mExecutor = Executors.newSingleThreadExecutor();
+    @NonNull
+    private final File mStagedAudioDir;
+    @NonNull
+    private final MainThreadPoster mMainPoster;
+    @NonNull
+    private final Executor mExecutor;
+    @NonNull
+    private final HttpJsonTransport mHttpTransport;
+    @NonNull
+    private final MusicPlayerGateway mPlayerGateway;
+    @NonNull
+    private final InteractiveStateSupplier mInteractiveSupplier;
+    private final boolean mUseAndroidLog;
     private final Object mLock = new Object();
+    private final AtomicLong mTrackIdSeq = new AtomicLong(1L);
 
     // Policy & catalog config synced from JS
     private boolean mEnabled = true;
@@ -243,19 +501,19 @@ public class NativeSongRequestManager {
                     synchronized (mLock) {
                         hud = mHudManager;
                     }
-                    boolean jsInteractive = FloatingCompanionPlugin.isJsRuntimeInteractive();
+                    boolean jsInteractive = mInteractiveSupplier.isJsInteractive();
                     if (!jsInteractive && "completed".equals(status)) {
                         handleTrackFinishedOrErrored(trackId, true, null, hud);
                     } else if (!jsInteractive && "error".equals(status)) {
                         handleTrackFinishedOrErrored(trackId, false, errorMessage, hud);
                     } else if (hud != null) {
-                        hud.applyNativeMusicSnapshot(NativeMusicPlayer.getInstance(mAppContext).getStatus());
+                        hud.applyNativeMusicSnapshot(mPlayerGateway.getStatus());
                     }
                 }
 
                 @Override
                 public void onTransportCommand(String command) {
-                    if ("next".equals(command) && !FloatingCompanionPlugin.isJsRuntimeInteractive()) {
+                    if ("next".equals(command) && !mInteractiveSupplier.isJsInteractive()) {
                         skipNextFromHostControl();
                     }
                 }
@@ -281,10 +539,48 @@ public class NativeSongRequestManager {
 
     private NativeSongRequestManager(@NonNull Context appContext) {
         mAppContext = appContext;
+        mStagedAudioDir = new File(appContext.getFilesDir(), STAGED_AUDIO_SUBDIR);
+        final Handler mainHandler = new Handler(Looper.getMainLooper());
+        mMainPoster = mainHandler::post;
+        final ExecutorService executorService = Executors.newSingleThreadExecutor();
+        mExecutor = executorService::execute;
+        mHttpTransport = new DefaultHttpJsonTransport();
+        final NativeMusicPlayer player = NativeMusicPlayer.getInstance(appContext);
+        mPlayerGateway = new AndroidMusicPlayerGateway(player);
+        mInteractiveSupplier = FloatingCompanionPlugin::isJsRuntimeInteractive;
+        mUseAndroidLog = true;
         try {
-            NativeMusicPlayer.getInstance(mAppContext).setBackgroundEventListener(mBgPlayerListener);
+            mPlayerGateway.setBackgroundEventListener(mBgPlayerListener);
         } catch (Exception err) {
-            Log.w(TAG, "Gagal pasang listener background music: " + err.getMessage());
+            logWarn("Gagal pasang listener background music: " + err.getMessage());
+        }
+    }
+
+    /** Konstruktor terisolasi untuk pengujian unit deterministik tanpa dependensi Android. */
+    NativeSongRequestManager(
+            @NonNull File stagedAudioDir,
+            @NonNull HttpJsonTransport httpTransport,
+            @NonNull MusicPlayerGateway playerGateway,
+            @NonNull MainThreadPoster mainPoster,
+            @NonNull Executor executor,
+            @NonNull InteractiveStateSupplier interactiveSupplier
+    ) {
+        mAppContext = null;
+        mStagedAudioDir = stagedAudioDir;
+        mHttpTransport = httpTransport;
+        mPlayerGateway = playerGateway;
+        mMainPoster = mainPoster;
+        mExecutor = executor;
+        mInteractiveSupplier = interactiveSupplier;
+        mUseAndroidLog = false;
+        mPlayerGateway.setBackgroundEventListener(mBgPlayerListener);
+    }
+
+    private void logWarn(@NonNull String msg) {
+        if (!mUseAndroidLog) return;
+        try {
+            Log.w(TAG, msg);
+        } catch (Throwable ignored) {
         }
     }
 
@@ -294,8 +590,159 @@ public class NativeSongRequestManager {
         }
     }
 
+    @NonNull
+    LocalStagingResult stageLocalAudioFromBase64(
+            @Nullable String rawAssetKey,
+            @Nullable String base64Audio,
+            @Nullable String mimeType,
+            @Nullable String fileName
+    ) {
+        String key = rawAssetKey != null ? rawAssetKey.trim() : "";
+        if (!SAFE_LOCAL_ASSET_KEY.matcher(key).matches()) {
+            return new LocalStagingResult(false, key, "", 0L, "", "Kunci aset audio lokal tidak valid.");
+        }
+        if (base64Audio == null || base64Audio.trim().isEmpty()) {
+            return new LocalStagingResult(false, key, "", 0L, "", "Data audio lokal kosong.");
+        }
+        String trimmedB64 = base64Audio.trim();
+        if (trimmedB64.length() > 36_000_000) {
+            return new LocalStagingResult(false, key, "", 0L, "", "Ukuran transfer audio lokal melebihi batas aman 25 MB.");
+        }
+        final byte[] decoded;
+        try {
+            decoded = Base64.decode(trimmedB64, Base64.DEFAULT);
+        } catch (IllegalArgumentException err) {
+            return new LocalStagingResult(false, key, "", 0L, "", "Format Base64 audio lokal tidak valid.");
+        }
+        return stageLocalAudioBytes(key, decoded, mimeType, fileName);
+    }
+
+    @NonNull
+    LocalStagingResult stageLocalAudioBytes(
+            @Nullable String rawAssetKey,
+            @Nullable byte[] audioBytes,
+            @Nullable String mimeType,
+            @Nullable String fileName
+    ) {
+        String key = rawAssetKey != null ? rawAssetKey.trim() : "";
+        if (!SAFE_LOCAL_ASSET_KEY.matcher(key).matches()) {
+            return new LocalStagingResult(false, key, "", 0L, "", "Kunci aset audio lokal tidak valid.");
+        }
+        if (audioBytes == null || audioBytes.length == 0) {
+            return new LocalStagingResult(false, key, "", 0L, "", "Data audio lokal kosong.");
+        }
+        if (audioBytes.length > MAX_LOCAL_AUDIO_BYTES) {
+            return new LocalStagingResult(
+                    false,
+                    key,
+                    "",
+                    audioBytes.length,
+                    "",
+                    "Ukuran audio lokal melebihi batas maksimum 25 MB."
+            );
+        }
+        String resolvedExt = resolveAllowedLocalAudioExtension(mimeType, fileName);
+        if (resolvedExt == null) {
+            return new LocalStagingResult(
+                    false,
+                    key,
+                    "",
+                    audioBytes.length,
+                    mimeType != null ? mimeType : "",
+                    "Tipe MIME/ekstensi file bukan audio yang diizinkan."
+            );
+        }
+        String normalizedMime = normalizeLocalAudioMime(mimeType, resolvedExt);
+
+        synchronized (mLock) {
+            if (!mStagedAudioDir.exists() && !mStagedAudioDir.mkdirs()) {
+                return new LocalStagingResult(false, key, "", 0L, normalizedMime, "Gagal membuat direktori cache audio internal.");
+            }
+            if (!ensureStorageBudgetLocked(audioBytes.length, key)) {
+                return new LocalStagingResult(
+                        false,
+                        key,
+                        "",
+                        audioBytes.length,
+                        normalizedMime,
+                        "Penyimpanan cache audio lokal native penuh (maks 150 MB)."
+                );
+            }
+            removeExistingVariantsForKeyLocked(key);
+            File targetFile = resolveConfinedFile(mStagedAudioDir, key + "." + resolvedExt);
+            File tempFile = resolveConfinedFile(mStagedAudioDir, key + ".tmp");
+            if (targetFile == null || tempFile == null) {
+                return new LocalStagingResult(false, key, "", 0L, normalizedMime, "Path penyimpanan audio lokal tidak valid.");
+            }
+            try {
+                try (FileOutputStream fos = new FileOutputStream(tempFile)) {
+                    fos.write(audioBytes);
+                    fos.flush();
+                }
+                if (targetFile.exists() && !targetFile.delete()) {
+                    logWarn("Gagal menghapus target file lama: " + targetFile.getName());
+                }
+                if (!tempFile.renameTo(targetFile)) {
+                    try (FileOutputStream fos = new FileOutputStream(targetFile)) {
+                        fos.write(audioBytes);
+                        fos.flush();
+                    }
+                    //noinspection ResultOfMethodCallIgnored
+                    tempFile.delete();
+                }
+                return new LocalStagingResult(
+                        true,
+                        key,
+                        NATIVE_LOCAL_URI_PREFIX + key,
+                        audioBytes.length,
+                        normalizedMime,
+                        ""
+                );
+            } catch (IOException err) {
+                //noinspection ResultOfMethodCallIgnored
+                tempFile.delete();
+                return new LocalStagingResult(
+                        false,
+                        key,
+                        "",
+                        0L,
+                        normalizedMime,
+                        "Gagal menulis audio lokal ke penyimpanan internal."
+                );
+            }
+        }
+    }
+
+    @NonNull
+    List<String> getStagedLocalAudioKeys() {
+        List<String> keys = new ArrayList<>();
+        synchronized (mLock) {
+            if (!mStagedAudioDir.exists() || !mStagedAudioDir.isDirectory()) {
+                return keys;
+            }
+            File[] files = mStagedAudioDir.listFiles();
+            if (files == null) return keys;
+            Set<String> seen = new LinkedHashSet<>();
+            for (File f : files) {
+                if (f == null || !f.isFile() || f.length() <= 0L) continue;
+                String name = f.getName();
+                int dotIdx = name.lastIndexOf('.');
+                if (dotIdx <= 0) continue;
+                String key = name.substring(0, dotIdx);
+                String ext = name.substring(dotIdx + 1).toLowerCase(Locale.ROOT);
+                if (SAFE_LOCAL_ASSET_KEY.matcher(key).matches() && isAllowedLocalExtension(ext)) {
+                    if (resolveConfinedFile(mStagedAudioDir, name) != null && seen.add(key)) {
+                        keys.add(key);
+                    }
+                }
+            }
+        }
+        return keys;
+    }
+
     public void syncFromJs(@Nullable JSONObject payload) {
         if (payload == null) return;
+        final List<String> stagingWarnings = new ArrayList<>();
         synchronized (mLock) {
             if (payload.has("enabled")) mEnabled = payload.optBoolean("enabled", mEnabled);
             if (payload.has("maxQueueSize")) {
@@ -306,18 +753,6 @@ public class NativeSongRequestManager {
             }
             if (payload.has("allowHostOverride")) {
                 mAllowHostOverride = payload.optBoolean("allowHostOverride", mAllowHostOverride);
-            }
-            if (payload.has("muted")) {
-                mAudioMuted = payload.optBoolean("muted", mAudioMuted);
-            }
-            if (payload.has("volumeUnit")) {
-                double v = payload.optDouble("volumeUnit", mVolumeUnit);
-                if (!Double.isNaN(v) && !Double.isInfinite(v)) {
-                    mVolumeUnit = (float) Math.max(0.0, Math.min(1.0, v));
-                }
-            }
-            if (payload.has("operatingMode")) {
-                mOperatingMode = payload.optString("operatingMode", mOperatingMode);
             }
             if (payload.has("backendUrl")) mBackendUrl = payload.optString("backendUrl", "").trim();
             if (payload.has("jamendoClientId")) mJamendoClientId = payload.optString("jamendoClientId", "").trim();
@@ -333,25 +768,75 @@ public class NativeSongRequestManager {
             if (payload.has("enableOpenCcCatalog")) {
                 mEnableOpenCcCatalog = payload.optBoolean("enableOpenCcCatalog", true);
             }
+            if (payload.has("operatingMode")) {
+                mOperatingMode = payload.optString("operatingMode", mOperatingMode);
+            }
 
-            // Hanya timpa queue/currentTrack dari JS jika native belum memodifikasi state selama background
-            if (!mNativeStateDirtySinceSync) {
+            // Hanya timpa state musik aktif/antrean/volume dari JS jika native belum memodifikasi state selama background
+            if (!mNativeStateDirtySinceSync && mInFlightRequestKeys.isEmpty()) {
+                if (payload.has("muted")) {
+                    mAudioMuted = payload.optBoolean("muted", mAudioMuted);
+                }
+                if (payload.has("volumeUnit")) {
+                    double v = payload.optDouble("volumeUnit", mVolumeUnit);
+                    if (!Double.isNaN(v) && !Double.isInfinite(v)) {
+                        mVolumeUnit = (float) Math.max(0.0, Math.min(1.0, v));
+                    }
+                }
                 if (payload.has("queue")) {
                     JSONArray qArr = payload.optJSONArray("queue");
                     mQueue.clear();
                     if (qArr != null) {
                         for (int i = 0; i < qArr.length() && mQueue.size() < mMaxQueueSize; i++) {
-                            NativeQueueItem item = NativeQueueItem.fromJson(qArr.optJSONObject(i));
-                            if (item != null) mQueue.add(item);
+                            JSONObject rawEntry = qArr.optJSONObject(i);
+                            NativeQueueItem item = NativeQueueItem.fromJson(rawEntry, mStagedAudioDir);
+                            if (item != null) {
+                                mQueue.add(item);
+                            } else if (isLocalEntryMissingStage(rawEntry)) {
+                                String title = rawEntry != null ? rawEntry.optString("title", "Audio Lokal") : "Audio Lokal";
+                                stagingWarnings.add("Audio lokal \"" + title + "\" gagal disinkronkan ke cache background.");
+                            }
                         }
                     }
                 }
                 if (payload.has("currentTrack")) {
                     JSONObject curObj = payload.optJSONObject("currentTrack");
-                    mCurrentTrack = NativeQueueItem.fromJson(curObj);
+                    NativeQueueItem curItem = NativeQueueItem.fromJson(curObj, mStagedAudioDir);
+                    if (curItem == null && isLocalEntryMissingStage(curObj)) {
+                        String title = curObj != null ? curObj.optString("title", "Audio Lokal") : "Audio Lokal";
+                        stagingWarnings.add("Lagu lokal aktif \"" + title + "\" belum siap untuk background native.");
+                    }
+                    mCurrentTrack = curItem;
                 }
+                if (payload.has("localStagingWarnings")) {
+                    JSONArray warnArr = payload.optJSONArray("localStagingWarnings");
+                    if (warnArr != null) {
+                        for (int i = 0; i < warnArr.length() && i < 5; i++) {
+                            String w = warnArr.optString(i, "").trim();
+                            if (!w.isEmpty()) {
+                                stagingWarnings.add(w);
+                            }
+                        }
+                    }
+                }
+                if (!stagingWarnings.isEmpty()) {
+                    mLastNativeStatus = stagingWarnings.get(0);
+                }
+                pruneUnreferencedStagedAudioLocked(System.currentTimeMillis() - STAGED_PRUNE_GRACE_MS);
             }
         }
+    }
+
+    private boolean isLocalEntryMissingStage(@Nullable JSONObject obj) {
+        if (obj == null) return false;
+        String url = obj.optString("url", "").trim();
+        String sourceType = obj.optString("sourceType", "").trim();
+        if (!url.startsWith(NATIVE_LOCAL_URI_PREFIX) && !"authorized_local_asset".equals(sourceType)) {
+            return false;
+        }
+        String key = extractSafeLocalAssetKey(url);
+        if (key.isEmpty()) return true;
+        return resolveExistingStagedAudioFile(mStagedAudioDir, key) == null;
     }
 
     public void setAudioVolumeUnit(float volumeUnit, boolean muted) {
@@ -364,7 +849,7 @@ public class NativeSongRequestManager {
                 if (!muted || clamped > 0f) {
                     mVolumeUnit = clamped;
                 }
-                if (!FloatingCompanionPlugin.isJsRuntimeInteractive()) {
+                if (!mInteractiveSupplier.isJsInteractive()) {
                     mNativeStateDirtySinceSync = true;
                 }
             }
@@ -391,7 +876,7 @@ public class NativeSongRequestManager {
                     notices.put(n);
                 }
                 out.put("notices", notices);
-                NativeMusicPlayer.MusicSnapshot snap = NativeMusicPlayer.getInstance(mAppContext).getStatus();
+                NativeMusicPlayer.MusicSnapshot snap = mPlayerGateway.getStatus();
                 if (snap != null) {
                     JSONObject playerObj = new JSONObject();
                     playerObj.put("trackId", snap.trackId);
@@ -423,6 +908,33 @@ public class NativeSongRequestManager {
         }
     }
 
+    @Nullable
+    NativeQueueItem getCurrentTrackForTesting() {
+        synchronized (mLock) {
+            return mCurrentTrack;
+        }
+    }
+
+    @NonNull
+    List<NativeQueueItem> getQueueSnapshotForTesting() {
+        synchronized (mLock) {
+            return new ArrayList<>(mQueue);
+        }
+    }
+
+    boolean isDirtyForTesting() {
+        synchronized (mLock) {
+            return mNativeStateDirtySinceSync;
+        }
+    }
+
+    @NonNull
+    String getLastNativeStatusForTesting() {
+        synchronized (mLock) {
+            return mLastNativeStatus;
+        }
+    }
+
     public void clearSession() {
         synchronized (mLock) {
             mQueue.clear();
@@ -435,6 +947,7 @@ public class NativeSongRequestManager {
             mRecentNotices.clear();
             mNativeStateDirtySinceSync = false;
             mLastNativeStatus = "Sesi Song Request direset.";
+            clearAllStagedAudioLocked();
         }
     }
 
@@ -447,6 +960,36 @@ public class NativeSongRequestManager {
     public CommandDecision handleChatEventInBackground(
             @NonNull JSONObject eventJson,
             @NonNull TikTokLiveConnector connector,
+            @Nullable FloatingHudManager hud
+    ) {
+        return handleChatEventInBackground(
+                eventJson,
+                new LiveRoomContext() {
+                    @Override
+                    public boolean isLiveConnected() {
+                        return connector.isLiveConnected();
+                    }
+
+                    @Override
+                    @NonNull
+                    public String getRoomOwnerUserId() {
+                        return connector.getRoomOwnerUserId();
+                    }
+
+                    @Override
+                    @NonNull
+                    public String getRoomId() {
+                        return connector.getRoomId();
+                    }
+                },
+                hud
+        );
+    }
+
+    @NonNull
+    CommandDecision handleChatEventInBackground(
+            @NonNull JSONObject eventJson,
+            @NonNull LiveRoomContext connector,
             @Nullable FloatingHudManager hud
     ) {
         if (!"WebcastChatMessage".equals(eventJson.optString("method", ""))) {
@@ -486,9 +1029,10 @@ public class NativeSongRequestManager {
                 "Viewer"
         );
         String senderUserId = eventJson.optString("userId", "").trim();
+        String eventRoomId = eventJson.optString("roomId", "").trim();
 
         if (lower.equals("!next") || lower.equals("!skip")) {
-            return handleHostSkipCommand(senderUser, senderUserId, connector, hud);
+            return handleHostSkipCommand(senderUser, senderUserId, eventRoomId, connector, hud);
         }
 
         if (lower.equals("!queue") || lower.equals("!antrean") || lower.equals("!np") || lower.equals("!nowplaying")) {
@@ -518,7 +1062,7 @@ public class NativeSongRequestManager {
             return new CommandDecision(true, "native_sr_missing_query", "Query lagu kosong.");
         }
 
-        final boolean exemptFromCooldown = isVerifiedHost(senderUserId, connector);
+        final boolean exemptFromCooldown = isVerifiedHost(senderUserId, eventRoomId, connector);
         final String cooldownKey = !senderUserId.isEmpty()
                 ? senderUserId
                 : senderUser.toLowerCase(Locale.ROOT);
@@ -559,7 +1103,7 @@ public class NativeSongRequestManager {
         final FloatingHudManager targetHud = hud;
 
         pushHudMusicUpdate(targetHud, "Mencari \"" + finalQuery + "\"...", "warn");
-        mExecutor.submit(() -> resolveAndEnqueue(
+        mExecutor.execute(() -> resolveAndEnqueue(
                 finalQuery,
                 finalRequester,
                 finalRequesterId,
@@ -574,10 +1118,11 @@ public class NativeSongRequestManager {
     private CommandDecision handleHostSkipCommand(
             @NonNull String senderUser,
             @NonNull String senderUserId,
-            @NonNull TikTokLiveConnector connector,
+            @NonNull String eventRoomId,
+            @NonNull LiveRoomContext connector,
             @Nullable FloatingHudManager hud
     ) {
-        if (!isVerifiedHost(senderUserId, connector)) {
+        if (!isVerifiedHost(senderUserId, eventRoomId, connector)) {
             String msg = "Ditolak: !next/!skip hanya untuk pemilik room TikTok LIVE terverifikasi.";
             recordNotice(senderUser, msg);
             pushHudMusicUpdate(hud, msg, "warn");
@@ -618,12 +1163,17 @@ public class NativeSongRequestManager {
         return true;
     }
 
-    private boolean isVerifiedHost(@NonNull String senderUserId, @NonNull TikTokLiveConnector connector) {
+    private boolean isVerifiedHost(
+            @NonNull String senderUserId,
+            @NonNull String eventRoomId,
+            @NonNull LiveRoomContext connector
+    ) {
         if (senderUserId.isEmpty()) return false;
         if (!connector.isLiveConnected()) return false;
         String roomOwnerUserId = connector.getRoomOwnerUserId().trim();
         String roomId = connector.getRoomId().trim();
         if (roomOwnerUserId.isEmpty() || roomId.isEmpty()) return false;
+        if (!eventRoomId.isEmpty() && !roomId.equals(eventRoomId)) return false;
         return roomOwnerUserId.equals(senderUserId);
     }
 
@@ -636,8 +1186,15 @@ public class NativeSongRequestManager {
             boolean exemptFromCooldown
     ) {
         try {
-            List<NativeQueueItem> candidates = searchPlayableCandidates(query, requester, requesterUserId, 5);
+            CatalogSearchResult searchResult = searchCatalogCandidates(query, requester, requesterUserId, 5);
+            List<NativeQueueItem> candidates = searchResult.items;
             if (candidates.isEmpty()) {
+                if (!searchResult.providerFailures.isEmpty()) {
+                    String failureSummary = formatSanitizedProviderFailure(searchResult.providerFailures);
+                    recordNotice(requester, failureSummary);
+                    pushHudMusicUpdate(hud, failureSummary, "error");
+                    return;
+                }
                 String msg = "Lagu \"" + query + "\" tidak ditemukan atau tidak memenuhi syarat CC/durasi >=45s.";
                 recordNotice(requester, msg);
                 pushHudMusicUpdate(hud, msg, "warn");
@@ -670,7 +1227,7 @@ public class NativeSongRequestManager {
                         }
                     }
                 }
-                NativeMusicPlayer.MusicSnapshot snap = NativeMusicPlayer.getInstance(mAppContext).getStatus();
+                NativeMusicPlayer.MusicSnapshot snap = mPlayerGateway.getStatus();
                 boolean playerBusy = snap != null && (snap.isPlaying || "preparing".equals(snap.status) || "buffering".equals(snap.status));
                 if (mCurrentTrack == null && !playerBusy) {
                     mCurrentTrack = found;
@@ -695,8 +1252,8 @@ public class NativeSongRequestManager {
                 pushHudMusicUpdate(hud, msg, "ok");
             }
         } catch (Exception err) {
-            Log.w(TAG, "resolveAndEnqueue gagal: " + err.getMessage());
-            String msg = "Gagal mencari lagu di background.";
+            logWarn("resolveAndEnqueue gagal: " + err.getMessage());
+            String msg = "Gagal mencari lagu di background karena gangguan layanan katalog.";
             recordNotice(requester, msg);
             pushHudMusicUpdate(hud, msg, "error");
         } finally {
@@ -719,17 +1276,36 @@ public class NativeSongRequestManager {
             mLastNativeStatus = statusMsg;
             mNativeStateDirtySinceSync = true;
         }
-        mMainHandler.post(() -> {
-            NativeMusicPlayer player = NativeMusicPlayer.getInstance(mAppContext);
-            boolean started = player.playUri(
+        mMainPoster.post(() -> {
+            FloatingHudManager currentHud = hud != null ? hud : mHudManager;
+            final String playbackUri;
+            final long minDurationMs;
+            if (item.isLocalStagedAsset()) {
+                File staged = resolveExistingStagedAudioFile(mStagedAudioDir, item.localAssetKey);
+                if (staged == null) {
+                    handleTrackFinishedOrErrored(
+                            item.id,
+                            false,
+                            "File audio lokal \"" + item.title + "\" tidak tersedia di penyimpanan internal.",
+                            currentHud
+                    );
+                    return;
+                }
+                playbackUri = staged.getAbsolutePath();
+                minDurationMs = 0L;
+            } else {
+                playbackUri = item.url;
+                minDurationMs = MIN_DURATION_MS;
+            }
+
+            boolean started = mPlayerGateway.playUri(
                     item.id,
                     item.title,
                     item.artist,
-                    item.url,
+                    playbackUri,
                     vol,
-                    MIN_DURATION_MS
+                    minDurationMs
             );
-            FloatingHudManager currentHud = hud != null ? hud : mHudManager;
             if (!started) {
                 handleTrackFinishedOrErrored(item.id, false, "Gagal memulai pemutar audio native.", currentHud);
                 return;
@@ -816,8 +1392,8 @@ public class NativeSongRequestManager {
             startPlaybackOnMain(nextItem, hud, "Memutar: " + nextItem.title);
             return "Lagu berikutnya: " + nextItem.title;
         }
-        mMainHandler.post(() -> {
-            NativeMusicPlayer.getInstance(mAppContext).stop();
+        mMainPoster.post(() -> {
+            mPlayerGateway.stop();
             FloatingHudManager targetHud = hud != null ? hud : mHudManager;
             pushHudMusicUpdate(targetHud, reasonLabel + " · antrean kosong.", "off");
         });
@@ -848,6 +1424,16 @@ public class NativeSongRequestManager {
             @NonNull String requesterUserId,
             int maxCandidates
     ) {
+        return searchCatalogCandidates(query, requester, requesterUserId, maxCandidates).items;
+    }
+
+    @NonNull
+    CatalogSearchResult searchCatalogCandidates(
+            @NonNull String query,
+            @NonNull String requester,
+            @NonNull String requesterUserId,
+            int maxCandidates
+    ) {
         final String backend;
         final String jamendoId;
         final boolean jamendoCleared;
@@ -864,22 +1450,44 @@ public class NativeSongRequestManager {
         }
 
         List<NativeQueueItem> out = new ArrayList<>();
+        List<CatalogProviderException> failures = new ArrayList<>();
+
         if (!backend.isEmpty() && out.size() < maxCandidates) {
-            addUniqueCandidate(out, searchBackend(backend, query, requester, requesterUserId), maxCandidates);
+            try {
+                addUniqueCandidate(out, searchBackend(backend, query, requester, requesterUserId), maxCandidates);
+            } catch (CatalogProviderException err) {
+                failures.add(err);
+            }
         }
         if (!jamendoId.isEmpty() && jamendoCleared && out.size() < maxCandidates) {
-            addUniqueCandidate(out, searchJamendo(jamendoId, query, requester, requesterUserId), maxCandidates);
+            try {
+                addUniqueCandidate(out, searchJamendo(jamendoId, query, requester, requesterUserId), maxCandidates);
+            } catch (CatalogProviderException err) {
+                failures.add(err);
+            }
         }
         if (allowAudius && out.size() < maxCandidates) {
-            addUniqueCandidate(out, searchAudius(query, requester, requesterUserId), maxCandidates);
+            try {
+                addUniqueCandidate(out, searchAudius(query, requester, requesterUserId), maxCandidates);
+            } catch (CatalogProviderException err) {
+                failures.add(err);
+            }
         }
         if (allowWikimedia && out.size() < maxCandidates) {
-            addUniqueCandidate(out, searchWikimedia(query, requester, requesterUserId), maxCandidates);
+            try {
+                addUniqueCandidate(out, searchWikimedia(query, requester, requesterUserId), maxCandidates);
+            } catch (CatalogProviderException err) {
+                failures.add(err);
+            }
         }
         if (allowArchive && out.size() < maxCandidates) {
-            addUniqueCandidate(out, searchInternetArchive(query, requester, requesterUserId), maxCandidates);
+            try {
+                addUniqueCandidate(out, searchInternetArchive(query, requester, requesterUserId), maxCandidates);
+            } catch (CatalogProviderException err) {
+                failures.add(err);
+            }
         }
-        return out;
+        return new CatalogSearchResult(out, failures);
     }
 
     private static void addUniqueCandidate(
@@ -900,45 +1508,42 @@ public class NativeSongRequestManager {
             @NonNull String query,
             @NonNull String requester,
             @NonNull String requesterUserId
-    ) {
-        try {
-            String cleanBase = baseUrl.replaceAll("/+$", "");
-            String reqUrl = cleanBase + "/api/music/search?q=" + encode(query) + "&limit=5";
-            JSONObject json = httpGetJsonObject(reqUrl);
-            if (json == null) return null;
-            JSONArray items = json.optJSONArray("items");
-            if (items == null) return null;
-            for (int i = 0; i < items.length(); i++) {
-                JSONObject item = items.optJSONObject(i);
-                if (item == null) continue;
-                boolean playable = item.optBoolean("playable", false);
-                boolean commercial = item.optBoolean("commercialCleared", false);
-                long dur = item.optLong("durationSec", 0L);
-                String audioUrl = item.optString("audioUrl", "").trim();
-                if (!playable || !commercial || dur < MIN_DURATION_SEC || !isDirectPlayableUrl(audioUrl)) continue;
-                String title = item.optString("title", "").trim();
-                if (title.isEmpty()) continue;
-                String artist = item.optString("artist", "Unknown Artist").trim();
-                String trackId = item.optString("trackId", "be_" + i);
-                return new NativeQueueItem(
-                        "sr_be_" + System.currentTimeMillis(),
-                        title,
-                        artist,
-                        "backend_catalog",
-                        trackId,
-                        "backend_catalog",
-                        audioUrl,
-                        item.optString("mimeType", "audio/mpeg"),
-                        dur,
-                        requester,
-                        requesterUserId,
-                        item.optString("licenseName", "Commercial Cleared"),
-                        item.optString("attributionText", title + " — " + artist),
-                        item.optString("externalUrl", ""),
-                        System.currentTimeMillis()
-                );
-            }
-        } catch (Exception ignored) {
+    ) throws CatalogProviderException {
+        String cleanBase = baseUrl.replaceAll("/+$", "");
+        String reqUrl = cleanBase + "/api/music/search?q=" + encode(query) + "&limit=5";
+        JSONObject json = fetchCatalogJson("Katalog Resmi", reqUrl, false);
+        if (json == null) return null;
+        JSONArray items = json.optJSONArray("items");
+        if (items == null) return null;
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item == null) continue;
+            boolean playable = item.optBoolean("playable", false);
+            boolean commercial = item.optBoolean("commercialCleared", false);
+            long dur = item.optLong("durationSec", 0L);
+            String audioUrl = item.optString("audioUrl", "").trim();
+            if (!playable || !commercial || dur < MIN_DURATION_SEC || !isDirectPlayableUrl(audioUrl)) continue;
+            String title = item.optString("title", "").trim();
+            if (title.isEmpty()) continue;
+            String artist = item.optString("artist", "Unknown Artist").trim();
+            String trackId = item.optString("trackId", "be_" + i);
+            return new NativeQueueItem(
+                    nextTrackId("sr_be_"),
+                    title,
+                    artist,
+                    "backend_catalog",
+                    trackId,
+                    "backend_catalog",
+                    audioUrl,
+                    item.optString("mimeType", "audio/mpeg"),
+                    dur,
+                    requester,
+                    requesterUserId,
+                    item.optString("licenseName", "Commercial Cleared"),
+                    item.optString("attributionText", title + " — " + artist),
+                    item.optString("externalUrl", ""),
+                    System.currentTimeMillis()
+            );
         }
         return null;
     }
@@ -949,46 +1554,43 @@ public class NativeSongRequestManager {
             @NonNull String query,
             @NonNull String requester,
             @NonNull String requesterUserId
-    ) {
-        try {
-            String url = "https://api.jamendo.com/v3.0/tracks/?client_id=" + encode(clientId)
-                    + "&format=json&limit=5&search=" + encode(query)
-                    + "&include=licenses&audioformat=mp32";
-            JSONObject json = httpGetJsonObject(url);
-            if (json == null) return null;
-            JSONArray results = json.optJSONArray("results");
-            if (results == null) return null;
-            for (int i = 0; i < results.length(); i++) {
-                JSONObject raw = results.optJSONObject(i);
-                if (raw == null) continue;
-                long dur = raw.optLong("duration", 0L);
-                String audioUrl = raw.optString("audio", "").trim();
-                String ccUrl = raw.optString("license_ccurl", "").trim();
-                if (dur < MIN_DURATION_SEC || !isDirectPlayableUrl(audioUrl)) continue;
-                if (!ccUrl.isEmpty() && !isClearedCcUrl(ccUrl)) continue;
-                String title = raw.optString("name", "").trim();
-                if (title.isEmpty()) continue;
-                String artist = raw.optString("artist_name", "Jamendo Artist").trim();
-                String rawId = raw.optString("id", String.valueOf(i));
-                return new NativeQueueItem(
-                        "sr_jam_" + System.currentTimeMillis(),
-                        title,
-                        artist,
-                        "jamendo",
-                        rawId,
-                        "jamendo",
-                        audioUrl,
-                        "audio/mpeg",
-                        dur,
-                        requester,
-                        requesterUserId,
-                        "Jamendo Commercial CC",
-                        title + " — " + artist + " (Jamendo)",
-                        raw.optString("shareurl", ""),
-                        System.currentTimeMillis()
-                );
-            }
-        } catch (Exception ignored) {
+    ) throws CatalogProviderException {
+        String url = "https://api.jamendo.com/v3.0/tracks/?client_id=" + encode(clientId)
+                + "&format=json&limit=5&search=" + encode(query)
+                + "&include=licenses&audioformat=mp32";
+        JSONObject json = fetchCatalogJson("Jamendo", url, false);
+        if (json == null) return null;
+        JSONArray results = json.optJSONArray("results");
+        if (results == null) return null;
+        for (int i = 0; i < results.length(); i++) {
+            JSONObject raw = results.optJSONObject(i);
+            if (raw == null) continue;
+            long dur = raw.optLong("duration", 0L);
+            String audioUrl = raw.optString("audio", "").trim();
+            String ccUrl = raw.optString("license_ccurl", "").trim();
+            if (dur < MIN_DURATION_SEC || !isDirectPlayableUrl(audioUrl)) continue;
+            if (!ccUrl.isEmpty() && !isClearedCcUrl(ccUrl)) continue;
+            String title = raw.optString("name", "").trim();
+            if (title.isEmpty()) continue;
+            String artist = raw.optString("artist_name", "Jamendo Artist").trim();
+            String rawId = raw.optString("id", String.valueOf(i));
+            return new NativeQueueItem(
+                    nextTrackId("sr_jam_"),
+                    title,
+                    artist,
+                    "jamendo",
+                    rawId,
+                    "jamendo",
+                    audioUrl,
+                    "audio/mpeg",
+                    dur,
+                    requester,
+                    requesterUserId,
+                    "Jamendo Commercial CC",
+                    title + " — " + artist + " (Jamendo)",
+                    raw.optString("shareurl", ""),
+                    System.currentTimeMillis()
+            );
         }
         return null;
     }
@@ -998,13 +1600,19 @@ public class NativeSongRequestManager {
             @NonNull String query,
             @NonNull String requester,
             @NonNull String requesterUserId
-    ) {
+    ) throws CatalogProviderException {
         List<String> hosts = resolveAudiusHosts();
+        if (hosts.isEmpty()) {
+            return null;
+        }
+        int succeededHosts = 0;
+        CatalogProviderException firstHostFailure = null;
         for (String origin : hosts) {
             try {
                 String url = origin + "/v1/tracks/search?query=" + encode(query)
                         + "&app_name=" + AUDIUS_APP_NAME;
-                JSONObject json = httpGetJsonObject(url);
+                JSONObject json = fetchCatalogJson("Audius", url, false);
+                succeededHosts++;
                 if (json == null) continue;
                 JSONArray data = json.optJSONArray("data");
                 if (data == null) continue;
@@ -1038,7 +1646,7 @@ public class NativeSongRequestManager {
                     if (score > bestScore) {
                         bestScore = score;
                         bestMatch = new NativeQueueItem(
-                                "sr_aud_" + System.currentTimeMillis(),
+                                nextTrackId("sr_aud_"),
                                 title,
                                 artist,
                                 "audius",
@@ -1057,14 +1665,20 @@ public class NativeSongRequestManager {
                     }
                 }
                 if (bestMatch != null) return bestMatch;
-            } catch (Exception ignored) {
+            } catch (CatalogProviderException err) {
+                if (firstHostFailure == null) {
+                    firstHostFailure = err;
+                }
             }
+        }
+        if (succeededHosts == 0 && firstHostFailure != null) {
+            throw firstHostFailure;
         }
         return null;
     }
 
     @NonNull
-    private List<String> resolveAudiusHosts() {
+    private List<String> resolveAudiusHosts() throws CatalogProviderException {
         long now = System.currentTimeMillis();
         synchronized (mLock) {
             if (!mAudiusCachedHosts.isEmpty() && (now - mAudiusHostsFetchedAtMs) < 300_000L) {
@@ -1072,20 +1686,17 @@ public class NativeSongRequestManager {
             }
         }
         List<String> resolved = new ArrayList<>();
-        try {
-            JSONObject obj = httpGetJsonObject("https://api.audius.co");
-            if (obj != null) {
-                JSONArray arr = obj.optJSONArray("data");
-                if (arr != null) {
-                    for (int i = 0; i < arr.length() && resolved.size() < 4; i++) {
-                        String host = arr.optString(i, "").trim();
-                        if (isValidAudiusOrigin(host) && !resolved.contains(host)) {
-                            resolved.add(host);
-                        }
+        JSONObject obj = fetchCatalogJson("Audius", "https://api.audius.co", false);
+        if (obj != null) {
+            JSONArray arr = obj.optJSONArray("data");
+            if (arr != null) {
+                for (int i = 0; i < arr.length() && resolved.size() < 4; i++) {
+                    String host = arr.optString(i, "").trim();
+                    if (isValidAudiusOrigin(host) && !resolved.contains(host)) {
+                        resolved.add(host);
                     }
                 }
             }
-        } catch (Exception ignored) {
         }
         if (!resolved.isEmpty()) {
             synchronized (mLock) {
@@ -1102,76 +1713,72 @@ public class NativeSongRequestManager {
             @NonNull String query,
             @NonNull String requester,
             @NonNull String requesterUserId
-    ) {
-        try {
-            String url = "https://commons.wikimedia.org/w/api.php?action=query&generator=search"
-                    + "&gsrnamespace=6&gsrsearch=" + encode("filetype:audio " + query)
-                    + "&gsrlimit=6&prop=imageinfo&iiprop=url|mime|duration|extmetadata&format=json";
-            JSONObject json = httpGetJsonObject(url);
-            if (json == null) return null;
-            JSONObject queryObj = json.optJSONObject("query");
-            JSONObject pages = queryObj != null ? queryObj.optJSONObject("pages") : null;
-            if (pages == null) return null;
-            NativeQueueItem bestMatch = null;
-            int bestScore = -1;
-            Iterator<String> keys = pages.keys();
-            while (keys.hasNext()) {
-                JSONObject page = pages.optJSONObject(keys.next());
-                if (page == null) continue;
-                JSONArray infoArr = page.optJSONArray("imageinfo");
-                JSONObject info = (infoArr != null && infoArr.length() > 0) ? infoArr.optJSONObject(0) : null;
-                if (info == null) continue;
-                String audioUrl = info.optString("url", "").trim();
-                String mime = info.optString("mime", "audio/ogg").trim();
-                long dur = Math.round(info.optDouble("duration", 0.0));
-                if (!isDirectPlayableUrl(audioUrl) || audioUrl.toLowerCase(Locale.ROOT).endsWith(".mid")
-                        || audioUrl.toLowerCase(Locale.ROOT).endsWith(".midi") || dur < MIN_DURATION_SEC) {
-                    continue;
-                }
-                JSONObject ext = info.optJSONObject("extmetadata");
-                String licenseUrl = ext != null && ext.optJSONObject("LicenseUrl") != null
-                        ? ext.optJSONObject("LicenseUrl").optString("value", "").trim()
-                        : "";
-                if (!isClearedCcUrl(licenseUrl)) continue;
-                String rawTitle = page.optString("title", "").replaceFirst("(?i)^File:", "")
-                        .replaceFirst("\\.[a-z0-9]{2,5}$", "").replace('_', ' ').trim();
-                String objName = ext != null && ext.optJSONObject("ObjectName") != null
-                        ? stripHtml(ext.optJSONObject("ObjectName").optString("value", ""))
-                        : "";
-                String title = !objName.isEmpty() ? objName : rawTitle;
-                if (title.isEmpty()) continue;
-                String artist = ext != null && ext.optJSONObject("Artist") != null
-                        ? stripHtml(ext.optJSONObject("Artist").optString("value", ""))
-                        : "Wikimedia Commons";
-                if (artist.isEmpty()) artist = "Wikimedia Commons";
-                int score = scoreQueryRelevance(query, title, artist);
-                if (score <= 0) continue;
-                if (score > bestScore) {
-                    bestScore = score;
-                    String pageId = page.optString("pageid", String.valueOf(System.currentTimeMillis()));
-                    bestMatch = new NativeQueueItem(
-                            "sr_wiki_" + System.currentTimeMillis(),
-                            title,
-                            artist,
-                            "wikimedia_commons",
-                            pageId,
-                            "wikimedia_commons",
-                            audioUrl,
-                            mime.startsWith("audio/") ? mime : "audio/ogg",
-                            dur,
-                            requester,
-                            requesterUserId,
-                            "CC Open (Wikimedia Commons)",
-                            title + " — " + artist + " (Wikimedia Commons)",
-                            "",
-                            System.currentTimeMillis()
-                    );
-                }
+    ) throws CatalogProviderException {
+        String url = "https://commons.wikimedia.org/w/api.php?action=query&generator=search"
+                + "&gsrnamespace=6&gsrsearch=" + encode("filetype:audio " + query)
+                + "&gsrlimit=6&prop=imageinfo&iiprop=url|mime|duration|extmetadata&format=json";
+        JSONObject json = fetchCatalogJson("Wikimedia Commons", url, false);
+        if (json == null) return null;
+        JSONObject queryObj = json.optJSONObject("query");
+        JSONObject pages = queryObj != null ? queryObj.optJSONObject("pages") : null;
+        if (pages == null) return null;
+        NativeQueueItem bestMatch = null;
+        int bestScore = -1;
+        Iterator<String> keys = pages.keys();
+        while (keys.hasNext()) {
+            JSONObject page = pages.optJSONObject(keys.next());
+            if (page == null) continue;
+            JSONArray infoArr = page.optJSONArray("imageinfo");
+            JSONObject info = (infoArr != null && infoArr.length() > 0) ? infoArr.optJSONObject(0) : null;
+            if (info == null) continue;
+            String audioUrl = info.optString("url", "").trim();
+            String mime = info.optString("mime", "audio/ogg").trim();
+            long dur = Math.round(info.optDouble("duration", 0.0));
+            if (!isDirectPlayableUrl(audioUrl) || audioUrl.toLowerCase(Locale.ROOT).endsWith(".mid")
+                    || audioUrl.toLowerCase(Locale.ROOT).endsWith(".midi") || dur < MIN_DURATION_SEC) {
+                continue;
             }
-            if (bestMatch != null) return bestMatch;
-        } catch (Exception ignored) {
+            JSONObject ext = info.optJSONObject("extmetadata");
+            String licenseUrl = ext != null && ext.optJSONObject("LicenseUrl") != null
+                    ? ext.optJSONObject("LicenseUrl").optString("value", "").trim()
+                    : "";
+            if (!isClearedCcUrl(licenseUrl)) continue;
+            String rawTitle = page.optString("title", "").replaceFirst("(?i)^File:", "")
+                    .replaceFirst("\\.[a-z0-9]{2,5}$", "").replace('_', ' ').trim();
+            String objName = ext != null && ext.optJSONObject("ObjectName") != null
+                    ? stripHtml(ext.optJSONObject("ObjectName").optString("value", ""))
+                    : "";
+            String title = !objName.isEmpty() ? objName : rawTitle;
+            if (title.isEmpty()) continue;
+            String artist = ext != null && ext.optJSONObject("Artist") != null
+                    ? stripHtml(ext.optJSONObject("Artist").optString("value", ""))
+                    : "Wikimedia Commons";
+            if (artist.isEmpty()) artist = "Wikimedia Commons";
+            int score = scoreQueryRelevance(query, title, artist);
+            if (score <= 0) continue;
+            if (score > bestScore) {
+                bestScore = score;
+                String pageId = page.optString("pageid", String.valueOf(System.currentTimeMillis()));
+                bestMatch = new NativeQueueItem(
+                        nextTrackId("sr_wiki_"),
+                        title,
+                        artist,
+                        "wikimedia_commons",
+                        pageId,
+                        "wikimedia_commons",
+                        audioUrl,
+                        mime.startsWith("audio/") ? mime : "audio/ogg",
+                        dur,
+                        requester,
+                        requesterUserId,
+                        "CC Open (Wikimedia Commons)",
+                        title + " — " + artist + " (Wikimedia Commons)",
+                        "",
+                        System.currentTimeMillis()
+                );
+            }
         }
-        return null;
+        return bestMatch;
     }
 
     @Nullable
@@ -1179,72 +1786,169 @@ public class NativeSongRequestManager {
             @NonNull String query,
             @NonNull String requester,
             @NonNull String requesterUserId
-    ) {
-        try {
-            String qExpr = "mediatype:(audio) AND (" + query + ") AND (licenseurl:(*licenses/by/* OR *publicdomain/zero* OR *licenses/by-sa*))";
-            String url = "https://archive.org/advancedsearch.php?q=" + encode(qExpr)
-                    + "&fl[]=identifier,title,creator,licenseurl&rows=4&page=1&output=json";
-            JSONObject json = httpGetJsonObject(url);
-            JSONObject resp = json != null ? json.optJSONObject("response") : null;
-            JSONArray docs = resp != null ? resp.optJSONArray("docs") : null;
-            if (docs == null) return null;
-            NativeQueueItem bestMatch = null;
-            int bestScore = -1;
-            for (int i = 0; i < docs.length(); i++) {
-                JSONObject doc = docs.optJSONObject(i);
-                if (doc == null) continue;
-                String identifier = doc.optString("identifier", "").trim();
-                if (identifier.isEmpty()) continue;
-                JSONObject meta = httpGetJsonObject("https://archive.org/metadata/" + encode(identifier));
-                if (meta == null) continue;
-                JSONObject metaBlock = meta.optJSONObject("metadata");
-                String licenseUrl = metaBlock != null ? metaBlock.optString("licenseurl", doc.optString("licenseurl", "")).trim() : "";
-                if (!isClearedCcUrl(licenseUrl)) continue;
-                JSONArray files = meta.optJSONArray("files");
-                if (files == null) continue;
-                for (int j = 0; j < files.length(); j++) {
-                    JSONObject f = files.optJSONObject(j);
-                    if (f == null) continue;
-                    String fileName = f.optString("name", "").trim();
-                    if (!fileName.toLowerCase(Locale.ROOT).matches(".*\\.(mp3|ogg|m4a|flac|wav|aac|opus)$")) continue;
-                    long dur = parseArchiveDuration(f.opt("length"));
-                    if (dur < MIN_DURATION_SEC) continue;
-                    String streamUrl = "https://archive.org/download/" + encode(identifier) + "/" + encodePath(fileName);
-                    String title = firstNonEmpty(
-                            f.optString("title", ""),
-                            metaBlock != null ? metaBlock.optString("title", "") : "",
-                            doc.optString("title", identifier)
-                    );
-                    String artist = metaBlock != null ? metaBlock.optString("creator", "CC Creator") : "CC Creator";
-                    int score = scoreQueryRelevance(query, title, artist);
-                    if (score <= 0) continue;
-                    if (score > bestScore) {
-                        bestScore = score;
-                        bestMatch = new NativeQueueItem(
-                                "sr_ia_" + System.currentTimeMillis(),
-                                title,
-                                artist,
-                                "internet_archive",
-                                identifier,
-                                "internet_archive",
-                                streamUrl,
-                                fileName.toLowerCase(Locale.ROOT).endsWith(".ogg") ? "audio/ogg" : "audio/mpeg",
-                                dur,
-                                requester,
-                                requesterUserId,
-                                "CC Open (Internet Archive)",
-                                title + " — " + artist + " (Internet Archive)",
-                                "https://archive.org/details/" + encode(identifier),
-                                System.currentTimeMillis()
-                        );
-                    }
-                    break;
+    ) throws CatalogProviderException {
+        String qExpr = "mediatype:(audio) AND (" + query + ") AND (licenseurl:(*licenses/by/* OR *publicdomain/zero* OR *licenses/by-sa*))";
+        String url = "https://archive.org/advancedsearch.php?q=" + encode(qExpr)
+                + "&fl[]=identifier,title,creator,licenseurl&rows=4&page=1&output=json";
+        JSONObject json = fetchCatalogJson("Open CC Archive", url, false);
+        JSONObject resp = json != null ? json.optJSONObject("response") : null;
+        JSONArray docs = resp != null ? resp.optJSONArray("docs") : null;
+        if (docs == null || docs.length() == 0) return null;
+
+        NativeQueueItem bestMatch = null;
+        int bestScore = -1;
+        int fulfilledCount = 0;
+        CatalogProviderException firstCandidateFailure = null;
+
+        for (int i = 0; i < docs.length(); i++) {
+            JSONObject doc = docs.optJSONObject(i);
+            if (doc == null) continue;
+            String identifier = doc.optString("identifier", "").trim();
+            if (identifier.isEmpty()) continue;
+
+            final JSONObject meta;
+            try {
+                meta = fetchCatalogJson(
+                        "Open CC Archive",
+                        "https://archive.org/metadata/" + encode(identifier),
+                        true
+                );
+                fulfilledCount++;
+            } catch (CatalogProviderException itemErr) {
+                if (firstCandidateFailure == null) {
+                    firstCandidateFailure = itemErr;
                 }
+                continue;
             }
-            if (bestMatch != null) return bestMatch;
-        } catch (Exception ignored) {
+
+            if (meta == null) {
+                // 404/410/403/451 normal item absence
+                continue;
+            }
+            JSONObject metaBlock = meta.optJSONObject("metadata");
+            String licenseUrl = metaBlock != null
+                    ? metaBlock.optString("licenseurl", doc.optString("licenseurl", "")).trim()
+                    : doc.optString("licenseurl", "").trim();
+            if (!isClearedCcUrl(licenseUrl)) continue;
+            JSONArray files = meta.optJSONArray("files");
+            if (files == null) continue;
+
+            for (int j = 0; j < files.length(); j++) {
+                JSONObject f = files.optJSONObject(j);
+                if (f == null) continue;
+                String fileName = f.optString("name", "").trim();
+                if (!fileName.toLowerCase(Locale.ROOT).matches(".*\\.(mp3|ogg|m4a|flac|wav|aac|opus)$")) continue;
+                long dur = parseArchiveDuration(f.opt("length"));
+                if (dur < MIN_DURATION_SEC) continue;
+                String streamUrl = "https://archive.org/download/" + encode(identifier) + "/" + encodePath(fileName);
+                if (!isDirectPlayableUrl(streamUrl)) continue;
+                String title = firstNonEmpty(
+                        f.optString("title", ""),
+                        metaBlock != null ? metaBlock.optString("title", "") : "",
+                        doc.optString("title", identifier)
+                );
+                String artist = metaBlock != null ? metaBlock.optString("creator", "CC Creator") : "CC Creator";
+                int score = scoreQueryRelevance(query, title, artist);
+                if (score <= 0) continue;
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestMatch = new NativeQueueItem(
+                            nextTrackId("sr_ia_"),
+                            title,
+                            artist,
+                            "internet_archive",
+                            identifier,
+                            "internet_archive",
+                            streamUrl,
+                            fileName.toLowerCase(Locale.ROOT).endsWith(".ogg") ? "audio/ogg" : "audio/mpeg",
+                            dur,
+                            requester,
+                            requesterUserId,
+                            "CC Open (Internet Archive)",
+                            title + " — " + artist + " (Internet Archive)",
+                            "https://archive.org/details/" + encode(identifier),
+                            System.currentTimeMillis()
+                    );
+                }
+                break;
+            }
+        }
+        if (bestMatch != null) {
+            return bestMatch;
+        }
+        if (fulfilledCount == 0 && firstCandidateFailure != null) {
+            throw firstCandidateFailure;
         }
         return null;
+    }
+
+    @Nullable
+    private JSONObject fetchCatalogJson(
+            @NonNull String providerName,
+            @NonNull String urlString,
+            boolean treatMissingAsAbsence
+    ) throws CatalogProviderException {
+        final HttpJsonResponse response;
+        try {
+            response = mHttpTransport.getJson(urlString);
+        } catch (SocketTimeoutException timeoutErr) {
+            throw new CatalogProviderException(
+                    providerName,
+                    0,
+                    true,
+                    "Permintaan katalog " + providerName + " melewati batas waktu."
+            );
+        } catch (IOException ioErr) {
+            throw new CatalogProviderException(
+                    providerName,
+                    0,
+                    true,
+                    "Gangguan jaringan saat menghubungi katalog " + providerName + "."
+            );
+        }
+
+        int code = response.statusCode;
+        if (code >= 200 && code < 300) {
+            if (response.body == null) {
+                throw new CatalogProviderException(
+                        providerName,
+                        code,
+                        true,
+                        "Respons JSON katalog " + providerName + " tidak valid."
+                );
+            }
+            return response.body;
+        }
+
+        if (treatMissingAsAbsence && (code == 404 || code == 410 || code == 403 || code == 451)) {
+            return null;
+        }
+
+        boolean retryable = code == 408 || code == 429 || code >= 500;
+        throw new CatalogProviderException(
+                providerName,
+                code,
+                retryable,
+                "Katalog " + providerName + " membalas HTTP " + code + "."
+        );
+    }
+
+    @NonNull
+    private static String formatSanitizedProviderFailure(@NonNull List<CatalogProviderException> failures) {
+        if (failures.isEmpty()) {
+            return "Layanan katalog lagu sedang mengalami gangguan.";
+        }
+        CatalogProviderException primary = failures.get(0);
+        String detail = primary.getMessage() != null ? primary.getMessage().trim() : "";
+        if (detail.isEmpty()) {
+            detail = "Katalog " + primary.providerName + " sedang tidak tersedia.";
+        }
+        return "Gagal memuat lagu karena layanan katalog bermasalah: " + detail;
+    }
+
+    @NonNull
+    private String nextTrackId(@NonNull String prefix) {
+        return prefix + System.currentTimeMillis() + "_" + mTrackIdSeq.getAndIncrement();
     }
 
     private static int scoreQueryRelevance(
@@ -1289,7 +1993,7 @@ public class NativeSongRequestManager {
             mNativeStateDirtySinceSync = true;
             try {
                 JSONObject row = new JSONObject();
-                row.put("id", "native_sr_notice_" + System.currentTimeMillis());
+                row.put("id", "native_sr_notice_" + System.currentTimeMillis() + "_" + mTrackIdSeq.getAndIncrement());
                 row.put("actor", actor);
                 row.put("message", message);
                 row.put("timestamp", System.currentTimeMillis());
@@ -1316,19 +2020,19 @@ public class NativeSongRequestManager {
         }
         final FloatingHudManager hudRef = targetHud;
         final String modelRef = payloadJson;
-        mMainHandler.post(() -> {
+        mMainPoster.post(() -> {
             hudRef.pushPanelModel(modelRef);
-            hudRef.applyNativeMusicSnapshot(NativeMusicPlayer.getInstance(mAppContext).getStatus());
+            hudRef.applyNativeMusicSnapshot(mPlayerGateway.getStatus());
         });
     }
 
     @NonNull
     private String buildHudMusicModelJson(@NonNull String statusText, @NonNull String tone) {
         try {
-            NativeMusicPlayer.MusicSnapshot snap = NativeMusicPlayer.getInstance(mAppContext).getStatus();
+            NativeMusicPlayer.MusicSnapshot snap = mPlayerGateway.getStatus();
             boolean isPlaying = snap != null && snap.isPlaying;
-            boolean isMuted = NativeMusicPlayer.getInstance(mAppContext).isMuted();
-            int volPct = Math.round(NativeMusicPlayer.getInstance(mAppContext).getVolume() * 100f);
+            boolean isMuted = mPlayerGateway.isMuted();
+            int volPct = Math.round(mPlayerGateway.getVolume() * 100f);
 
             JSONObject music = new JSONObject();
             music.put("panel", "music");
@@ -1424,6 +2128,212 @@ public class NativeSongRequestManager {
     }
 
     // =========================================================================
+    // LOCAL STAGED STORAGE CONFINEMENT & CLEANUP HELPERS
+    // =========================================================================
+
+    @NonNull
+    static String extractSafeLocalAssetKey(@Nullable String rawUri) {
+        if (rawUri == null) return "";
+        String trimmed = rawUri.trim();
+        if (!trimmed.startsWith(NATIVE_LOCAL_URI_PREFIX)) return "";
+        String key = trimmed.substring(NATIVE_LOCAL_URI_PREFIX.length()).trim();
+        return SAFE_LOCAL_ASSET_KEY.matcher(key).matches() ? key : "";
+    }
+
+    @Nullable
+    static File resolveExistingStagedAudioFile(@Nullable File baseDir, @Nullable String assetKey) {
+        if (baseDir == null || assetKey == null) return null;
+        String key = assetKey.trim();
+        if (!SAFE_LOCAL_ASSET_KEY.matcher(key).matches()) return null;
+        if (!baseDir.exists() || !baseDir.isDirectory()) return null;
+        for (String ext : ALLOWED_LOCAL_EXTENSIONS) {
+            File candidate = resolveConfinedFile(baseDir, key + "." + ext);
+            if (candidate != null && candidate.exists() && candidate.isFile() && candidate.length() > 0L) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    @Nullable
+    private static File resolveConfinedFile(@NonNull File baseDir, @NonNull String fileName) {
+        if (fileName.isEmpty() || fileName.contains("/") || fileName.contains("\\") || fileName.contains("..")) {
+            return null;
+        }
+        try {
+            String canonicalBase = baseDir.getCanonicalPath();
+            File candidate = new File(baseDir, fileName);
+            String canonicalCandidate = candidate.getCanonicalPath();
+            if (!canonicalCandidate.startsWith(canonicalBase + File.separator)) {
+                return null;
+            }
+            return candidate;
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    private void removeExistingVariantsForKeyLocked(@NonNull String key) {
+        for (String ext : ALLOWED_LOCAL_EXTENSIONS) {
+            File candidate = resolveConfinedFile(mStagedAudioDir, key + "." + ext);
+            if (candidate != null && candidate.exists() && candidate.isFile()) {
+                //noinspection ResultOfMethodCallIgnored
+                candidate.delete();
+            }
+        }
+    }
+
+    private boolean ensureStorageBudgetLocked(int incomingBytes, @NonNull String incomingKey) {
+        if (!mStagedAudioDir.exists() || !mStagedAudioDir.isDirectory()) {
+            return incomingBytes <= MAX_STAGED_STORAGE_BYTES;
+        }
+        File[] files = mStagedAudioDir.listFiles();
+        if (files == null) return true;
+        long total = 0L;
+        for (File f : files) {
+            if (f != null && f.isFile()) {
+                String name = f.getName();
+                if (name.startsWith(incomingKey + ".")) continue;
+                total += f.length();
+            }
+        }
+        if (total + incomingBytes <= MAX_STAGED_STORAGE_BYTES) {
+            return true;
+        }
+        Set<String> referencedKeys = collectReferencedLocalKeysLocked();
+        Arrays.sort(files, Comparator.comparingLong(File::lastModified));
+        for (File f : files) {
+            if (f == null || !f.isFile()) continue;
+            String name = f.getName();
+            if (name.startsWith(incomingKey + ".")) continue;
+            int dot = name.lastIndexOf('.');
+            String key = dot > 0 ? name.substring(0, dot) : "";
+            if (!referencedKeys.contains(key)) {
+                long len = f.length();
+                if (f.delete()) {
+                    total -= len;
+                    if (total + incomingBytes <= MAX_STAGED_STORAGE_BYTES) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return total + incomingBytes <= MAX_STAGED_STORAGE_BYTES;
+    }
+
+    @NonNull
+    private Set<String> collectReferencedLocalKeysLocked() {
+        Set<String> keys = new LinkedHashSet<>();
+        if (mCurrentTrack != null && !mCurrentTrack.localAssetKey.isEmpty()) {
+            keys.add(mCurrentTrack.localAssetKey);
+        }
+        for (NativeQueueItem q : mQueue) {
+            if (!q.localAssetKey.isEmpty()) {
+                keys.add(q.localAssetKey);
+            }
+        }
+        for (NativeQueueItem prev : mPreviousTracks) {
+            if (!prev.localAssetKey.isEmpty()) {
+                keys.add(prev.localAssetKey);
+            }
+        }
+        return keys;
+    }
+
+    private void pruneUnreferencedStagedAudioLocked(long deleteBeforeLastModifiedMs) {
+        if (!mStagedAudioDir.exists() || !mStagedAudioDir.isDirectory()) return;
+        File[] files = mStagedAudioDir.listFiles();
+        if (files == null) return;
+        Set<String> referenced = collectReferencedLocalKeysLocked();
+        for (File f : files) {
+            if (f == null || !f.isFile()) continue;
+            String name = f.getName();
+            int dot = name.lastIndexOf('.');
+            String key = dot > 0 ? name.substring(0, dot) : "";
+            if (!referenced.contains(key) && f.lastModified() <= deleteBeforeLastModifiedMs) {
+                File confined = resolveConfinedFile(mStagedAudioDir, name);
+                if (confined != null) {
+                    //noinspection ResultOfMethodCallIgnored
+                    confined.delete();
+                }
+            }
+        }
+    }
+
+    private void clearAllStagedAudioLocked() {
+        if (!mStagedAudioDir.exists() || !mStagedAudioDir.isDirectory()) return;
+        File[] files = mStagedAudioDir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (f == null || !f.isFile()) continue;
+            File confined = resolveConfinedFile(mStagedAudioDir, f.getName());
+            if (confined != null) {
+                //noinspection ResultOfMethodCallIgnored
+                confined.delete();
+            }
+        }
+    }
+
+    @Nullable
+    private static String resolveAllowedLocalAudioExtension(
+            @Nullable String mimeType,
+            @Nullable String fileName
+    ) {
+        String lowerMime = mimeType != null ? mimeType.trim().toLowerCase(Locale.ROOT) : "";
+        int semi = lowerMime.indexOf(';');
+        if (semi >= 0) {
+            lowerMime = lowerMime.substring(0, semi).trim();
+        }
+        if ("audio/mpeg".equals(lowerMime) || "audio/mp3".equals(lowerMime)) return "mp3";
+        if ("audio/mp4".equals(lowerMime) || "audio/m4a".equals(lowerMime) || "audio/x-m4a".equals(lowerMime)) return "m4a";
+        if ("audio/aac".equals(lowerMime) || "audio/x-aac".equals(lowerMime)) return "aac";
+        if ("audio/ogg".equals(lowerMime) || "application/ogg".equals(lowerMime)) return "ogg";
+        if ("audio/opus".equals(lowerMime)) return "opus";
+        if ("audio/wav".equals(lowerMime) || "audio/x-wav".equals(lowerMime) || "audio/wave".equals(lowerMime)) return "wav";
+        if ("audio/flac".equals(lowerMime) || "audio/x-flac".equals(lowerMime)) return "flac";
+        if ("audio/webm".equals(lowerMime)) return "webm";
+
+        if (lowerMime.isEmpty() || "application/octet-stream".equals(lowerMime)) {
+            if (fileName != null) {
+                String cleanName = fileName.trim().toLowerCase(Locale.ROOT);
+                int dot = cleanName.lastIndexOf('.');
+                if (dot >= 0 && dot + 1 < cleanName.length()) {
+                    String ext = cleanName.substring(dot + 1);
+                    if (isAllowedLocalExtension(ext)) {
+                        return ext;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean isAllowedLocalExtension(@NonNull String ext) {
+        for (String allowed : ALLOWED_LOCAL_EXTENSIONS) {
+            if (allowed.equals(ext)) return true;
+        }
+        return false;
+    }
+
+    @NonNull
+    private static String normalizeLocalAudioMime(@Nullable String rawMime, @NonNull String ext) {
+        if (rawMime != null) {
+            String clean = rawMime.trim().toLowerCase(Locale.ROOT);
+            int semi = clean.indexOf(';');
+            if (semi >= 0) clean = clean.substring(0, semi).trim();
+            if (clean.startsWith("audio/")) return clean;
+        }
+        if ("m4a".equals(ext)) return "audio/mp4";
+        if ("ogg".equals(ext)) return "audio/ogg";
+        if ("opus".equals(ext)) return "audio/opus";
+        if ("wav".equals(ext)) return "audio/wav";
+        if ("flac".equals(ext)) return "audio/flac";
+        if ("aac".equals(ext)) return "audio/aac";
+        if ("webm".equals(ext)) return "audio/webm";
+        return "audio/mpeg";
+    }
+
+    // =========================================================================
     // LICENSE, URL & PARSE HELPERS
     // =========================================================================
 
@@ -1508,34 +2418,87 @@ public class NativeSongRequestManager {
         }
     }
 
-    @Nullable
-    private static JSONObject httpGetJsonObject(@NonNull String urlString) {
-        HttpURLConnection conn = null;
-        try {
-            URL url = new URL(urlString);
-            conn = (HttpURLConnection) url.openConnection();
-            conn.setRequestMethod("GET");
-            conn.setConnectTimeout(HTTP_TIMEOUT_MS);
-            conn.setReadTimeout(HTTP_TIMEOUT_MS);
-            conn.setRequestProperty("Accept", "application/json");
-            conn.setRequestProperty("User-Agent", "SYNTXRR-StreamTools/1.0");
-            int code = conn.getResponseCode();
-            if (code < 200 || code >= 300) return null;
-            StringBuilder sb = new StringBuilder();
-            try (BufferedReader br = new BufferedReader(
-                    new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = br.readLine()) != null) {
-                    sb.append(line);
+    private static final class DefaultHttpJsonTransport implements HttpJsonTransport {
+        @Override
+        @NonNull
+        public HttpJsonResponse getJson(@NonNull String urlString) throws IOException {
+            HttpURLConnection conn = null;
+            try {
+                URL url = new URL(urlString);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(HTTP_TIMEOUT_MS);
+                conn.setReadTimeout(HTTP_TIMEOUT_MS);
+                conn.setRequestProperty("Accept", "application/json");
+                conn.setRequestProperty("User-Agent", "SYNTXRR-StreamTools/1.0");
+                int code = conn.getResponseCode();
+                if (code < 200 || code >= 300) {
+                    return new HttpJsonResponse(code, null);
+                }
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(
+                        new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        sb.append(line);
+                    }
+                }
+                try {
+                    return new HttpJsonResponse(code, new JSONObject(sb.toString()));
+                } catch (JSONException parseErr) {
+                    throw new IOException("Respons JSON katalog tidak valid.", parseErr);
+                }
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
                 }
             }
-            return new JSONObject(sb.toString());
-        } catch (Exception ignored) {
-            return null;
-        } finally {
-            if (conn != null) {
-                conn.disconnect();
-            }
+        }
+    }
+
+    private static final class AndroidMusicPlayerGateway implements MusicPlayerGateway {
+        private final NativeMusicPlayer mPlayer;
+
+        AndroidMusicPlayerGateway(@NonNull NativeMusicPlayer player) {
+            this.mPlayer = player;
+        }
+
+        @Override
+        public void setBackgroundEventListener(@Nullable NativeMusicPlayer.OnMusicEventListener listener) {
+            mPlayer.setBackgroundEventListener(listener);
+        }
+
+        @Override
+        public boolean playUri(
+                @NonNull String trackId,
+                @NonNull String title,
+                @NonNull String artist,
+                @NonNull String sourceUri,
+                float volume,
+                long minimumDurationMs
+        ) {
+            return mPlayer.playUri(trackId, title, artist, sourceUri, volume, minimumDurationMs);
+        }
+
+        @Override
+        public void stop() {
+            mPlayer.stop();
+        }
+
+        @Override
+        @Nullable
+        public NativeMusicPlayer.MusicSnapshot getStatus() {
+            return mPlayer.getStatus();
+        }
+
+        @Override
+        public boolean isMuted() {
+            return mPlayer.isMuted();
+        }
+
+        @Override
+        public float getVolume() {
+            return mPlayer.getVolume();
         }
     }
 

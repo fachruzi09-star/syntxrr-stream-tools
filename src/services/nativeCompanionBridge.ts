@@ -368,6 +368,13 @@ export interface FloatingCompanionPluginInterface {
   }): Promise<{ accepted?: boolean; confirmed?: number; duplicates?: number; ignored?: number }>;
   syncSongRequestState(options: NativeSongRequestSyncPayload): Promise<{ synced?: boolean }>;
   getNativeSongRequestState(): Promise<NativeSongRequestStateSnapshot>;
+  stageLocalSongRequestAudio(options: {
+    assetKey: string;
+    dataBase64: string;
+    mimeType: string;
+    fileName?: string;
+  }): Promise<NativeLocalSongRequestStagingResult>;
+  getStagedLocalSongRequestAudioKeys(): Promise<{ keys?: string[] }>;
   syncHudCustomSounds(options: {
     sounds?: NativeHudCustomSoundEntry[];
     removeIds?: string[];
@@ -376,6 +383,15 @@ export interface FloatingCompanionPluginInterface {
     filename: string;
     content: string;
   }): Promise<{ success?: boolean; filename?: string }>;
+}
+
+export interface NativeLocalSongRequestStagingResult {
+  staged: boolean;
+  assetKey: string;
+  nativeUri?: string;
+  sizeBytes?: number;
+  mimeType?: string;
+  error?: string;
 }
 
 export interface NativeSongRequestQueueEntry {
@@ -394,6 +410,9 @@ export interface NativeSongRequestQueueEntry {
   attribution: string;
   externalUrl?: string;
   requestedAt: number;
+  localAssetId?: string;
+  localSessionTrackId?: string;
+  localAssetKey?: string;
 }
 
 export interface NativeSongRequestSyncPayload {
@@ -412,6 +431,7 @@ export interface NativeSongRequestSyncPayload {
   enableOpenCcCatalog?: boolean;
   queue: NativeSongRequestQueueEntry[];
   currentTrack: NativeSongRequestQueueEntry | null;
+  localStagingWarnings?: string[];
 }
 
 export interface NativeSongRequestNotice {
@@ -1448,6 +1468,52 @@ export async function getNativeSongRequestStateNative(): Promise<NativeSongReque
   }
 }
 
+export async function stageLocalSongRequestAudioNative(options: {
+  assetKey: string;
+  dataBase64: string;
+  mimeType: string;
+  fileName?: string;
+}): Promise<NativeLocalSongRequestStagingResult> {
+  if (!isNativeAndroid()) {
+    return {
+      staged: false,
+      assetKey: options.assetKey,
+      error: 'Staging audio native hanya tersedia di Android.',
+    };
+  }
+  try {
+    const raw = await FloatingCompanion.stageLocalSongRequestAudio(options);
+    return {
+      staged: !!raw?.staged,
+      assetKey: typeof raw?.assetKey === 'string' ? raw.assetKey : options.assetKey,
+      ...(typeof raw?.nativeUri === 'string' ? { nativeUri: raw.nativeUri } : {}),
+      ...(typeof raw?.sizeBytes === 'number' ? { sizeBytes: raw.sizeBytes } : {}),
+      ...(typeof raw?.mimeType === 'string' ? { mimeType: raw.mimeType } : {}),
+      ...(typeof raw?.error === 'string' ? { error: raw.error } : {}),
+    };
+  } catch (error: any) {
+    return {
+      staged: false,
+      assetKey: options.assetKey,
+      error: error instanceof Error ? error.message : 'Gagal menyalin audio lokal ke penyimpanan native.',
+    };
+  }
+}
+
+export async function getStagedLocalSongRequestAudioKeysNative(): Promise<string[]> {
+  if (!isNativeAndroid()) {
+    return [];
+  }
+  try {
+    const raw = await FloatingCompanion.getStagedLocalSongRequestAudioKeys();
+    return Array.isArray(raw?.keys)
+      ? raw.keys.filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
 export async function syncHudCustomSoundsNative(options: {
   sounds?: NativeHudCustomSoundEntry[];
   removeIds?: string[];
@@ -1515,6 +1581,8 @@ export const nativeCompanionBridge = {
   flushTikTokEventAcks,
   syncSongRequestStateNative,
   getNativeSongRequestStateNative,
+  stageLocalSongRequestAudioNative,
+  getStagedLocalSongRequestAudioKeysNative,
   syncHudCustomSoundsNative,
   exportJsonFileNative,
 };
