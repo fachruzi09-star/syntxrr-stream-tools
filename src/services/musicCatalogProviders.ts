@@ -1074,12 +1074,35 @@ export class InternetArchiveMusicAdapter implements MusicCatalogAdapter {
       const candidateDocs = docs
         .filter((doc) => doc?.identifier && doc?.title)
         .slice(0, 6);
-      const settled = await Promise.all(
+      if (candidateDocs.length === 0) return [];
+
+      const settled = await Promise.allSettled(
         candidateDocs.map((doc) =>
-          this.fetchArchiveItemAsTrack(doc.identifier!, query, doc, context).catch(() => null)
+          this.fetchArchiveItemAsTrack(doc.identifier!, query, doc, context, controller.signal)
         )
       );
-      return settled.filter((t): t is NormalizedTrack => Boolean(t));
+      const tracks: NormalizedTrack[] = [];
+      const candidateErrors: unknown[] = [];
+      let fulfilledCount = 0;
+
+      for (const result of settled) {
+        if (result.status === 'fulfilled') {
+          fulfilledCount += 1;
+          if (result.value) {
+            tracks.push(result.value);
+          }
+        } else {
+          candidateErrors.push(result.reason);
+        }
+      }
+
+      if (tracks.length > 0) {
+        return tracks;
+      }
+      if (fulfilledCount === 0 && candidateErrors.length > 0) {
+        throw new Error(sanitizeProviderFailureReason(candidateErrors[0]));
+      }
+      return [];
     } catch (error) {
       if (error instanceof Error && error.name === 'AbortError') {
         throw new Error('Permintaan katalog Open CC Archive melewati batas waktu.');
@@ -1096,11 +1119,23 @@ export class InternetArchiveMusicAdapter implements MusicCatalogAdapter {
     identifier: string,
     query: string,
     docHint?: ArchiveSearchDoc,
-    _context?: MusicCatalogContext
+    _context?: MusicCatalogContext,
+    signal?: AbortSignal
   ): Promise<NormalizedTrack | null> {
     try {
-      const metaRes = await fetch(`https://archive.org/metadata/${encodeURIComponent(identifier)}`);
-      if (!metaRes.ok) return null;
+      const metaRes = await fetch(
+        `https://archive.org/metadata/${encodeURIComponent(identifier)}`,
+        signal ? { signal } : undefined
+      );
+      if (!metaRes.ok) {
+        const isNormalItemAbsence =
+          metaRes.status === 404 ||
+          metaRes.status === 410 ||
+          metaRes.status === 403 ||
+          metaRes.status === 451;
+        if (isNormalItemAbsence) return null;
+        throw new Error(`Endpoint metadata Open CC Archive membalas HTTP ${metaRes.status}.`);
+      }
       const metaJson = (await metaRes.json()) as {
         metadata?: {
           title?: string;
@@ -1224,15 +1259,22 @@ export class InternetArchiveMusicAdapter implements MusicCatalogAdapter {
           ? 'Durasi audio Internet Archive tidak tersedia dari metadata sehingga tidak diputar pada siaran LIVE.'
           : undefined,
       };
-    } catch {
-      return null;
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') {
+        throw new Error('Metadata Open CC Archive melewati batas waktu.');
+      }
+      throw new Error(sanitizeProviderFailureReason(error));
     }
   }
 
   async getTrackDetails(trackId: string, context: MusicCatalogContext): Promise<NormalizedTrack | null> {
     if (context.enableOpenCcCatalog !== true) return null;
     const rawId = trackId.replace(/^archive_/, '');
-    return this.fetchArchiveItemAsTrack(rawId, rawId, undefined, context);
+    try {
+      return await this.fetchArchiveItemAsTrack(rawId, rawId, undefined, context);
+    } catch {
+      return null;
+    }
   }
 
   async resolvePlayableSource(

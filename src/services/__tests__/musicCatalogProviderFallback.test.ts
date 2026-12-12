@@ -3,6 +3,7 @@
 
 import {
   AudiusCatalogAdapter,
+  InternetArchiveMusicAdapter,
   MusicCatalogOrchestrator,
   SpotifyDiscoveryAdapter,
   YouTubeDiscoveryAdapter,
@@ -212,6 +213,284 @@ async function runProviderFallbackTests(): Promise<void> {
     assert(
       mixedSummary.providerFailures?.some((failure) => failure.provider === 'youtube_music'),
       '6b: kegagalan discovery YouTube tercatat walau playback tetap berhasil',
+    );
+
+    // =====================================================================
+    // 7. Internet Archive: search sukses (200), metadata HTTP 503 -> providerFailure
+    // =====================================================================
+    const ia = new InternetArchiveMusicAdapter();
+    installFetchMock((url) => {
+      if (url.includes('advancedsearch.php')) {
+        return new Response(
+          JSON.stringify({
+            response: {
+              docs: [
+                {
+                  identifier: 'ia_503_item',
+                  title: 'Neon Archive Track',
+                  creator: 'Open Artist',
+                  licenseurl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/metadata/ia_503_item')) {
+        return new Response('service unavailable', { status: 503 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+    const ia503Summary = await orchestrator.searchCatalog('Neon Archive Track', {
+      enableAudiusCatalog: false,
+      enableOpenCcCatalog: true,
+      enableWikimediaCatalog: false,
+      enableLocalAuthorizedCatalog: false,
+    } as any);
+    assertEqual(ia503Summary.bestTrack, null, '7a: metadata 503 menghasilkan bestTrack null');
+    assert(
+      ia503Summary.providerFailures?.some(
+        (f) => f.provider === 'internet_archive' && f.reason.includes('503'),
+      ),
+      '7b: metadata HTTP 503 tercatat sebagai providerFailure internet_archive',
+    );
+    assert(
+      (ia503Summary.errorMessage || '').toLowerCase().includes('gagal dihubungi'),
+      '7c: metadata HTTP 503 tidak disamarkan sebagai lagu tidak ditemukan',
+    );
+
+    // =====================================================================
+    // 8. Internet Archive: search sukses (200), metadata network error -> providerFailure tersanitasi
+    // =====================================================================
+    installFetchMock((url) => {
+      if (url.includes('advancedsearch.php')) {
+        return new Response(
+          JSON.stringify({
+            response: {
+              docs: [
+                {
+                  identifier: 'ia_neterr_item',
+                  title: 'Neon Net Error',
+                  creator: 'Open Artist',
+                  licenseurl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/metadata/ia_neterr_item')) {
+        throw new Error('socket hangup at https://archive.org/metadata/ia_neterr_item?token=secret123');
+      }
+      return new Response('{}', { status: 404 });
+    });
+    const iaNetSummary = await orchestrator.searchCatalog('Neon Net Error', {
+      enableAudiusCatalog: false,
+      enableOpenCcCatalog: true,
+      enableWikimediaCatalog: false,
+      enableLocalAuthorizedCatalog: false,
+    } as any);
+    assert(
+      iaNetSummary.providerFailures?.some((f) => f.provider === 'internet_archive'),
+      '8a: metadata network error tercatat sebagai providerFailure',
+    );
+    for (const f of iaNetSummary.providerFailures || []) {
+      assert(!/https?:\/\//.test(f.reason), '8b: URL tidak bocor di reason metadata failure');
+      assert(!f.reason.includes('secret123'), '8c: token tidak bocor di reason metadata failure');
+    }
+
+    // =====================================================================
+    // 9. Internet Archive: sebagian metadata kandidat gagal, kandidat sehat tetap berhasil
+    // =====================================================================
+    installFetchMock((url) => {
+      if (url.includes('advancedsearch.php')) {
+        return new Response(
+          JSON.stringify({
+            response: {
+              docs: [
+                {
+                  identifier: 'ia_partial_bad',
+                  title: 'Neon Partial Song',
+                  creator: 'Open Artist',
+                  licenseurl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+                },
+                {
+                  identifier: 'ia_partial_ok',
+                  title: 'Neon Partial Song',
+                  creator: 'Open Artist',
+                  licenseurl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/metadata/ia_partial_bad')) {
+        return new Response('rate limit', { status: 429 });
+      }
+      if (url.includes('/metadata/ia_partial_ok')) {
+        return new Response(
+          JSON.stringify({
+            metadata: {
+              title: 'Neon Partial Song',
+              creator: 'Open Artist',
+              licenseurl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+            },
+            files: [{ name: 'neon_partial.mp3', format: 'VBR MP3', length: '185' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+    const partialTracks = await ia.search('Neon Partial Song', { enableOpenCcCatalog: true } as any);
+    assertEqual(partialTracks.length, 1, '9a: kandidat sehat tetap kembali walau kandidat lain gagal');
+    assertEqual(partialTracks[0]?.providerTrackId, 'ia_partial_ok', '9b: item sehat cocok');
+    assertEqual(partialTracks[0]?.playable, true, '9c: item sehat tetap playable');
+
+    // =====================================================================
+    // 10. Internet Archive: semua kandidat metadata gagal (503 + 429) -> error layanan
+    // =====================================================================
+    installFetchMock((url) => {
+      if (url.includes('advancedsearch.php')) {
+        return new Response(
+          JSON.stringify({
+            response: {
+              docs: [
+                {
+                  identifier: 'ia_fail_a',
+                  title: 'Neon All Fail',
+                  creator: 'Open Artist',
+                  licenseurl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+                },
+                {
+                  identifier: 'ia_fail_b',
+                  title: 'Neon All Fail',
+                  creator: 'Open Artist',
+                  licenseurl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/metadata/ia_fail_a')) {
+        return new Response('down', { status: 503 });
+      }
+      if (url.includes('/metadata/ia_fail_b')) {
+        return new Response('rate limited', { status: 429 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+    let iaAllFailError: string | null = null;
+    try {
+      await ia.search('Neon All Fail', { enableOpenCcCatalog: true } as any);
+    } catch (error) {
+      iaAllFailError = error instanceof Error ? error.message : String(error);
+    }
+    assert(iaAllFailError !== null, '10a: semua kandidat metadata gagal melempar error layanan');
+
+    // =====================================================================
+    // 11. Penolakan lisensi / item tidak relevan / 404 BUKAN network failure
+    // =====================================================================
+    installFetchMock((url) => {
+      if (url.includes('advancedsearch.php')) {
+        return new Response(
+          JSON.stringify({
+            response: {
+              docs: [
+                {
+                  identifier: 'ia_pdm_item',
+                  title: 'Neon Policy Check',
+                  creator: 'Public Artist',
+                  licenseurl: 'https://creativecommons.org/publicdomain/mark/1.0/',
+                },
+                {
+                  identifier: 'ia_unrelated_item',
+                  title: 'Completely Other Audio',
+                  creator: 'Someone Else',
+                  licenseurl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/metadata/ia_pdm_item')) {
+        return new Response(
+          JSON.stringify({
+            metadata: {
+              title: 'Neon Policy Check',
+              creator: 'Public Artist',
+              licenseurl: 'https://creativecommons.org/publicdomain/mark/1.0/',
+            },
+            files: [{ name: 'policy.mp3', format: 'VBR MP3', length: '180' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/metadata/ia_unrelated_item')) {
+        return new Response(
+          JSON.stringify({
+            metadata: {
+              title: 'Completely Other Audio',
+              creator: 'Someone Else',
+              licenseurl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+            },
+            files: [{ name: 'other.mp3', format: 'VBR MP3', length: '180' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+    const policySummary = await orchestrator.searchCatalog('Neon Policy Check', {
+      enableAudiusCatalog: false,
+      enableOpenCcCatalog: true,
+      enableWikimediaCatalog: false,
+      enableLocalAuthorizedCatalog: false,
+    } as any);
+    assert(
+      !policySummary.providerFailures || policySummary.providerFailures.length === 0,
+      '11a: penolakan lisensi dan filter relevansi tidak mencatat providerFailures',
+    );
+    assertEqual(policySummary.bestPlayable, null, '11b: PDM 1.0 tetap tidak playable');
+    assertEqual(policySummary.failureCategory, 'license_rejected', '11c: diklasifikasikan sebagai license_rejected');
+
+    installFetchMock((url) => {
+      if (url.includes('advancedsearch.php')) {
+        return new Response(
+          JSON.stringify({
+            response: {
+              docs: [
+                {
+                  identifier: 'ia_404_removed',
+                  title: 'Neon Removed Item',
+                  creator: 'Open Artist',
+                  licenseurl: 'https://creativecommons.org/publicdomain/zero/1.0/',
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    });
+    const removed404Summary = await orchestrator.searchCatalog('Neon Removed Item', {
+      enableAudiusCatalog: false,
+      enableOpenCcCatalog: true,
+      enableWikimediaCatalog: false,
+      enableLocalAuthorizedCatalog: false,
+    } as any);
+    assert(
+      !removed404Summary.providerFailures || removed404Summary.providerFailures.length === 0,
+      '11d: metadata HTTP 404 item tidak tersedia bukan providerFailure',
     );
   } finally {
     globalThis.fetch = originalFetch;
